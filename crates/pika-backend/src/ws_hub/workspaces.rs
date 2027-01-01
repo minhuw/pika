@@ -1,3 +1,5 @@
+use std::collections::BTreeSet;
+
 use pika_core::catalog::{chunk_params, placeholders};
 use pika_core::sql_params;
 use pika_core::traits::{Clock, IdGen, Meta, MetaRead, MetaReadExt};
@@ -10,7 +12,10 @@ use super::agents::{
 };
 use super::handles::assign_handles_tx;
 use super::helpers::{send_to_node_conns, slugify_ascii};
-use super::rooms::{allocate_managed_room_name, delete_room_cascade_tx, room_rep_tx};
+use super::rooms::{
+    RoomTracker, allocate_managed_room_name, broadcast_room_updates, delete_room_cascade_tx,
+    room_rep_tx,
+};
 use super::{HubHttpError, MAX_ROOMS_PER_KIND, WsKind, WsTransport};
 
 pub fn valid_workspace_slug(slug: &str) -> bool {
@@ -328,7 +333,7 @@ pub fn http_workspace_delete<M: Meta>(
     let now = clock.now_ms();
     type WsSyncList = Vec<(String, String, Vec<String>)>;
     let syncs = meta
-        .tx(|tx| -> anyhow::Result<Option<WsSyncList>> {
+        .tx(|tx| -> anyhow::Result<Option<(BTreeSet<String>, WsSyncList)>> {
             let Some(room_name) = tx.query_scalar::<String>(
                 "SELECT room_name FROM workspaces WHERE id = ?1",
                 sql_params!(id),
@@ -336,6 +341,8 @@ pub fn http_workspace_delete<M: Meta>(
             else {
                 return Ok(None);
             };
+            let mut tracker = RoomTracker::default();
+            tracker.watch_tx(tx, &room_name)?;
             let affected_agents = tx.query_map(
                 "SELECT node_id, agent_id, current_session_id, archived FROM node_agents WHERE workspace_id = ?1",
                 sql_params!(id),
@@ -355,6 +362,7 @@ pub fn http_workspace_delete<M: Meta>(
             )?;
             delete_room_cascade_tx(tx, &room_name)?;
             tx.execute("DELETE FROM workspaces WHERE id = ?1", sql_params!(id))?;
+            let updates = tracker.changes_tx(tx)?;
 
             let mut out = Vec::with_capacity(affected_agents.len());
             for (nid, aid, cur_sid, archived) in affected_agents {
@@ -364,13 +372,14 @@ pub fn http_workspace_delete<M: Meta>(
                     list_agent_rooms_tx(tx, cur_sid.as_deref(), archived)?,
                 ));
             }
-            Ok(Some(out))
+            Ok(Some((updates, out)))
         })
         .map_err(HubHttpError::from_err)?;
 
-    let Some(syncs) = syncs else {
+    let Some((updates, syncs)) = syncs else {
         return Ok(false);
     };
+    broadcast_room_updates(transport, &updates);
     for (nid, aid, rooms) in syncs {
         push_workspace_sync_to_node(transport, &nid, &aid, None, &rooms);
     }
@@ -399,8 +408,9 @@ pub fn http_workspace_assign_agent<M: Meta>(
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
 
-    let rooms = meta
-        .tx(|tx| -> anyhow::Result<Result<Vec<String>, HubHttpError>> {
+    type AssignOutcome = Result<(Vec<String>, BTreeSet<String>), HubHttpError>;
+    let (rooms, updates) = meta
+        .tx(|tx| -> anyhow::Result<AssignOutcome> {
             let Some(arow) = tx.query_opt(
                 "SELECT kind, workspace_id, archived, current_session_id, name, project_name, cwd, session_ids_json \
                  FROM node_agents WHERE node_id = ?1 AND agent_id = ?2",
@@ -441,6 +451,13 @@ pub fn http_workspace_assign_agent<M: Meta>(
                 None
             };
 
+            let mut tracker = RoomTracker::default();
+            if let Some(ref old_r) = old_room_name {
+                tracker.watch_tx(tx, old_r)?;
+            }
+            if let Some(ref new_r) = new_room_name {
+                tracker.watch_tx(tx, new_r)?;
+            }
             tx.execute(
                 "UPDATE node_agents SET workspace_id = ?1, updated_at = ?2 WHERE node_id = ?3 AND agent_id = ?4",
                 sql_params!(new_ws_id.as_deref(), now, node_id, agent_id),
@@ -508,10 +525,13 @@ pub fn http_workspace_assign_agent<M: Meta>(
                 )?;
             }
 
-            Ok(Ok(list_agent_rooms_tx(tx, current_session_id, archived)?))
+            let rooms = list_agent_rooms_tx(tx, current_session_id, archived)?;
+            let updates = tracker.changes_tx(tx)?;
+            Ok(Ok((rooms, updates)))
         })
         .map_err(HubHttpError::from_err)??;
 
+    broadcast_room_updates(transport, &updates);
     push_workspace_sync_to_node(transport, node_id, agent_id, new_ws_id.as_deref(), &rooms);
     Ok(json!({
         "nodeId": node_id,

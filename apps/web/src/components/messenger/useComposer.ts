@@ -255,9 +255,9 @@ export function useComposer({
 					setSendFeedback(reachedNobody.length > 0 ? { tone: "ok", message: reachedNobody.join(". ") } : null);
 				}
 				await Promise.all([
-					queryClient.invalidateQueries({ queryKey: RELAY_ROOMS_KEY }),
-					queryClient.invalidateQueries({ queryKey: relayRoomKey(resolvedSelection.room) }),
 					queryClient.invalidateQueries({ queryKey: RELAY_EVENTS_KEY }),
+					queryClient.invalidateQueries({ queryKey: RELAY_ROOMS_KEY }, { cancelRefetch: false }),
+					queryClient.invalidateQueries({ queryKey: relayRoomKey(resolvedSelection.room) }, { cancelRefetch: false }),
 				]);
 			}
 		} catch (cause) {

@@ -127,6 +127,7 @@ Server → client:
 - `refused`: `{ type: "refused", ref, code }`, where `code` is `unknown_node`, `node_offline`, `too_many_channels`, or `nodes_disabled`.
 - `cloud_conv_status`: `{ type: "cloud_conv_status", conversationId, status, archiveState?, updatedAt? }`.
 - `attention_updated`: `{ type: "attention_updated", attentionSeq, itemId, kind, state, convId?, botId?, updatedAt }`.
+- `room_updated`: `{ type: "room_updated", room }`, sent after a room post, deletion, or member change to both `NodeBrowser` and `CloudBrowser` owner sockets.
 - `frame`, `close`, `pong`: as in §1.
 
 Client → server:

@@ -494,8 +494,10 @@ export function Messenger({
 	onSelectThread,
 	liveAgents,
 	documentsServer,
+	live,
+	sessionsLoaded,
 	...canvas
-}: Pick<UseMessengerControllerParams, "liveAgents" | "documentsServer"> &
+}: Pick<UseMessengerControllerParams, "liveAgents" | "documentsServer" | "live" | "sessionsLoaded"> &
 	Omit<MessengerCanvasProps, "ctrl" | "embeddedInShell"> & {
 		sessions: readonly OnlineSession[];
 		events: readonly RelayEvent[];
@@ -513,6 +515,8 @@ export function Messenger({
 		onSelectThread,
 		liveAgents,
 		documentsServer,
+		live,
+		sessionsLoaded,
 	});
 
 	return (

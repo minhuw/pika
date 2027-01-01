@@ -1,6 +1,8 @@
 //! Nodes, join tickets, PKCE authorization codes, unified rate limits, pending node deletes,
 //! owner tokens, WebSocket hibernation channels, and unified relay presence state.
 
+use std::collections::BTreeSet;
+
 use anyhow::Result;
 
 use crate::sql_params;
@@ -395,12 +397,13 @@ pub fn prune_relay_remembered(tx: &mut dyn MetaTx, now_ms: i64) -> Result<usize>
 }
 
 /// Sweeps up to `limit` `kind = 'project'` rooms whose `archived_at IS NOT NULL AND
-/// archived_at <= cutoff_ms` (30-day retention window per RFC-008 §4.2.3; bounded per RFC-010 §4.1.3).
-pub fn sweep_expired_archived_project_rooms_bounded(
+/// archived_at <= cutoff_ms` (30-day retention window per RFC-008 §4.2.3; bounded per RFC-010 §4.1.3),
+/// returning the names of the rooms removed for the `room_updated` frames.
+pub fn sweep_expired_archived_project_rooms_with_deleted(
     tx: &mut dyn MetaTx,
     cutoff_ms: i64,
     limit: usize,
-) -> Result<BoundedSweepResult> {
+) -> Result<(BoundedSweepResult, BTreeSet<String>)> {
     let lim = limit.max(1);
     let fetch_lim = i64::try_from(lim.saturating_add(1)).unwrap_or(i64::MAX);
     let mut names: Vec<String> = tx.query_col(
@@ -415,6 +418,7 @@ pub fn sweep_expired_archived_project_rooms_bounded(
         names.truncate(lim);
     }
     let mut deleted = 0usize;
+    let mut deleted_rooms = BTreeSet::new();
     for name in names {
         let p = sql_params!(&name);
         tx.execute("DELETE FROM relay_cloud_deliveries WHERE room = ?1", p)?;
@@ -422,11 +426,23 @@ pub fn sweep_expired_archived_project_rooms_bounded(
         tx.execute("DELETE FROM relay_room_members WHERE room = ?1", p)?;
         deleted += tx.execute("DELETE FROM relay_rooms WHERE name = ?1", p)?;
         crate::gc::delete_room_memory_scope(tx, &name)?;
+        deleted_rooms.insert(name);
     }
-    Ok(BoundedSweepResult {
-        count: deleted,
-        has_more,
-    })
+    Ok((
+        BoundedSweepResult {
+            count: deleted,
+            has_more,
+        },
+        deleted_rooms,
+    ))
+}
+
+pub fn sweep_expired_archived_project_rooms_bounded(
+    tx: &mut dyn MetaTx,
+    cutoff_ms: i64,
+    limit: usize,
+) -> Result<BoundedSweepResult> {
+    Ok(sweep_expired_archived_project_rooms_with_deleted(tx, cutoff_ms, limit)?.0)
 }
 
 /// Sweeps up to [`DEFAULT_SWEEP_ARCHIVED_ROOMS_LIMIT`] (`64`) expired archived project rooms.

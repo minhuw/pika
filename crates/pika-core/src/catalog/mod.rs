@@ -181,6 +181,7 @@ pub use nodes::{
     prune_rate_limits_with_prefix, prune_relay_remembered, record_rate_limit_hit,
     set_node_document_access, sweep_expired_archived_project_rooms,
     sweep_expired_archived_project_rooms_bounded,
+    sweep_expired_archived_project_rooms_with_deleted,
     take_pkce_code, touch_owner_token, upsert_node_channel, upsert_relay_presence,
 };
 pub use retention::{

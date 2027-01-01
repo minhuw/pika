@@ -1040,6 +1040,10 @@ const MAINTENANCE: &[Allowed] = &[
     allow("SELECT MIN(day) FROM visitor_views", "SEARCH visitor_views USING PRIMARY KEY", "stops at the first row, because the key begins with the day"),
 ];
 
+/// An archived project room that retention removes takes its notes with it.
+const MEMORY_NOTES_ARCHIVED: Allowed =
+    allow("UPDATE memory_notes SET sources", "SCAN memory_notes", "only when an archived project goes; grows with the notes");
+
 /// The daily pruning, which only the first run of a day has.
 const DAILY_PRUNING: &[Allowed] = &[
     allow("DELETE FROM bot_schedule_claims", "SCAN b", "one row for each Bot"),
@@ -1137,7 +1141,7 @@ const BUSY_TICK: &[Allowed] = &[
     allow("FROM flush_leases WHERE kind = 'merge'", "SCAN flush_leases", "one row for each running job"),
     allow("SELECT key, upload_id FROM object_intents", "SCAN object_intents", "one row for each upload that is not committed"),
     allow("SELECT key, upload_id FROM object_intents", "USE TEMP B-TREE FOR ORDER BY", "sorts the expired uploads"),
-    allow("UPDATE memory_notes SET sources", "SCAN memory_notes", "only when an archived project goes; grows with the notes"),
+    MEMORY_NOTES_ARCHIVED,
 ];
 
 const BY_STREAM_KEY: (&str, &str) =

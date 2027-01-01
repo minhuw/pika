@@ -87,11 +87,12 @@ export function useChatroomsWorkspace({
 		[baseRoute, navigate],
 	);
 
-	const { health, sessions, events, availability, now } = useRelayLiveFeed({
+	const { health, sessions, events, availability, now, live, sessionsLoaded } = useRelayLiveFeed({
 		signingOut,
 		enabled,
 		cancelRoomQueries: true,
 		tickOnlyWhenOn: true,
+		roomUpdates: true,
 	});
 
 	const messenger = useMessengerController({
@@ -103,6 +104,8 @@ export function useChatroomsWorkspace({
 		hasUrlSelection,
 		onSelectThread: handleSelectThread,
 		liveAgents,
+		live,
+		sessionsLoaded,
 		...(server !== undefined ? { documentsServer: server } : {}),
 	});
 

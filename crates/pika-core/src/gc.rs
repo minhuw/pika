@@ -128,7 +128,7 @@ pub async fn delete_prefix_bounded(
         .0
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GcStats {
     pub expired_intents: usize,
     pub retired_scanned: usize,
@@ -137,6 +137,9 @@ pub struct GcStats {
     pub multiparts_aborted: usize,
     #[serde(default)]
     pub has_more: bool,
+    /// Names of expired archived project rooms removed by retention, for `room_updated` frames.
+    #[serde(default)]
+    pub deleted_rooms: BTreeSet<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -193,18 +196,19 @@ pub async fn sweep_gc(
 ) -> CoreResult<GcStats> {
     let start_ms = clock.now_ms();
     let deadline_ms = start_ms.saturating_add(MAX_SWEEP_WALL_MS);
-    let (expired_intents, mut has_more) = meta.tx(|tx| {
+    let (expired_intents, mut has_more, deleted_rooms) = meta.tx(|tx| {
         let expired = catalog::expire_intents_to_retired(tx, start_ms, start_ms)?;
-        let _ = catalog::sweep_expired_archived_project_rooms(
+        let (_, deleted_rooms) = catalog::sweep_expired_archived_project_rooms_with_deleted(
             tx,
             start_ms.saturating_sub(ARCHIVED_PROJECT_ROOM_TTL_MS),
+            catalog::DEFAULT_SWEEP_ARCHIVED_ROOMS_LIMIT,
         )?;
         let idem = catalog::sweep_expired_cloud_idempotency_keys(
             tx,
             start_ms,
             catalog::CLOUD_IDEMPOTENCY_SWEEP_LIMIT,
         )?;
-        Ok((expired, idem.has_more))
+        Ok((expired, idem.has_more, deleted_rooms))
     })?;
 
     let due = meta.read(|r| catalog::list_due_retired(r, start_ms, batch_limit.max(1)))?;
@@ -217,6 +221,7 @@ pub async fn sweep_gc(
             objects_deleted: 0,
             multiparts_aborted: 0,
             has_more,
+            deleted_rooms,
         });
     }
 
@@ -361,6 +366,7 @@ pub async fn sweep_gc(
         objects_deleted,
         multiparts_aborted,
         has_more,
+        deleted_rooms,
     })
 }
 

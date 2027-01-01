@@ -10,7 +10,7 @@ use pika_core::traits::{IdGen, Meta, MetaRead, MetaReadExt, MetaTx, SqlVal};
 use pika_core::util::cut_bytes as cut_utf8_bytes;
 use serde_json::{Value, json};
 
-use super::WsTransport;
+use super::{WsTransport, broadcast_room_updated};
 use super::handles::{handle_of_tx, load_session_handles_tx, session_by_handle_tx};
 use super::helpers::{enrich_labels, load_device_names, send_json, set_opt, val_str};
 
@@ -865,6 +865,7 @@ pub(super) fn deliver_room_message<M: Meta>(
         Ok(r) => r,
         Err(rejected) => return Ok(rejected),
     };
+    broadcast_room_updated(transport, target.room);
 
     if !resolved.online_conns.is_empty() || !resolved.offline_sessions.is_empty() {
         let mentions_json =

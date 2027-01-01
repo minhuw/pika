@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use pika_core::catalog::{chunk_params, placeholders};
 use pika_core::sql_params;
-use pika_core::traits::{Clock, IdGen, MAX_SQL_INT, Meta, MetaRead, MetaReadExt, MetaTx, SqlRow};
+use pika_core::traits::{Clock, IdGen, MAX_SQL_INT, Meta, MetaRead, MetaReadExt, MetaTx, SqlRow, SqlVal};
 use pika_core::util::{self, format_iso_ms};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -14,13 +14,103 @@ use super::helpers::{
     normalize_room_name, parse_json_arr, resolve_session_owner_tx, set_opt, slugify_ascii,
     valid_room_name, valid_session_id,
 };
-use super::{HubHttpError, MAX_ROOMS_PER_KIND, WsTransport};
+use super::{HubHttpError, MAX_ROOMS_PER_KIND, WsTransport, broadcast_room_updated};
 use crate::query::RoomMessagesPage;
 
 /// Most messages that one answer holds.
 const MAX_ROOM_PAGE_MESSAGES: usize = 200;
 /// Most bytes of every text column of the messages that one answer holds.
 const MAX_ROOM_PAGE_BYTES: i64 = 1024 * 1024;
+
+fn room_fingerprint_tx(tx: &dyn MetaRead, room: &str) -> anyhow::Result<Option<String>> {
+    let Some(row) = tx.query_opt(
+        "SELECT topic, representative, archived_at FROM relay_rooms WHERE name = ?1",
+        sql_params!(room),
+    )?
+    else {
+        return Ok(None);
+    };
+    let members: Vec<String> = tx.query_map(
+        "SELECT session_id, COALESCE(node_id, ''), COALESCE(name, ''), COALESCE(title, ''), \
+         COALESCE(project, ''), COALESCE(model, ''), COALESCE(cwd, '') \
+         FROM relay_room_members WHERE room = ?1 ORDER BY session_id",
+        sql_params!(room),
+        |r| {
+            Ok((0..7)
+                .map(|i| r.get_opt_str(i).ok().flatten().unwrap_or("").to_owned())
+                .collect::<Vec<_>>()
+                .join("\u{1f}"))
+        },
+    )?;
+    Ok(Some(format!(
+        "{:?}|{:?}|{:?}|{}",
+        row.get_opt_str(0)?,
+        row.get_opt_str(1)?,
+        row.get_opt_i64(2)?,
+        members.join("\u{1e}")
+    )))
+}
+
+/// Remembers rooms before a change in one transaction and reports the names of those that changed.
+#[derive(Default)]
+pub(super) struct RoomTracker {
+    snaps: BTreeMap<String, Option<String>>,
+}
+
+impl RoomTracker {
+    pub(super) fn watch_tx(&mut self, tx: &dyn MetaRead, room: &str) -> anyhow::Result<()> {
+        if self.snaps.contains_key(room) {
+            return Ok(());
+        }
+        self.snaps
+            .insert(room.to_owned(), room_fingerprint_tx(tx, room)?);
+        Ok(())
+    }
+
+    pub(super) fn changes_tx(&self, tx: &dyn MetaRead) -> anyhow::Result<BTreeSet<String>> {
+        let mut changed = BTreeSet::new();
+        for (room, before) in &self.snaps {
+            if *before != room_fingerprint_tx(tx, room)? {
+                changed.insert(room.clone());
+            }
+        }
+        Ok(changed)
+    }
+}
+
+/// Watches every room whose members or representative include any of `sids`, reading both tables
+/// once for a chunk of session ids rather than once per session.
+pub(super) fn watch_session_rooms_tx(
+    tx: &dyn MetaRead,
+    tracker: &mut RoomTracker,
+    sids: &BTreeSet<String>,
+) -> anyhow::Result<()> {
+    if sids.is_empty() {
+        return Ok(());
+    }
+    let ids: Vec<&String> = sids.iter().collect();
+    for chunk in chunk_params(&ids, 0, 1) {
+        let ph = placeholders(1, chunk.len());
+        let params: Vec<SqlVal> = chunk
+            .iter()
+            .map(|sid| SqlVal::Text((*sid).clone()))
+            .collect();
+        let sql = format!(
+            "SELECT room FROM relay_room_members WHERE session_id IN ({ph}) \
+             UNION SELECT name FROM relay_rooms WHERE representative IN ({ph})"
+        );
+        for room in tx.query_col::<String>(&sql, &params)? {
+            tracker.watch_tx(tx, &room)?;
+        }
+    }
+    Ok(())
+}
+
+pub fn broadcast_room_updates(transport: &dyn WsTransport, rooms: &BTreeSet<String>) {
+    for room in rooms {
+        broadcast_room_updated(transport, room);
+    }
+}
 
 pub(super) struct RoomMemberUpsert<'a> {
     pub room: &'a str,
@@ -205,15 +295,29 @@ fn collect_room_rep_conns_tx(
     Ok(conns.into_iter().collect())
 }
 
-pub(super) fn detach_session_from_rooms_tx(tx: &mut dyn MetaTx, sid: &str) -> anyhow::Result<()> {
-    tx.execute(
-        "UPDATE relay_rooms SET representative = NULL WHERE representative = ?1",
-        sql_params!(sid),
-    )?;
-    tx.execute(
-        "DELETE FROM relay_room_members WHERE session_id = ?1",
-        sql_params!(sid),
-    )?;
+pub(super) fn detach_sessions_from_rooms_tx(
+    tx: &mut dyn MetaTx,
+    sids: &BTreeSet<String>,
+) -> anyhow::Result<()> {
+    if sids.is_empty() {
+        return Ok(());
+    }
+    let ids: Vec<&String> = sids.iter().collect();
+    for chunk in chunk_params(&ids, 0, 1) {
+        let ph = placeholders(1, chunk.len());
+        let params: Vec<SqlVal> = chunk
+            .iter()
+            .map(|sid| SqlVal::Text((*sid).clone()))
+            .collect();
+        tx.execute(
+            &format!("UPDATE relay_rooms SET representative = NULL WHERE representative IN ({ph})"),
+            &params,
+        )?;
+        tx.execute(
+            &format!("DELETE FROM relay_room_members WHERE session_id IN ({ph})"),
+            &params,
+        )?;
+    }
     Ok(())
 }
 
@@ -858,8 +962,11 @@ pub fn http_relay_room_delete<M: Meta>(
             Ok(Ok((n > 0, rep_opt.is_some(), notify_conns)))
         })
         .map_err(HubHttpError::from_err)??;
-    if deleted && had_rep {
-        announce_room_representative(transport, &clean, None, &notify_conns, now);
+    if deleted {
+        broadcast_room_updated(transport, &clean);
+        if had_rep {
+            announce_room_representative(transport, &clean, None, &notify_conns, now);
+        }
     }
     Ok(deleted)
 }
@@ -1187,6 +1294,7 @@ fn room_member_apply_inner<M: Meta>(
         })
         .map_err(HubHttpError::from_err)??;
 
+    broadcast_room_updated(transport, &clean_room);
     if let Some(new_rep) = rep_changed {
         announce_room_representative(
             transport,

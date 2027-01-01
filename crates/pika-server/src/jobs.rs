@@ -10,7 +10,7 @@ use pika_backend::jobs::{JobMessage, JobRunOutcome, run_job};
 use pika_backend::maintenance::{
     StepFailure, job_outcome_needs_followup_alarm, run_alarm_tick,
 };
-use pika_backend::ws_hub::on_alarm_ws_with_ttl;
+use pika_backend::ws_hub::{broadcast_room_updated, on_alarm_ws_with_ttl};
 use pika_core::catalog::{self, SETTING_PRICE_GEN};
 use pika_core::seal::SealOutcome;
 use pika_core::traits::{Clock, Meta, SqlVal};
@@ -317,15 +317,16 @@ async fn run_job_loop(
         let inner_c = Arc::clone(&inner);
         let msg_c = msg.clone();
         let handle_c = rt_handle.clone();
+        let user_c = Arc::clone(&user);
         let res = tokio::task::spawn_blocking(move || {
             handle_c.block_on(run_job(
                 &inner_c.engine_cfg,
-                user.meta.as_ref(),
+                user_c.meta.as_ref(),
                 &inner_c.objects,
                 &RealZstd,
                 &SystemClock,
                 &UlidIdGen,
-                &user.job_caps,
+                &user_c.job_caps,
                 prices.as_ref(),
                 &msg_c,
             ))
@@ -350,6 +351,11 @@ async fn run_job_loop(
             }
             Ok(Ok(outcome)) => {
                 retry_attempts.remove(&key);
+                if let JobRunOutcome::SweepGc(stats) = &outcome {
+                    for room in &stats.deleted_rooms {
+                        broadcast_room_updated(user.ws.as_ref(), room);
+                    }
+                }
                 if job_outcome_needs_followup_alarm(&outcome) {
                     inner.enqueue_dedup(msg);
                 }
@@ -488,15 +494,16 @@ async fn run_maintenance_loop(inner: Arc<SchedulerInner>, mut shutdown_rx: watch
             let inner_c = Arc::clone(&inner);
             let uid_c = uid.clone();
             let handle_c = rt_handle.clone();
+            let user_c = Arc::clone(&user);
             let res = tokio::task::spawn_blocking(move || {
                 handle_c.block_on(run_alarm_tick(
                     &inner_c.engine_cfg,
-                    user.meta.as_ref(),
+                    user_c.meta.as_ref(),
                     &inner_c.objects,
                     &RealZstd,
                     &SystemClock,
                     &UlidIdGen,
-                    &user.job_caps,
+                    &user_c.job_caps,
                     prices.as_ref(),
                     &uid_c,
                 ))
@@ -506,6 +513,11 @@ async fn run_maintenance_loop(inner: Arc<SchedulerInner>, mut shutdown_rx: watch
             match res {
                 Ok(Ok(report)) => {
                     reported_ms = reported_ms.into_iter().chain(report.next_alarm_ms).min();
+                    if let Some(gc) = &report.gc {
+                        for room in &gc.deleted_rooms {
+                            broadcast_room_updated(user.ws.as_ref(), room);
+                        }
+                    }
                     for f in &report.failures {
                         failure_log.warn(&uid, &f.step, &f.code, &f.message, now);
                     }

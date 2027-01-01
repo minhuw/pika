@@ -18,10 +18,10 @@ use crate::ws_hub::{
     OwnerNodeAssignRequest, OwnerNodeTakeOverRequest, PostRelayMessageInput, ProjectCreateInput,
     ProjectRepoLinkInput, RoomMemberActionInput, WS_CLOSE_UNAUTHORIZED, WS_HELLO_TIMEOUT_MS,
     WorkspaceCreateInput, WorkspacePatchInput, WsAttachment, WsKind, backfill_relay_handles,
-    broadcast_nodes_to_browsers, build_cloud_browser_initial_frames,
-    build_node_browser_initial_frames, close_conns_by_tag, http_agents_list,
-    http_node_cloud_control_presence, http_node_create, http_node_delete_for_tenant_at,
-    http_nodes_list, http_project_create, http_project_delete, http_project_get,
+    broadcast_nodes_to_browsers, broadcast_room_updated, broadcast_room_updates,
+    build_cloud_browser_initial_frames, build_node_browser_initial_frames, close_conns_by_tag,
+    http_agents_list, http_node_cloud_control_presence, http_node_create,
+    http_node_delete_for_tenant_at_with_updates, http_nodes_list, http_project_create, http_project_delete, http_project_get,
     http_project_patch, http_project_repo_link, http_project_repo_unlink, http_project_repos_list,
     http_projects_list, http_relay_board_detail, http_relay_events, http_relay_post_message,
     http_relay_remembered, http_relay_room_boards, http_relay_room_create, http_relay_room_delete,
@@ -361,8 +361,9 @@ where
     if req.method == "DELETE" && subpath.starts_with("/nodes/") {
         let nid = pct_decode(subpath.strip_prefix("/nodes/").unwrap_or(""));
         return Some(
-            match http_node_delete_for_tenant_at(env.meta, &nid, env.uid, env.clock.now_ms()) {
-                Ok(Some(hash)) => {
+            match http_node_delete_for_tenant_at_with_updates(env.meta, &nid, env.uid, env.clock.now_ms()) {
+                Ok(Some((hash, updates))) => {
+                    broadcast_room_updates(env.ws_transport, &updates);
                     // Atomically close the node's `/api/node/ws` socket(s) (`node:<id>` + `tok:<hash>`) with 4401.
                     for tag in [format!("node:{nid}"), format!("tok:{hash}")] {
                         close_conns_by_tag(
@@ -512,19 +513,24 @@ where
         }
         ("POST", "/relay/rooms") => {
             let body: CreateRelayRoomInput = or_ret_some!(parse_json_body(req));
-            Some(resp_hub(http_relay_room_create(
-                env.meta, env.clock, env.id_gen, body,
-            )))
+            let res = http_relay_room_create(env.meta, env.clock, env.id_gen, body);
+            if let Ok(ref v) = res
+                && let Some(room) = v["room"]["name"].as_str()
+            {
+                broadcast_room_updated(env.ws_transport, room);
+            }
+            Some(resp_hub(res))
         }
         ("GET", "/workspaces") => Some(resp_hub(http_workspaces_list(env.meta))),
         ("POST", "/workspaces") => {
             let body: WorkspaceCreateInput = or_ret_some!(parse_json_body(req));
-            Some(resp_hub(http_workspace_create(
-                env.meta,
-                env.clock,
-                env.id_gen,
-                body,
-            )))
+            let res = http_workspace_create(env.meta, env.clock, env.id_gen, body);
+            if let Ok(ref v) = res
+                && let Some(room) = v["roomName"].as_str()
+            {
+                broadcast_room_updated(env.ws_transport, room);
+            }
+            Some(resp_hub(res))
         }
         ("PUT", s) if s.starts_with("/workspaces/agents/") => {
             let rest = s.strip_prefix("/workspaces/agents/").unwrap_or("");
@@ -552,7 +558,13 @@ where
             let id = pct_decode(id_raw);
             Some(if req.method == "PATCH" {
                 let body: WorkspacePatchInput = or_ret_some!(parse_json_body(req));
-                resp_hub(http_workspace_patch(env.meta, env.clock, &id, body))
+                let res = http_workspace_patch(env.meta, env.clock, &id, body);
+                if let Ok(ref v) = res
+                    && let Some(room) = v["roomName"].as_str()
+                {
+                    broadcast_room_updated(env.ws_transport, room);
+                }
+                resp_hub(res)
             } else {
                 match http_workspace_delete(env.meta, env.ws_transport, env.clock, &id) {
                     Ok(true) => HttpResponse::empty(204).with_no_store(),

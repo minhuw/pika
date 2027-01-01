@@ -2,12 +2,14 @@
 
 mod common;
 
+use std::collections::BTreeSet;
+
 use common::{Recorded, RecordingMeta, WorkerHarness, body_str, json_body};
 use pika_backend::maintenance::{plan_alarm_jobs, run_alarm_tick};
-use pika_backend::ws_hub::on_ws_close_at;
-use pika_core::catalog::{self, ClaimScheduleSlotOutcome, ClaimScheduleSlotParams, CloudAgentTurnBindingRow};
+use pika_backend::ws_hub::{WsAttachment, WsKind, on_ws_close_at};
+use pika_core::catalog::{self, ClaimScheduleSlotOutcome, ClaimScheduleSlotParams, CloudAgentTurnBindingRow, CloudTrustClass};
 use pika_core::sql_params;
-use pika_core::traits::{Clock, MAX_SQL_INT, Meta, MetaReadExt, SqlVal};
+use pika_core::traits::{Clock, IdGen, MAX_SQL_INT, Meta, MetaReadExt, SqlVal};
 use pika_edge::durable_object::next_control_plane_retry_alarm_ms;
 use serde_json::{Value, json};
 
@@ -448,6 +450,436 @@ async fn a_full_room_trims_at_most_64_messages_per_post() {
     assert_eq!(span(&h), (200_001, 65, 200_065), "at most 64 old messages go per post");
     post(&mut h, "two more").await;
     assert_eq!(span(&h), (200_000, 67, 200_066));
+}
+
+fn register_browser(h: &WorkerHarness, conn_id: &str, kind: WsKind) {
+    let att = WsAttachment {
+        conn_id: conn_id.into(),
+        kind,
+        accepted_at_ms: h.clock.now_ms(),
+        last_seen_ms: h.clock.now_ms(),
+        hello_done: true,
+        node_id: None,
+        token_hash: None,
+        owner_token_hash: None,
+        owner_token_id: None,
+        owner_session_hash: None,
+        capabilities: Vec::new(),
+        pairing_gen: None,
+        tenant_id: None,
+    };
+    let tags = att.tags();
+    h.ws.accept(att, tags);
+}
+
+#[tokio::test]
+async fn room_changes_broadcast_room_updated() {
+    let mut h = harness();
+    connect_agent_node(&mut h, "node-one", SESSION).await;
+    register_browser(&h, "b_node", WsKind::NodeBrowser);
+    register_browser(&h, "b_cloud", WsKind::CloudBrowser);
+    create_room(&mut h, ROOM, json!([])).await;
+    for cid in ["b_node", "b_cloud"] {
+        let _ = h.ws.take_inbox_json(cid);
+    }
+    let take = |h: &WorkerHarness| -> Vec<Value> {
+        let mut frames = Vec::new();
+        for cid in ["b_node", "b_cloud"] {
+            let one = h.ws.take_inbox_json(cid);
+            assert_eq!(one.len(), 1, "{cid}: {one:?}");
+            frames.push(one[0].clone());
+        }
+        frames
+    };
+    let check = |frames: &[Value]| {
+        for f in frames {
+            assert_eq!(f["type"], json!("room_updated"), "{f}");
+            assert_eq!(f["room"], json!(ROOM), "{f}");
+            assert!(f.get("seq").is_none() && f.get("updatedAt").is_none(), "{f}");
+        }
+    };
+
+    post(&mut h, "hello").await;
+    check(&take(&h));
+
+    let body = json!({ "sessionId": SESSION, "action": "add" });
+    let resp = h.post_json(&format!("/api/v1/relay/rooms/{ROOM}/members"), vec![], body).await;
+    assert_eq!(resp.status, 200, "{}", body_str(&resp));
+    check(&take(&h));
+
+    let body = json!({ "sessionId": SESSION, "action": "remove" });
+    let resp = h.post_json(&format!("/api/v1/relay/rooms/{ROOM}/members"), vec![], body).await;
+    assert_eq!(resp.status, 200, "{}", body_str(&resp));
+    check(&take(&h));
+
+    assert_eq!(h.delete(&format!("/api/v1/relay/rooms/{ROOM}")).await.status, 204);
+    check(&take(&h));
+}
+
+struct FixedId;
+
+impl IdGen for FixedId {
+    fn random_u128(&self) -> u128 {
+        7
+    }
+}
+
+fn browser_frames(h: &WorkerHarness, cids: &[&str]) -> Vec<Value> {
+    cids.iter()
+        .flat_map(|cid| h.ws.take_inbox_json(cid))
+        .filter(|f| f["type"] == "room_updated")
+        .collect()
+}
+
+#[tokio::test]
+async fn agent_and_bot_posts_broadcast_room_updated() {
+    let mut h = harness();
+    let (_node_id, node_cid) = connect_agent_node(&mut h, "node-one", SESSION).await;
+    let bot_id = create_bot(&mut h, "worker").await;
+    create_room(&mut h, ROOM, json!([SESSION])).await;
+    register_browser(&h, "b_node", WsKind::NodeBrowser);
+    register_browser(&h, "b_cloud", WsKind::CloudBrowser);
+    let cids = ["b_node", "b_cloud"];
+    let _ = browser_frames(&h, &cids);
+
+    let frames = h.send_ws(
+        &node_cid,
+        json!({ "type": "send", "clientId": "a1", "fromSessionId": SESSION, "room": ROOM, "text": "agent post" }),
+    );
+    assert!(frames.iter().any(|f| f["type"] == "sent" && f["status"] == "delivered"), "{frames:?}");
+    let sent = browser_frames(&h, &cids);
+    assert_eq!(sent.len(), 2, "{sent:?}");
+    for frame in sent {
+        assert_eq!((&frame["type"], &frame["room"]), (&json!("room_updated"), &json!(ROOM)), "{frame}");
+        assert!(frame.get("seq").is_none() && frame.get("updatedAt").is_none(), "{frame}");
+    }
+
+    let posted = pika_backend::ws_hub::post_cloud_bot_room_message(
+        &h.meta,
+        &h.ws,
+        &h.clock,
+        &h.id_gen,
+        pika_backend::ws_hub::CloudBotRoomPostInput {
+            conv_id: None,
+            bot_id,
+            room: ROOM.to_owned(),
+            text: "bot post".to_owned(),
+            parent_hops: 0,
+            sender_trust_class: CloudTrustClass::OwnerTrusted,
+            urgent: false,
+            reply_to: None,
+            mentions: vec![],
+            id: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(posted["status"], "delivered");
+    let sent = browser_frames(&h, &cids);
+    assert_eq!(sent.len(), 2, "{sent:?}");
+    for frame in sent {
+        assert_eq!((&frame["type"], &frame["room"]), (&json!("room_updated"), &json!(ROOM)), "{frame}");
+    }
+}
+
+#[tokio::test]
+async fn a_rolled_back_post_broadcasts_no_room_update() {
+    let mut h = harness();
+    create_room(&mut h, ROOM, json!([])).await;
+    register_browser(&h, "b_node", WsKind::NodeBrowser);
+    let _ = browser_frames(&h, &["b_node"]);
+    let id = FixedId.next_ulid(h.clock.now_ms());
+    h.exec(
+        "INSERT INTO relay_events (id, at, from_json, to_json, mentions_json, status, urgent, hops, text) \
+         VALUES (?1, 1, '{}', '{}', '[]', 'delivered', 0, 0, 'seed')",
+        sql_params!(&id),
+    );
+    let err = pika_backend::ws_hub::http_relay_post_message(
+        &h.meta,
+        &h.ws,
+        &h.clock,
+        &FixedId,
+        pika_backend::ws_hub::PostRelayMessageInput {
+            id: None,
+            to: None,
+            room: Some(ROOM.to_owned()),
+            text: "rolled back".to_owned(),
+            urgent: false,
+            reply_to: None,
+            mentions: vec![],
+        },
+    )
+    .unwrap_err();
+    assert!(format!("{err:?}").contains("relay_events.id") || format!("{err:?}").contains("500"), "{err:?}");
+    assert!(browser_frames(&h, &["b_node"]).is_empty());
+    assert_eq!(h.query_i64("SELECT COUNT(*) FROM relay_room_messages WHERE room = ?1", sql_params!(ROOM)), 0);
+    assert_eq!(h.query_i64("SELECT next_seq FROM relay_rooms WHERE name = ?1", sql_params!(ROOM)), 1);
+}
+
+#[tokio::test]
+async fn a_burst_of_posts_broadcasts_every_committed_update() {
+    let mut h = harness();
+    create_room(&mut h, ROOM, json!([])).await;
+    register_browser(&h, "b_node", WsKind::NodeBrowser);
+    let _ = browser_frames(&h, &["b_node"]);
+    for text in ["one", "two", "three"] {
+        post(&mut h, text).await;
+    }
+    let frames = browser_frames(&h, &["b_node"]);
+    assert_eq!(frames.len(), 3, "{frames:?}");
+    assert!(frames.iter().all(|f| f["type"] == "room_updated" && f["room"] == json!(ROOM) && f.get("seq").is_none()), "{frames:?}");
+}
+
+#[tokio::test]
+async fn agent_and_workspace_room_changes_broadcast_once_per_changed_room() {
+    let mut h = harness();
+    let (node_id, token) = h.create_node("node-one", false, None).await;
+    let cid = h.ws_connect("/api/node/ws", &format!("Bearer {token}")).await;
+    let _ = h.send_ws(
+        &cid,
+        json!({ "type": "hello", "host": "node-one", "version": "0.11.0", "capabilities": ["cloud_agent_v1"] }),
+    );
+    let _ = h.send_ws(
+        &cid,
+        json!({ "type": "session.upsert", "sessions": [{ "sessionId": SESSION, "name": "worker", "project": "p", "state": "idle" }] }),
+    );
+    register_browser(&h, "b_node", WsKind::NodeBrowser);
+    let _ = browser_frames(&h, &["b_node"]);
+
+    let ws = json_body(&h.post_json("/api/v1/workspaces", vec![], json!({ "name": "Core Team" })).await);
+    let ws_id = ws["id"].as_str().unwrap().to_owned();
+    let ws_room = ws["roomName"].as_str().unwrap().to_owned();
+    let frames = browser_frames(&h, &["b_node"]);
+    assert_eq!(frames.len(), 1, "{frames:?}");
+    assert_eq!(frames[0]["room"], json!(ws_room));
+
+    let renamed = h
+        .patch_json(&format!("/api/v1/workspaces/{ws_id}"), vec![], json!({ "name": "Design Team" }))
+        .await;
+    assert_eq!(renamed.status, 200);
+    let frames = browser_frames(&h, &["b_node"]);
+    assert_eq!(frames.len(), 1, "{frames:?}");
+    assert_eq!(frames[0]["room"], json!(ws_room));
+
+    let upsert = json!({
+        "type": "agent.upsert", "agentId": "ag-1", "kind": "agent",
+        "currentSessionId": SESSION, "sessionIds": [SESSION], "name": "Worker"
+    });
+    let _ = h.send_ws(&cid, upsert.clone());
+    assert!(browser_frames(&h, &["b_node"]).is_empty(), "creating an unplaced agent changes no room");
+
+    let assign = h
+        .put_json(&format!("/api/v1/workspaces/agents/{node_id}/ag-1"), vec![], json!({ "workspaceId": ws_id }))
+        .await;
+    assert_eq!(assign.status, 200);
+    let frames = browser_frames(&h, &["b_node"]);
+    assert_eq!(frames.len(), 1, "{frames:?}");
+    assert_eq!(frames[0]["room"], json!(ws_room));
+    assert_eq!(h.query_i64("SELECT COUNT(*) FROM relay_room_members WHERE room = ?1 AND session_id = ?2", sql_params!(&ws_room, SESSION)), 1);
+
+    let _ = h.send_ws(&cid, json!({ "type": "agent.sync", "agents": [upsert] }));
+    assert!(browser_frames(&h, &["b_node"]).is_empty(), "a sync that changes nothing sends no frame");
+
+    let _ = h.send_ws(
+        &cid,
+        json!({
+            "type": "agent.upsert", "agentId": "ag-1", "kind": "agent",
+            "currentSessionId": "sess-two", "sessionIds": [SESSION, "sess-two"], "name": "Worker"
+        }),
+    );
+    let frames = browser_frames(&h, &["b_node"]);
+    assert_eq!(frames.len(), 1, "{frames:?}");
+    assert_eq!(frames[0]["room"], json!(ws_room));
+    assert_eq!(h.query_i64("SELECT COUNT(*) FROM relay_room_members WHERE room = ?1 AND session_id = 'sess-two'", sql_params!(&ws_room)), 1);
+
+    let _ = h.send_ws(&cid, json!({ "type": "agent.remove", "agentId": "ag-1" }));
+    let frames = browser_frames(&h, &["b_node"]);
+    assert_eq!(frames.len(), 1, "{frames:?}");
+    assert_eq!(frames[0]["room"], json!(ws_room));
+    assert_eq!(h.query_i64("SELECT COUNT(*) FROM relay_room_members WHERE room = ?1", sql_params!(&ws_room)), 0);
+}
+
+#[tokio::test]
+async fn retention_removal_broadcasts_room_updated() {
+    let mut h = harness();
+    let now = h.clock.now_ms();
+    let archived = now - pika_core::gc::ARCHIVED_PROJECT_ROOM_TTL_MS - 1_000;
+    h.exec(
+        "INSERT INTO relay_rooms (name, topic, created_at, updated_at, next_seq, kind, project_key, archived_at) \
+         VALUES ('proj-old', 'old', 1, 2, 1, 'project', 'repo:github.com/o/old', ?1)",
+        sql_params!(archived),
+    );
+    register_browser(&h, "b_node", WsKind::NodeBrowser);
+    let _ = browser_frames(&h, &["b_node"]);
+    h.run_alarm(UID).await;
+    let frames = browser_frames(&h, &["b_node"]);
+    assert_eq!(frames.len(), 1, "{frames:?}");
+    assert_eq!(frames[0], json!({ "type": "room_updated", "room": "proj-old" }));
+    assert_eq!(h.query_i64("SELECT COUNT(*) FROM relay_rooms WHERE name = 'proj-old'", &[]), 0);
+}
+
+#[tokio::test]
+async fn node_deletion_broadcasts_room_updated() {
+    let mut h = harness();
+    let (node_id, cid) = connect_agent_node(&mut h, "node-one", SESSION).await;
+    register_browser(&h, "b_node", WsKind::NodeBrowser);
+    let ws = json_body(&h.post_json("/api/v1/workspaces", vec![], json!({ "name": "Core Team" })).await);
+    let ws_id = ws["id"].as_str().unwrap().to_owned();
+    let ws_room = ws["roomName"].as_str().unwrap().to_owned();
+    let _ = browser_frames(&h, &["b_node"]);
+    let upsert = json!({
+        "type": "agent.upsert", "agentId": "ag-1", "kind": "agent",
+        "currentSessionId": SESSION, "sessionIds": [SESSION], "name": "Worker"
+    });
+    let _ = h.send_ws(&cid, upsert);
+    assert!(browser_frames(&h, &["b_node"]).is_empty());
+    assert_eq!(
+        h.put_json(&format!("/api/v1/workspaces/agents/{node_id}/ag-1"), vec![], json!({ "workspaceId": ws_id }))
+            .await
+            .status,
+        200
+    );
+    let frames = browser_frames(&h, &["b_node"]);
+    assert_eq!(frames.len(), 1, "{frames:?}");
+    assert_eq!(frames[0]["room"], json!(ws_room));
+
+    assert_eq!(h.delete(&format!("/api/v1/nodes/{node_id}")).await.status, 204);
+    let frames = browser_frames(&h, &["b_node"]);
+    assert_eq!(frames.len(), 1, "{frames:?}");
+    assert_eq!((&frames[0]["type"], &frames[0]["room"]), (&json!("room_updated"), &json!(ws_room)));
+    assert_eq!(h.query_i64("SELECT COUNT(*) FROM relay_room_members WHERE room = ?1", sql_params!(&ws_room)), 0);
+}
+
+#[tokio::test]
+async fn a_sync_that_changes_members_broadcasts_room_updated() {
+    let mut h = harness();
+    let (node_id, cid) = connect_agent_node(&mut h, "node-one", SESSION).await;
+    register_browser(&h, "b_node", WsKind::NodeBrowser);
+    let ws = json_body(&h.post_json("/api/v1/workspaces", vec![], json!({ "name": "Core Team" })).await);
+    let ws_id = ws["id"].as_str().unwrap().to_owned();
+    let ws_room = ws["roomName"].as_str().unwrap().to_owned();
+    let _ = browser_frames(&h, &["b_node"]);
+    let _ = h.send_ws(&cid, json!({ "type": "agent.upsert", "agentId": "ag-1", "kind": "agent", "currentSessionId": SESSION, "sessionIds": [SESSION], "name": "Worker" }));
+    assert_eq!(
+        h.put_json(&format!("/api/v1/workspaces/agents/{node_id}/ag-1"), vec![], json!({ "workspaceId": ws_id }))
+            .await
+            .status,
+        200
+    );
+    let frames = browser_frames(&h, &["b_node"]);
+    assert_eq!(frames.len(), 1, "{frames:?}");
+
+    let synced = json!({
+        "agentId": "ag-1", "kind": "agent", "currentSessionId": "sess-two",
+        "sessionIds": [SESSION, "sess-two"], "name": "Worker"
+    });
+    let _ = h.send_ws(&cid, json!({ "type": "agent.sync", "agents": [synced] }));
+    let frames = browser_frames(&h, &["b_node"]);
+    assert_eq!(frames.len(), 1, "{frames:?}");
+    assert_eq!(frames[0]["room"], json!(ws_room));
+    assert_eq!(
+        h.query_i64(
+            "SELECT COUNT(*) FROM relay_room_members WHERE room = ?1 AND session_id = 'sess-two'",
+            sql_params!(&ws_room)
+        ),
+        1
+    );
+    assert_eq!(
+        h.query_i64(
+            "SELECT COUNT(*) FROM relay_room_members WHERE room = ?1 AND session_id = ?2",
+            sql_params!(&ws_room, SESSION)
+        ),
+        0
+    );
+    let _ = h.send_ws(&cid, json!({ "type": "agent.sync", "agents": [synced] }));
+    assert!(browser_frames(&h, &["b_node"]).is_empty(), "a sync with the same members sends no frame");
+}
+
+#[tokio::test]
+async fn project_room_lifecycle_broadcasts_room_updated() {
+    let mut h = harness();
+    let (_node_id, cid) = connect_agent_node(&mut h, "node-one", SESSION).await;
+    register_browser(&h, "b_node", WsKind::NodeBrowser);
+    let _ = browser_frames(&h, &["b_node"]);
+    let pk = "repo:https://github.com/o/proj";
+    let agent = |aid: &str, sid: &str| {
+        json!({
+            "type": "agent.upsert", "agentId": aid, "kind": "agent",
+            "currentSessionId": sid, "sessionIds": [sid],
+            "projectKey": pk, "projectName": "proj", "projectRoot": "/work/proj",
+            "cwd": "/work/proj", "name": format!("Worker {aid}")
+        })
+    };
+    let _ = h.send_ws(&cid, agent("ag-1", "sess-p1"));
+    assert!(browser_frames(&h, &["b_node"]).is_empty(), "one active agent creates no project room");
+    let _ = h.send_ws(&cid, agent("ag-2", "sess-p2"));
+    let frames = browser_frames(&h, &["b_node"]);
+    assert_eq!(frames.len(), 1, "{frames:?}");
+    let room = frames[0]["room"].as_str().unwrap().to_owned();
+    assert!(room.starts_with("proj-"), "{room}");
+    let detail = json_body(&h.get(&format!("/api/v1/relay/rooms/{room}")).await);
+    assert_eq!(detail["room"]["members"].as_array().unwrap().len(), 2);
+
+    let _ = h.send_ws(&cid, json!({ "type": "agent.remove", "agentId": "ag-2" }));
+    let frames = browser_frames(&h, &["b_node"]);
+    assert_eq!(frames.len(), 1, "{frames:?}");
+    assert_eq!(frames[0]["room"], json!(room));
+    let _ = h.send_ws(&cid, json!({ "type": "agent.remove", "agentId": "ag-1" }));
+    let frames = browser_frames(&h, &["b_node"]);
+    assert_eq!(frames.len(), 1, "{frames:?}");
+    assert_eq!(frames[0]["room"], json!(room));
+    assert_eq!(h.query_i64("SELECT COUNT(*) FROM relay_rooms WHERE name = ?1", sql_params!(&room)), 0);
+}
+
+#[tokio::test]
+async fn project_room_eviction_broadcasts_room_updated() {
+    let mut h = harness();
+    let (_node_id, cid) = connect_agent_node(&mut h, "node-one", SESSION).await;
+    register_browser(&h, "b_node", WsKind::NodeBrowser);
+    let _ = browser_frames(&h, &["b_node"]);
+    let base = h.clock.now_ms();
+    h.meta
+        .tx(|tx| {
+            for i in 0..200 {
+                tx.execute(
+                    "INSERT INTO relay_rooms (name, topic, created_at, updated_at, next_seq, kind, project_key, archived_at) \
+                     VALUES (?1, 'p', ?2, ?2, 1, 'project', ?3, ?4)",
+                    sql_params!(
+                        format!("proj-old-{i:03}"),
+                        base,
+                        format!("repo:github.com/o/old-{i:03}"),
+                        base - 10_000 + i
+                    ),
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    let pk = "repo:https://github.com/o/evict";
+    let agent = |aid: &str, sid: &str| {
+        json!({
+            "type": "agent.upsert", "agentId": aid, "kind": "agent",
+            "currentSessionId": sid, "sessionIds": [sid],
+            "projectKey": pk, "projectName": "evict", "projectRoot": "/work/evict",
+            "cwd": "/work/evict", "name": format!("Worker {aid}")
+        })
+    };
+    let _ = h.send_ws(&cid, agent("ag-1", "sess-e1"));
+    let _ = h.send_ws(&cid, agent("ag-2", "sess-e2"));
+    let frames = browser_frames(&h, &["b_node"]);
+    let rooms: BTreeSet<String> = frames
+        .iter()
+        .filter_map(|f| f["room"].as_str().map(str::to_owned))
+        .collect();
+    assert!(rooms.contains("proj-old-000"), "{frames:?}");
+    let new_room = h
+        .query_opt_str(
+            "SELECT name FROM relay_rooms WHERE kind = 'project' AND project_key = ?1",
+            sql_params!(pk),
+        )
+        .unwrap();
+    assert!(rooms.contains(&new_room), "{frames:?}");
+    assert_eq!(h.query_i64("SELECT COUNT(*) FROM relay_rooms WHERE name = 'proj-old-000'", &[]), 0);
+    assert_eq!(h.query_i64("SELECT COUNT(*) FROM relay_rooms WHERE kind = 'project'", &[]), 200);
 }
 
 /// The store of the harness refuses what a Durable Object refuses, so each call here also checks every

@@ -27,7 +27,8 @@ use super::helpers::{
     val_str, val_str_cap, val_str_list, valid_relay_message_id, valid_room_name, valid_session_id,
 };
 use super::rooms::{
-    RoomMemberUpsert, build_room_summary_from_row_tx, room_kind_tx, upsert_room_member_tx,
+    RoomMemberUpsert, RoomTracker, broadcast_room_updates, build_room_summary_from_row_tx,
+    room_kind_tx, upsert_room_member_tx,
 };
 use super::{
     MAILBOX_TTL_MS, RELAY_DEVICE_RATE_PER_MIN, RELAY_MAX_CATALOG_SESSIONS,
@@ -365,14 +366,16 @@ pub(super) fn handle_relay_ws_frame<M: Meta>(
             let nid = node_id.clone();
             let agent_payload = val.get("agent").unwrap_or(val);
             let outcome = meta.tx(|tx| {
+                let mut tracker = RoomTracker::default();
                 let Some(agent_res) =
-                    reconcile_node_agent_tx(tx, id_gen, &nid, agent_payload, now)?
+                    reconcile_node_agent_tx(tx, id_gen, &nid, agent_payload, now, &mut tracker)?
                 else {
                     return Ok(None);
                 };
                 for pk in &agent_res.affected_project_keys {
-                    reconcile_project_room_tx(tx, id_gen, pk, now)?;
+                    reconcile_project_room_tx(tx, id_gen, pk, now, &mut tracker)?;
                 }
+                let updates = tracker.changes_tx(tx)?;
                 let rooms = list_agent_rooms_tx(
                     tx,
                     agent_res.current_session_id.as_deref(),
@@ -384,27 +387,36 @@ pub(super) fn handle_relay_ws_frame<M: Meta>(
                     "projectKey": agent_res.project_key,
                     "rooms": rooms,
                 });
-                Ok(Some((agent_res, rooms, assignment)))
+                Ok(Some((agent_res, rooms, assignment, updates)))
             })?;
             let resp = match outcome {
-                Some((agent_res, rooms, assignment)) => json!({
-                    "type": "agent.upsert.ok",
-                    "agentId": agent_res.agent_id,
-                    "workspaceId": agent_res.workspace_id,
-                    "projectKey": agent_res.project_key,
-                    "rooms": rooms,
-                    "assignments": [assignment],
-                }),
+                Some((agent_res, rooms, assignment, updates)) => {
+                    broadcast_room_updates(transport, &updates);
+                    json!({
+                        "type": "agent.upsert.ok",
+                        "agentId": agent_res.agent_id,
+                        "workspaceId": agent_res.workspace_id,
+                        "projectKey": agent_res.project_key,
+                        "rooms": rooms,
+                        "assignments": [assignment],
+                    })
+                }
                 None => json!({ "type": "agent.upsert.ok", "skipped": true, "assignments": [] }),
             };
             send_json(transport, &att.conn_id, &resp);
         }
         "agent.remove" => {
-            let removed = if let Some(aid) = val_str(val, &["agentId"]) {
-                meta.tx(|tx| remove_node_agent_tx(tx, id_gen, node_id, aid, now))?
+            let (removed, updates) = if let Some(aid) = val_str(val, &["agentId"]) {
+                meta.tx(|tx| {
+                    let mut tracker = RoomTracker::default();
+                    let removed =
+                        remove_node_agent_tx(tx, id_gen, node_id, aid, now, &mut tracker)?;
+                    Ok::<_, anyhow::Error>((removed, tracker.changes_tx(tx)?))
+                })?
             } else {
-                false
+                (false, BTreeSet::new())
             };
+            broadcast_room_updates(transport, &updates);
             send_json(
                 transport,
                 &att.conn_id,
@@ -427,12 +439,15 @@ pub(super) fn handle_relay_ws_frame<M: Meta>(
                 return Ok(());
             }
             let nid = node_id.clone();
-            let (assignments, rooms_payload) = meta.tx(|tx| {
+            let (assignments, rooms_payload, updates) = meta.tx(|tx| {
+                let mut tracker = RoomTracker::default();
                 let mut affected_pks: BTreeSet<String> = BTreeSet::new();
                 let mut reconciled = Vec::new();
                 let mut seen_agent_ids: HashSet<String> = HashSet::new();
                 for item in &agents_arr {
-                    if let Some(res) = reconcile_node_agent_tx(tx, id_gen, &nid, item, now)? {
+                    if let Some(res) =
+                        reconcile_node_agent_tx(tx, id_gen, &nid, item, now, &mut tracker)?
+                    {
                         seen_agent_ids.insert(res.agent_id.clone());
                         affected_pks.extend(res.affected_project_keys.iter().cloned());
                         reconciled.push(res);
@@ -445,12 +460,12 @@ pub(super) fn handle_relay_ws_frame<M: Meta>(
                     )?;
                     for aid in existing_ids {
                         if !seen_agent_ids.contains(&aid) {
-                            let _ = remove_node_agent_tx(tx, id_gen, &nid, &aid, now)?;
+                            remove_node_agent_tx(tx, id_gen, &nid, &aid, now, &mut tracker)?;
                         }
                     }
                 }
                 for pk in &affected_pks {
-                    reconcile_project_room_tx(tx, id_gen, pk, now)?;
+                    reconcile_project_room_tx(tx, id_gen, pk, now, &mut tracker)?;
                 }
                 let mut assignments = Vec::with_capacity(reconciled.len());
                 let mut room_names: BTreeSet<String> = BTreeSet::new();
@@ -467,6 +482,7 @@ pub(super) fn handle_relay_ws_frame<M: Meta>(
                 }
                 let dev_names = load_device_names(tx)?;
                 let handles = load_session_handles_tx(tx)?;
+                let updates = tracker.changes_tx(tx)?;
                 let mut rooms_out = Vec::new();
                 for rname in room_names {
                     if let Some(rrow) = tx.query_opt(
@@ -479,8 +495,9 @@ pub(super) fn handle_relay_ws_frame<M: Meta>(
                         )?);
                     }
                 }
-                Ok((assignments, rooms_out))
+                Ok((assignments, rooms_out, updates))
             })?;
+            broadcast_room_updates(transport, &updates);
             send_json(
                 transport,
                 &att.conn_id,
@@ -498,9 +515,11 @@ pub(super) fn handle_relay_ws_frame<M: Meta>(
                 !rname.is_empty() && !sid.is_empty()
             };
             if valid {
-                meta.tx(|tx| {
+                let updates = meta.tx(|tx| {
                     // RFC-008 §4.2.1: silently ignore managed rooms (`workspace` / `project`).
+                    let mut tracker = RoomTracker::default();
                     if room_kind_tx(tx, &rname)?.as_deref() == Some("custom") {
+                        tracker.watch_tx(tx, &rname)?;
                         if msg_type == "room.join" {
                             let cwd_opt = tx
                                 .query_scalar::<Option<String>>(
@@ -521,8 +540,9 @@ pub(super) fn handle_relay_ws_frame<M: Meta>(
                             )?;
                         }
                     }
-                    Ok(())
+                    tracker.changes_tx(tx)
                 })?;
+                broadcast_room_updates(transport, &updates);
             }
         }
         "state" => {

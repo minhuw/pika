@@ -19,7 +19,7 @@ use super::helpers::{
     set_opt, val_str_list,
 };
 use super::lifecycle::on_ws_close;
-use super::rooms::detach_session_from_rooms_tx;
+use super::rooms::{RoomTracker, detach_sessions_from_rooms_tx, watch_session_rooms_tx};
 use super::{
     HubHttpError, NODE_MAX_CHANNELS, NODE_MAX_FRAME_BYTES, NODE_OPEN_RATE_PER_MIN,
     WS_CLOSE_BAD_FRAME, WS_CLOSE_FORBIDDEN, WS_CLOSE_GONE, WS_CLOSE_RATE_LIMITED, WsAttachment,
@@ -183,6 +183,22 @@ pub fn broadcast_attention_item(transport: &dyn WsTransport, item: &AttentionIte
         item.bot_id.as_deref(),
         item.updated_at,
     );
+}
+
+/// Broadcasts a `room_updated` wakeup frame to BOTH `NodeBrowser` and `CloudBrowser` sockets.
+pub fn broadcast_room_updated(transport: &dyn WsTransport, room: &str) {
+    let frame = json!({
+        "type": "room_updated",
+        "room": room,
+    })
+    .to_string();
+    for tag in [WsKind::NodeBrowser.kind_tag(), WsKind::CloudBrowser.kind_tag()] {
+        for (cid, att) in transport.list_conns_with_tag(tag) {
+            if matches!(att.kind, WsKind::NodeBrowser | WsKind::CloudBrowser) {
+                transport.send_text(&cid, &frame);
+            }
+        }
+    }
 }
 
 /// Broadcasts a non-fatal `cloud_conv_status` wakeup frame to BOTH `NodeBrowser`
@@ -751,18 +767,18 @@ pub fn http_node_delete_at<M: Meta>(
     node_id: &str,
     now_ms: i64,
 ) -> Result<Option<String>, HubHttpError> {
-    http_node_delete_inner(meta, node_id, None, now_ms)
+    http_node_delete_inner(meta, node_id, None, now_ms).map(|found| found.map(|(hash, _)| hash))
 }
 
 /// Revokes and deletes a node, recording its token hash in `revoked_node_tokens` under `tenant_id`
 /// BEFORE deleting from `nodes` so offline revoked nodes reliably receive `401 node_revoked` on
-/// reconnect (`RFC-015` §6.2, `RFC-016` §2.1).
-pub fn http_node_delete_for_tenant_at<M: Meta>(
+/// reconnect (`RFC-015` §6.2, `RFC-016` §2.1), and returning the rooms whose members changed.
+pub fn http_node_delete_for_tenant_at_with_updates<M: Meta>(
     meta: &M,
     node_id: &str,
     tenant_id: &str,
     now_ms: i64,
-) -> Result<Option<String>, HubHttpError> {
+) -> Result<Option<(String, BTreeSet<String>)>, HubHttpError> {
     http_node_delete_inner(meta, node_id, Some(tenant_id), now_ms)
 }
 
@@ -771,7 +787,7 @@ fn http_node_delete_inner<M: Meta>(
     node_id: &str,
     tenant_id: Option<&str>,
     now_ms: i64,
-) -> Result<Option<String>, HubHttpError> {
+) -> Result<Option<(String, BTreeSet<String>)>, HubHttpError> {
     meta.tx(|tx| {
         let Some(hash) = tx.query_scalar::<String>(
             "SELECT token_hash FROM nodes WHERE id = ?1",
@@ -802,20 +818,35 @@ fn http_node_delete_inner<M: Meta>(
             }
             node_sids.extend(parse_session_ids_json(row.get_opt_str(1)?));
         }
-        for sid in &node_sids {
-            detach_session_from_rooms_tx(tx, sid)?;
+        let mut tracker = RoomTracker::default();
+        watch_session_rooms_tx(tx, &mut tracker, &node_sids)?;
+        for pk in &affected_pks {
+            for room in tx.query_col::<String>(
+                "SELECT name FROM relay_rooms WHERE kind = 'project' AND project_key = ?1",
+                sql_params!(pk),
+            )? {
+                tracker.watch_tx(tx, &room)?;
+            }
         }
+        detach_sessions_from_rooms_tx(tx, &node_sids)?;
         tx.execute(
             "DELETE FROM node_agents WHERE node_id = ?1",
             sql_params!(node_id),
         )?;
         for pk in &affected_pks {
-            reconcile_project_room_tx(tx, &crate::platform::CryptoIdGen, pk, now_ms)?;
+            reconcile_project_room_tx(
+                tx,
+                &crate::platform::CryptoIdGen,
+                pk,
+                now_ms,
+                &mut tracker,
+            )?;
         }
+        let updates = tracker.changes_tx(tx)?;
         set_node_document_access(tx, node_id, false, now_ms)?;
         delete_node_cloud_state_tx(tx, node_id)?;
         tx.execute("DELETE FROM nodes WHERE id = ?1", sql_params!(node_id))?;
-        Ok(Some(hash))
+        Ok(Some((hash, updates)))
     })
     .map_err(HubHttpError::from_err)
 }

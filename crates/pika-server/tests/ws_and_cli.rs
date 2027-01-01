@@ -12,7 +12,9 @@ use pika::ServerRuntime;
 use pika::config::{AuthMode, ServerConfig};
 use pika::runtime::{SystemClock, UlidIdGen};
 use pika_backend::auth::mint_owner_token;
+use pika_backend::jobs::JobMessage;
 use pika_backend::ws_hub::{WS_CLOSE_UNAUTHORIZED, http_node_create, http_node_delete_at};
+use pika_core::traits::{Clock, Meta, MetaReadExt};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio_tungstenite::tungstenite::Message;
@@ -98,6 +100,56 @@ async fn node_ws_roundtrip_origin_check_and_out_of_process_revocation() {
     .await
     .unwrap();
     assert!(nodes_after["items"].as_array().unwrap().is_empty());
+
+    task.abort();
+    rt.shutdown().await;
+}
+
+#[tokio::test]
+async fn retention_removal_broadcasts_room_updated_on_the_native_server() {
+    let dir = TempDir::new().unwrap();
+    let mut cfg = ServerConfig::new(dir.path()).unwrap();
+    cfg.auth = AuthMode::Password;
+    cfg.password = Some("ws-test-password-123".into());
+    cfg.prices = None;
+    cfg.nodes.enabled = true;
+    cfg.relay.enabled = true;
+
+    let (addr, rt, task) = spawn_test_server(cfg).await;
+    let user = rt.users.get_or_open("default").unwrap();
+    let owner_tok = mint_owner_token(user.meta.as_ref(), &SystemClock, &UlidIdGen, "e2e").unwrap();
+    let mut browser_ws = connect_bearer_ws(addr, "/api/v1/node/connect", &owner_tok.token).await;
+    assert_eq!(next_json(&mut browser_ws).await["type"], "welcome");
+
+    let archived = SystemClock.now_ms() - pika_core::gc::ARCHIVED_PROJECT_ROOM_TTL_MS - 1_000;
+    user.meta
+        .tx(|tx| {
+            tx.execute(
+                "INSERT INTO relay_rooms (name, topic, created_at, updated_at, next_seq, kind, project_key, archived_at) \
+                 VALUES ('proj-old', 'old', 1, 2, 1, 'project', 'repo:github.com/o/old', ?1)",
+                &[pika_core::traits::SqlVal::Int(archived)],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    rt.jobs.enqueue(JobMessage::SweepGc { uid: "default".to_owned(), req_id: None });
+    let frame = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let value = next_json(&mut browser_ws).await;
+            if value["type"] == "room_updated" {
+                return value;
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for room_updated");
+    assert_eq!(frame, json!({ "type": "room_updated", "room": "proj-old" }));
+    assert_eq!(
+        user.meta
+            .read(|r| r.query_count("SELECT COUNT(*) FROM relay_rooms WHERE name = 'proj-old'", &[]))
+            .unwrap(),
+        0
+    );
 
     task.abort();
     rt.shutdown().await;

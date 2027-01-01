@@ -1389,9 +1389,10 @@ impl<M: Meta, O: Objects> AlarmTick<'_, M, O> {
         if self.read(|r| is_gc_due(r, now_ms))? {
             let stats =
                 sweep_gc(self.cfg, self.meta, self.objs, self.clock, DEFAULT_GC_BATCH_LIMIT).await?;
+            let gc_has_more = stats.has_more;
             self.report.gc = Some(stats);
             // `has_more` does not cover the rows beyond a batch limit.
-            self.leftover |= stats.has_more || self.read(|r| is_gc_due(r, now_ms))?;
+            self.leftover |= gc_has_more || self.read(|r| is_gc_due(r, now_ms))?;
         }
         Ok(())
     }

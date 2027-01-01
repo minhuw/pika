@@ -2750,6 +2750,15 @@ describe("outer frame ceiling and inner JSON budgets", () => {
 	});
 });
 
+describe("room_updated frames", () => {
+	it("round-trips room_updated with room alone", () => {
+		const frame = { type: "room_updated", room: "ops" };
+		expect(parseServerToClient(roundTrip({ ...frame, extraFuture: true }))).toEqual({ ok: true, message: frame });
+		expect(parseServerToClient({ type: "room_updated", room: "" })).toMatchObject({ ok: false });
+		expect(parseServerToClient({ type: "room_updated", room: "x".repeat(66) })).toMatchObject({ ok: false });
+	});
+});
+
 describe("unified AttentionItem projection & attention_updated frames", () => {
 	const wsLimits = { heartbeatSeconds: 20, maxFrameBytes: LIMITS.maxFrameBytes, maxChannels: 64 };
 

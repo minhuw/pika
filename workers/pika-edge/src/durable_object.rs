@@ -2714,6 +2714,14 @@ mod wasm_do {
                             if let Some(alarm_ms) = resp.followup_alarm_ms(clock.now_ms()) {
                                 let _ = self.schedule_alarm_at(alarm_ms).await;
                             }
+                            if let pika_backend::split_rpc::JobBeginRpcResp::SweepGc { deleted_rooms, .. } = &resp {
+                                let ws_transport = WasmWsTransport { state: &self.state };
+                                for room in deleted_rooms {
+                                    pika_backend::ws_hub::broadcast_room_updated(
+                                        &ws_transport, room,
+                                    );
+                                }
+                            }
                             json_response(200, &resp)
                         }
                         Err(e) => api_err_response(ApiError::from_core_for_do_rpc(&e)),

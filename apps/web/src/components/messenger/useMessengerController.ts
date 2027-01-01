@@ -28,6 +28,10 @@ export interface UseMessengerControllerParams {
 	liveAgents?: LiveAgents;
 	/** The address of the server whose documents a message can name (`serverAddress`). Absent: documents are off. */
 	documentsServer?: string;
+	/** The browser socket is open, so room updates arrive as frames and polling is slow. */
+	live?: boolean;
+	/** `relay/sessions` has answered once, so its presence can be laid over room members. */
+	sessionsLoaded?: boolean;
 }
 
 function usePageVisible(): boolean {
@@ -55,6 +59,8 @@ export function useMessengerController({
 	onSelectThread,
 	liveAgents: live = NO_LIVE_AGENTS,
 	documentsServer,
+	live: liveSocket = false,
+	sessionsLoaded = true,
 }: UseMessengerControllerParams) {
 	const api = useApi();
 	const readerMode = useMediaQuery(READER_QUERY);
@@ -114,6 +120,8 @@ export function useMessengerController({
 		search,
 		onCloseDeleteDialog: () => setConfirmingDelete(false),
 		onClearSelection: () => selectThread(null),
+		live: liveSocket,
+		sessionsLoaded,
 	});
 
 	const { resolvedSelection, resolvedKey, resolvedKeyRef, activeRoom, activeDm, messages, messagesById, roomBots } = data;

@@ -58,10 +58,11 @@ export function ChatroomsPage({ baseRoute = "/chatrooms" }: { baseRoute?: string
 		[baseRoute, navigate],
 	);
 
-	const { health, sessions, events, availability, now } = useRelayLiveFeed({
+	const { health, sessions, events, availability, now, live, sessionsLoaded } = useRelayLiveFeed({
 		signingOut,
 		cancelRoomQueries: true,
 		tickOnlyWhenOn: true,
+		roomUpdates: true,
 	});
 
 	if (availability === "loading") {
@@ -104,6 +105,8 @@ export function ChatroomsPage({ baseRoute = "/chatrooms" }: { baseRoute?: string
 				selectedThread={selectedThread}
 				hasUrlSelection={hasUrlSelection}
 				onSelectThread={handleSelectThread}
+				live={live}
+				sessionsLoaded={sessionsLoaded}
 				{...(documents ? { documents, documentsServer: documents.places.server } : {})}
 			/>
 		</div>

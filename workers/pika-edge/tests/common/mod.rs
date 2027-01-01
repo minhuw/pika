@@ -1094,6 +1094,11 @@ impl WorkerHarness {
             .await
             .expect("alarm tick");
         assert!(report.failures.is_empty(), "alarm tick failed: {:?}", report.failures);
+        if let Some(gc) = &report.gc {
+            for room in &gc.deleted_rooms {
+                pika_backend::ws_hub::broadcast_room_updated(&self.ws, room);
+            }
+        }
     }
 
     pub fn query_i64(&self, sql: &str, params: &[SqlVal]) -> i64 {

@@ -5,6 +5,7 @@ import {
 	hasCloudBotsFeature,
 	isBotsCloudRequired,
 	isRelayDisabled,
+	RELAY_LIVE_POLL_MS,
 	RELAY_POLL_MS,
 	RELAY_ROOMS_KEY,
 	relayRoomKey,
@@ -26,6 +27,16 @@ import {
 } from "./helpers";
 import type { DmThread, RoomThread, ThreadSelection } from "./types";
 
+function overlayPresence(room: RelayRoom, online: ReadonlyMap<string, OnlineSession>): RelayRoom {
+	return {
+		...room,
+		members: room.members.map((member) => {
+			const session = online.get(member.sessionId);
+			return { ...member, state: session?.state ?? "offline", online: Boolean(session) };
+		}),
+	};
+}
+
 export function useMessengerData({
 	enabled = true,
 	sessions,
@@ -35,6 +46,8 @@ export function useMessengerData({
 	search,
 	onCloseDeleteDialog,
 	onClearSelection,
+	live = false,
+	sessionsLoaded = true,
 }: {
 	enabled?: boolean;
 	sessions: readonly OnlineSession[];
@@ -44,6 +57,8 @@ export function useMessengerData({
 	search: string;
 	onCloseDeleteDialog: () => void;
 	onClearSelection: () => void;
+	live?: boolean;
+	sessionsLoaded?: boolean;
 }) {
 	const api = useApi();
 	const queryClient = useQueryClient();
@@ -55,14 +70,21 @@ export function useMessengerData({
 	const botsCloudAllowed = health.data !== undefined ? hasCloudBotsFeature(health.data) : !health.isPending;
 	const botsCloudUnavailable = botsUnavailableApi === api;
 
+	const pollMs = live ? RELAY_LIVE_POLL_MS : RELAY_POLL_MS;
 	const roomsQuery = useQuery({
 		queryKey: RELAY_ROOMS_KEY,
 		queryFn: () => api.relayRooms(),
 		enabled: enabled && !signingOut,
 		staleTime: 0,
-		refetchInterval: (query) => (!enabled || signingOut || isRelayDisabled(query.state.error) ? false : RELAY_POLL_MS),
+		refetchInterval: (query) => (!enabled || signingOut || isRelayDisabled(query.state.error) ? false : pollMs),
 	});
-	const rooms = roomsQuery.data?.items ?? [];
+	const overlaySessions = live && sessionsLoaded;
+	const rooms = useMemo(() => {
+		const items = roomsQuery.data?.items ?? [];
+		if (!overlaySessions) return items;
+		const online = new Map(sessions.map((session) => [session.id, session]));
+		return items.map((room) => overlayPresence(room, online));
+	}, [roomsQuery.data, overlaySessions, sessions]);
 
 	const botsQuery = useQuery({
 		queryKey: ["messenger", "bots"],
@@ -178,7 +200,7 @@ export function useMessengerData({
 			isRelayDisabled(query.state.error) ||
 			(query.state.error instanceof ApiError && query.state.error.status === 404)
 				? false
-				: RELAY_POLL_MS,
+				: pollMs,
 	});
 	const roomDetailIs404 = roomDetailQuery.error instanceof ApiError && roomDetailQuery.error.status === 404;
 	const newestRoomPage = roomDetailIs404 ? undefined : roomDetailQuery.data;
@@ -301,8 +323,10 @@ export function useMessengerData({
 
 	const activeRoom: RelayRoom | undefined = useMemo(() => {
 		if (resolvedSelection?.kind !== "room" || roomDetailIs404) return undefined;
-		return roomDetailQuery.data?.room ?? rooms.find((r) => r.name === resolvedSelection.room);
-	}, [resolvedSelection, roomDetailIs404, roomDetailQuery.data, rooms]);
+		const room = roomDetailQuery.data?.room ?? rooms.find((r) => r.name === resolvedSelection.room);
+		if (!room || !overlaySessions) return room;
+		return overlayPresence(room, new Map(sessions.map((session) => [session.id, session])));
+	}, [resolvedSelection, roomDetailIs404, roomDetailQuery.data, rooms, overlaySessions, sessions]);
 
 	const activeDm: DmThread | undefined = useMemo(() => {
 		if (resolvedSelection?.kind !== "dm") return undefined;

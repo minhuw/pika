@@ -1,12 +1,16 @@
 // Relay on the web: availability, the shared queries, and labels for sessions and messages (docs/RELAY.md).
 import { type QueryClient, type UseQueryResult, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useCallback, useEffect } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { ApiError, apiErrorCode, type PikaApi, useApi } from "./api";
 import { deviceLabel } from "./devices";
 import { plainDocuments } from "./documentRefs";
+import { withBase } from "./base";
 import { formatDuration } from "./format";
 import { useFailure, useNow } from "./hooks";
 import { readLocal, removeLocal, writeLocal } from "./storage";
+import type { RoomUpdated } from "../nodes/contract";
+import { useOptionalWorkspaceRuntime } from "../nodes/runtime";
+import { NodeSocket, nodeSocketUrl } from "../nodes/socket";
 import type { CloudCapability, CloudMode, Health, OnlineSession, RelayRejection, RelaySender, RelayTarget } from "./types";
 
 export type { CloudMode };
@@ -14,6 +18,8 @@ export type ServerHealth = Health;
 
 /** How often the Active sessions page polls sessions and messages while visible. */
 export const RELAY_POLL_MS = 3_000;
+/** How often Chatrooms polls while the browser socket is open; changes arrive as frames. */
+export const RELAY_LIVE_POLL_MS = 30_000;
 /** Relative times and online durations refresh this often between polls. */
 export const RELAY_CLOCK_MS = 10_000;
 /** How often the sidebar badge and the session page refresh the online sessions elsewhere. */
@@ -60,6 +66,141 @@ export function useHealth(): UseQueryResult<Health> {
 		retry: HEALTH_RETRIES,
 		refetchInterval: (query) => (query.state.status === "error" ? HEALTH_RETRY_MS : false),
 	});
+}
+
+/** Subscribes to `room_updated` frames from the open browser socket; returns whether the socket is open. */
+export function useRelayRoomUpdates(enabled: boolean): boolean {
+	const api = useApi();
+	const queryClient = useQueryClient();
+	const runtime = useOptionalWorkspaceRuntime();
+	const runtimeClient = runtime?.client;
+	const hasRuntime = runtime !== null;
+	const health = useHealth();
+	const [open, setOpen] = useState(false);
+	const socketAvailable = enabled && (hasNodesFeature(health.data) || hasCloudConversationsFeature(health.data));
+	const pendingRef = useRef({ list: false, rooms: new Set<string>(), openRooms: false, inFlight: false });
+	const visibleRef = useRef(typeof document === "undefined" || document.visibilityState !== "hidden");
+	const flushRef = useRef<() => void>(() => {});
+	flushRef.current = () => {
+		const pending = pendingRef.current;
+		if (!visibleRef.current || pending.inFlight) return;
+		if (!pending.list && pending.rooms.size === 0 && !pending.openRooms) return;
+		pending.inFlight = true;
+		void (async () => {
+			try {
+				while (visibleRef.current && (pending.list || pending.rooms.size > 0 || pending.openRooms)) {
+					const list = pending.list;
+					const rooms = [...pending.rooms];
+					const openRooms = pending.openRooms;
+					pending.list = false;
+					pending.rooms.clear();
+					pending.openRooms = false;
+					const retryList =
+						list && queryClient.isFetching({ queryKey: RELAY_ROOMS_KEY, type: "active" }) > 0;
+					const retryRooms = rooms.filter(
+						(room) => queryClient.isFetching({ queryKey: relayRoomKey(room), type: "active" }) > 0,
+					);
+					const retryOpenRooms =
+						openRooms &&
+						queryClient.isFetching({ queryKey: ["relay", "room"], type: "active" }) > 0;
+					const tasks: Promise<void>[] = [];
+					if (list) tasks.push(queryClient.invalidateQueries({ queryKey: RELAY_ROOMS_KEY }, { cancelRefetch: false }));
+					for (const room of rooms) {
+						tasks.push(queryClient.invalidateQueries({ queryKey: relayRoomKey(room) }, { cancelRefetch: false }));
+					}
+					if (openRooms) tasks.push(queryClient.invalidateQueries({ queryKey: ["relay", "room"] }, { cancelRefetch: false }));
+					await Promise.all(tasks);
+					if (retryList) pending.list = true;
+					for (const room of retryRooms) pending.rooms.add(room);
+					if (retryOpenRooms) pending.openRooms = true;
+				}
+			} finally {
+				pending.inFlight = false;
+				if (visibleRef.current && (pending.list || pending.rooms.size > 0 || pending.openRooms)) flushRef.current();
+			}
+		})();
+	};
+	useEffect(() => {
+		if (typeof document === "undefined") return;
+		const onVisibility = () => {
+			const visible = document.visibilityState !== "hidden";
+			const becameVisible = visible && !visibleRef.current;
+			visibleRef.current = visible;
+			if (becameVisible) flushRef.current();
+		};
+		document.addEventListener("visibilitychange", onVisibility);
+		return () => document.removeEventListener("visibilitychange", onVisibility);
+	}, []);
+	useEffect(() => {
+		if (!socketAvailable) {
+			setOpen(false);
+			return;
+		}
+		const onUpdated = (event: RoomUpdated) => {
+			const pending = pendingRef.current;
+			pending.rooms.add(event.room);
+			pending.list = true;
+			flushRef.current();
+		};
+		const onOpened = () => {
+			const pending = pendingRef.current;
+			pending.list = true;
+			pending.openRooms = true;
+			flushRef.current();
+		};
+		let disposed = false;
+		if (hasRuntime) {
+			if (!runtimeClient) {
+				setOpen(false);
+				return;
+			}
+			let wasOpen = runtimeClient.getSnapshot().status === "open";
+			const off = runtimeClient.onRoomUpdated(onUpdated);
+			const update = () => {
+				if (disposed) return;
+				const isOpen = runtimeClient.getSnapshot().status === "open";
+				setOpen(isOpen);
+				if (isOpen && !wasOpen) onOpened();
+				wasOpen = isOpen;
+			};
+			if (wasOpen) onOpened();
+			update();
+			const unsubscribe = runtimeClient.subscribe(update);
+			return () => {
+				disposed = true;
+				off();
+				unsubscribe();
+				setOpen(false);
+			};
+		}
+		if (typeof WebSocket === "undefined") {
+			setOpen(false);
+			return;
+		}
+		const socket = new NodeSocket(
+			nodeSocketUrl(withBase(api.base, "api/v1/node/connect?v=2"), api.origin ? { href: api.origin } : window.location),
+		);
+		let wasOpen = socket.status === "open";
+		const off = socket.onRoomUpdated(onUpdated);
+		const update = () => {
+			if (disposed) return;
+			const isOpen = socket.status === "open";
+			setOpen(isOpen);
+			if (isOpen && !wasOpen) onOpened();
+			wasOpen = isOpen;
+		};
+		if (wasOpen) onOpened();
+		update();
+		const unsubscribe = socket.subscribe(update);
+		return () => {
+			disposed = true;
+			off();
+			unsubscribe();
+			socket.dispose();
+			setOpen(false);
+		};
+	}, [socketAvailable, hasRuntime, runtimeClient, api.base, api.origin]);
+	return open;
 }
 
 /** Whether `/api/health` advertises physical `nodes` support. */
@@ -204,10 +345,17 @@ export function useOnlineSessions(pollMs: number | false, enabledOverride = true
  * used by `/active`, `/chatrooms`, `/workspace/active`, and `/workspace/chatrooms`.
  * Polling stops while the tab is hidden, when relay answers `relay_disabled`, and once signing out starts.
  */
-export function useRelayLiveFeed(opts: { signingOut: boolean; enabled?: boolean; cancelRoomQueries?: boolean; tickOnlyWhenOn?: boolean }) {
-	const { signingOut, enabled = true, cancelRoomQueries = false, tickOnlyWhenOn = false } = opts;
+export function useRelayLiveFeed(opts: {
+	signingOut: boolean;
+	enabled?: boolean;
+	cancelRoomQueries?: boolean;
+	tickOnlyWhenOn?: boolean;
+	roomUpdates?: boolean;
+}) {
+	const { signingOut, enabled = true, cancelRoomQueries = false, tickOnlyWhenOn = false, roomUpdates = false } = opts;
 	const api = useApi();
 	const queryClient = useQueryClient();
+	const live = useRelayRoomUpdates(enabled && !signingOut && roomUpdates);
 	const {
 		health,
 		sessions,
@@ -229,7 +377,8 @@ export function useRelayLiveFeed(opts: { signingOut: boolean; enabled?: boolean;
 	}, [signingOut, queryClient, cancelRoomQueries]);
 	const availability = relayAvailability(health, sessions.error, events.error);
 	const now = useNow(enabled && (tickOnlyWhenOn ? availability === "on" : true), RELAY_CLOCK_MS);
-	return { health, sessions, events, availability, now };
+	const sessionsLoaded = sessions.data !== undefined;
+	return { health, sessions, events, availability, now, live, sessionsLoaded };
 }
 
 const REASONS: Record<string, { short: string; long: string }> = {

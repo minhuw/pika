@@ -109,6 +109,7 @@ import {
 	type AgentTakeOverResult,
 	type AgentUIResponse,
 	type AttentionUpdated,
+	type RoomUpdated,
 	type BrowserInputEvent,
 	type Checkout,
 	type CheckoutSettings,
@@ -262,6 +263,7 @@ export class NodesClient {
 	#eventListeners = new Set<(node: string, event: NodeEvent) => void>();
 	#cloudStatusListeners = new Set<(event: CloudConvStatus) => void>();
 	#attentionUpdatedListeners = new Set<(event: AttentionUpdated) => void>();
+	#roomUpdatedListeners = new Set<(event: RoomUpdated) => void>();
 	#optPromptSeq = 0;
 	#priorityNode: string | undefined;
 	#startupTimers = new Map<string, { timer: ReturnType<typeof setTimeout>; channel: NodeChannel }>();
@@ -354,6 +356,9 @@ export class NodesClient {
 		this.#socket.onAttentionUpdated((event) => {
 			for (const listener of this.#attentionUpdatedListeners) listener(event);
 		});
+		this.#socket.onRoomUpdated((event) => {
+			for (const listener of this.#roomUpdatedListeners) listener(event);
+		});
 		this.#sync();
 	}
 
@@ -378,6 +383,7 @@ export class NodesClient {
 		this.#loadedEntriesLru.clear();
 		this.#cloudStatusListeners.clear();
 		this.#attentionUpdatedListeners.clear();
+		this.#roomUpdatedListeners.clear();
 		this.#socket?.dispose();
 	}
 
@@ -598,6 +604,12 @@ export class NodesClient {
 	onAttentionUpdated(listener: (event: AttentionUpdated) => void): () => void {
 		this.#attentionUpdatedListeners.add(listener);
 		return () => this.#attentionUpdatedListeners.delete(listener);
+	}
+
+	/** Subscribes to `room_updated` WS notifications pushed over `/api/v1/node/connect`. */
+	onRoomUpdated(listener: (event: RoomUpdated) => void): () => void {
+		this.#roomUpdatedListeners.add(listener);
+		return () => this.#roomUpdatedListeners.delete(listener);
 	}
 
 	// --- Pairing & TOFU Pins ---------------------------------------------------------------------------------

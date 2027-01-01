@@ -175,9 +175,10 @@ pub use lifecycle::{
 };
 pub use nodes::{
     authenticate_node, broadcast_attention_item, broadcast_attention_updated,
-    broadcast_cloud_conv_status, broadcast_nodes_to_browsers, broadcast_providers_sync_to_nodes,
+    broadcast_cloud_conv_status, broadcast_room_updated, broadcast_nodes_to_browsers, broadcast_providers_sync_to_nodes,
     build_cloud_browser_initial_frames, build_node_browser_initial_frames, http_node_create,
-    http_node_delete_at, http_node_delete_for_tenant_at, http_nodes_list, is_node_connected_online,
+    http_node_delete_at, http_node_delete_for_tenant_at_with_updates,
+    http_nodes_list, is_node_connected_online,
     list_connected_control_node_ids, push_bot_epoch_sync_to_control_nodes,
     push_pending_node_deletes,
 };
@@ -194,10 +195,10 @@ pub use relay_http::{
 pub(crate) use helpers::{resolve_session_owner_tx, valid_session_id};
 pub(crate) use rooms::{RoomMemberError, check_room_member_tx, member_rooms_tx};
 pub use rooms::{
-    CreateRelayRoomInput, RoomMemberActionInput, http_relay_node_room_action,
-    http_relay_room_create, http_relay_room_delete, http_relay_room_detail,
-    http_relay_room_member_apply, http_relay_room_members_list, http_relay_rooms_list,
-    http_relay_rooms_list_with_options,
+    CreateRelayRoomInput, RoomMemberActionInput, broadcast_room_updates,
+    http_relay_node_room_action, http_relay_room_create, http_relay_room_delete,
+    http_relay_room_detail, http_relay_room_member_apply, http_relay_room_members_list,
+    http_relay_rooms_list, http_relay_rooms_list_with_options,
 };
 pub use workspaces::{
     AssignAgentWorkspaceInput, WorkspaceCreateInput, WorkspacePatchInput,

@@ -57,6 +57,8 @@ pub enum JobBeginRpcResp {
         due: Vec<RetiredObjectRow>,
         #[serde(default)]
         has_more_sweeps: bool,
+        #[serde(default)]
+        deleted_rooms: std::collections::BTreeSet<String>,
     },
     /// `Seal` Stage-1 plan (`inline_bytes` stripped; QueueWorker lazily fetches inline chunks via
     /// `/__internal/read-tail-chunk` one chunk at a time while holding `QueueSealSlice`).
@@ -155,7 +157,7 @@ pub fn do_job_begin<M: Meta>(
         }
         JobMessage::SweepGc { .. } => {
             let batch_limit = DO_MAX_SQL_LIMIT;
-            let (expired_intents, has_more_sweeps) = meta
+            let (expired_intents, has_more_sweeps, deleted_rooms) = meta
                 .tx(|tx| {
                     let mut t = tx.tagged_tx(QueryTag::GcSweep);
                     let exp = catalog::expire_intents_to_retired_bounded(
@@ -164,7 +166,7 @@ pub fn do_job_begin<M: Meta>(
                         now_ms,
                         catalog::DEFAULT_EXPIRE_INTENTS_LIMIT,
                     )?;
-                    let rooms = catalog::sweep_expired_archived_project_rooms_bounded(
+                    let (rooms, deleted_rooms) = catalog::sweep_expired_archived_project_rooms_with_deleted(
                         &mut t,
                         now_ms.saturating_sub(gc::ARCHIVED_PROJECT_ROOM_TTL_MS),
                         catalog::DEFAULT_SWEEP_ARCHIVED_ROOMS_LIMIT,
@@ -174,7 +176,7 @@ pub fn do_job_begin<M: Meta>(
                         now_ms,
                         catalog::CLOUD_IDEMPOTENCY_SWEEP_LIMIT,
                     )?;
-                    Ok((exp.count, exp.has_more || rooms.has_more || idem.has_more))
+                    Ok((exp.count, exp.has_more || rooms.has_more || idem.has_more, deleted_rooms))
                 })
                 .map_err(CoreError::Internal)?;
             let due = meta
@@ -189,6 +191,7 @@ pub fn do_job_begin<M: Meta>(
                 expired_intents,
                 due,
                 has_more_sweeps,
+                deleted_rooms,
             })
         }
         JobMessage::CloudMaintenance { .. } => Ok(JobBeginRpcResp::CompletedInDo {

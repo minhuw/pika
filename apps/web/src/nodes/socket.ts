@@ -6,6 +6,7 @@ import {
 	type ClientToServer,
 	type CloudConvStatus,
 	type NodeInfo,
+	type RoomUpdated,
 	parseJson,
 	parseServerToClient,
 	type TransportVersion,
@@ -130,6 +131,7 @@ export class NodeSocket {
 	#listeners = new Set<() => void>();
 	#cloudStatusListeners = new Set<(event: CloudConvStatus) => void>();
 	#attentionUpdatedListeners = new Set<(event: AttentionUpdated) => void>();
+	#roomUpdatedListeners = new Set<(event: RoomUpdated) => void>();
 	#attentionSeq: number | undefined;
 	#opening = new Map<string, { resolve: (route: ChannelRoute) => void; reject: (error: Error) => void }>();
 	#routes = new Map<string, ChannelRoute>();
@@ -215,6 +217,12 @@ export class NodeSocket {
 	onAttentionUpdated(listener: (event: AttentionUpdated) => void): () => void {
 		this.#attentionUpdatedListeners.add(listener);
 		return () => this.#attentionUpdatedListeners.delete(listener);
+	}
+
+	/** Subscribes to `room_updated` WS wakeup notifications (works in both `NodeBrowser` and zero-node `CloudBrowser` mode). */
+	onRoomUpdated(listener: (event: RoomUpdated) => void): () => void {
+		this.#roomUpdatedListeners.add(listener);
+		return () => this.#roomUpdatedListeners.delete(listener);
 	}
 
 	/** Asks the server for a channel to `node`; rejects with `OpenRefused`. */
@@ -389,6 +397,9 @@ export class NodeSocket {
 					this.#attentionSeq = frame.attentionSeq;
 				}
 				for (const listener of this.#attentionUpdatedListeners) listener(frame);
+				return;
+			case "room_updated":
+				for (const listener of this.#roomUpdatedListeners) listener(frame);
 				return;
 			case "pong":
 				return;

@@ -55,7 +55,7 @@ use pika_backend::vault::{PutMagpieSettingsRequest, put_magpie_settings};
 use pika_backend::ws_hub::{
     CAP_CLOUD_AGENT_V1, CLOUD_AGENT_MAX_FRAME_BYTES, ProjectCreateInput, ProjectRepoLinkInput,
     WS_CLOSE_ATTACHMENT_LOST, WS_CLOSE_POLICY, WsAttachment, WsKind, WsTransport,
-    http_node_create, http_node_delete_for_tenant_at, http_project_create, http_project_get,
+    http_node_create, http_node_delete_for_tenant_at_with_updates, http_project_create, http_project_get,
     http_project_repo_link, http_project_repo_unlink, http_project_repos_list,
     http_workspace_project_keys, on_ws_message,
 };
@@ -1336,8 +1336,9 @@ fn revoked_node_tokens_return_401_node_revoked_and_missing_attachment_closes_450
     assert_eq!(authed.node_id, node_id);
 
     // Revoke & delete node -> tombstone persisted in `revoked_node_tokens`.
-    let hash = http_node_delete_for_tenant_at(&meta, &node_id, "u_test", clock.now_ms())
+    let hash = http_node_delete_for_tenant_at_with_updates(&meta, &node_id, "u_test", clock.now_ms())
         .unwrap()
+        .map(|(hash, _)| hash)
         .expect("deleted node hash");
     assert!(meta.read(|r| catalog::is_node_token_revoked(r, &hash)).unwrap());
 

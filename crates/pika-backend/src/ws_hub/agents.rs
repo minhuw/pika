@@ -12,8 +12,9 @@ use super::helpers::{
     lookup_online_or_session_tx, val_bool, val_str, val_str_cap, valid_session_id,
 };
 use super::rooms::{
-    RoomMemberUpsert, allocate_managed_room_name, delete_room_cascade_tx,
-    detach_session_from_rooms_tx, normalize_project_room_slug, room_rep_tx, upsert_room_member_tx,
+    RoomMemberUpsert, RoomTracker, allocate_managed_room_name, delete_room_cascade_tx,
+    detach_sessions_from_rooms_tx, normalize_project_room_slug, room_rep_tx, upsert_room_member_tx,
+    watch_session_rooms_tx,
 };
 use super::{HubHttpError, MAX_ROOMS_PER_KIND};
 
@@ -109,6 +110,7 @@ pub(super) fn reconcile_project_room_tx(
     id_gen: &dyn IdGen,
     project_key: &str,
     now_ms: i64,
+    tracker: &mut RoomTracker,
 ) -> anyhow::Result<()> {
     if project_key.trim().is_empty() {
         return Ok(());
@@ -150,6 +152,7 @@ pub(super) fn reconcile_project_room_tx(
             return Ok(());
         };
         let room_name = row.get_str(0)?.to_owned();
+        tracker.watch_tx(tx, &room_name)?;
         let next_seq = row.get_i64(1).unwrap_or(1);
         let has_messages = next_seq > 1
             || tx.exists(
@@ -167,11 +170,7 @@ pub(super) fn reconcile_project_room_tx(
             sql_params!(&room_name),
         )?;
         if !has_content {
-            tx.execute(
-                "DELETE FROM relay_rooms WHERE name = ?1",
-                sql_params!(&room_name),
-            )?;
-            pika_core::gc::delete_room_memory_scope(tx, &room_name)?;
+            delete_room_cascade_tx(tx, &room_name)?;
         } else {
             tx.execute(
                 "UPDATE relay_rooms \
@@ -192,12 +191,15 @@ pub(super) fn reconcile_project_room_tx(
             // Stay archived until `>= 2` active peers exist again.
             return Ok(());
         }
-        (row.get_str(0)?.to_owned(), true)
+        let name = row.get_str(0)?.to_owned();
+        tracker.watch_tx(tx, &name)?;
+        (name, true)
     } else {
         // `active_count >= 2`: create (or unarchive) the `#proj-<slug>` room and sync members.
         let name = match existing {
             Some(row) => {
                 let name = row.get_str(0)?.to_owned();
+                tracker.watch_tx(tx, &name)?;
                 tx.execute(
                     "UPDATE relay_rooms SET archived_at = NULL, updated_at = ?1 WHERE name = ?2",
                     sql_params!(now_ms, &name),
@@ -220,11 +222,13 @@ pub(super) fn reconcile_project_room_tx(
                         // without failing agent spawn or blocking Workspaces.
                         return Ok(());
                     };
+                    tracker.watch_tx(tx, &evict_name)?;
                     delete_room_cascade_tx(tx, &evict_name)?;
                 }
                 let display_name = active_agents.iter().find_map(|a| a.project_name.as_deref());
                 let slug = normalize_project_room_slug(display_name, project_key);
                 let allocated = allocate_managed_room_name(tx, "proj-", &slug, project_key)?;
+                tracker.watch_tx(tx, &allocated)?;
                 let topic = display_name.map(|d| format!("Project {d}"));
                 tx.execute(
                     "INSERT INTO relay_rooms \
@@ -300,6 +304,7 @@ pub(super) fn reconcile_node_agent_tx(
     node_id: &str,
     item: &Value,
     now_ms: i64,
+    tracker: &mut RoomTracker,
 ) -> anyhow::Result<Option<ReconciledAgent>> {
     let Some(agent_id) = val_str(item, &["agentId"]).filter(|s| s.len() <= 128) else {
         return Ok(None);
@@ -446,6 +451,7 @@ pub(super) fn reconcile_node_agent_tx(
             sql_params!(ws_id),
         )?
     {
+        tracker.watch_tx(tx, &ws_room)?;
         let rep = room_rep_tx(tx, &ws_room)?;
         let mut rep_removed = false;
         for sid in &linked_sids {
@@ -515,6 +521,7 @@ pub(super) fn remove_node_agent_tx(
     node_id: &str,
     agent_id: &str,
     now_ms: i64,
+    tracker: &mut RoomTracker,
 ) -> anyhow::Result<bool> {
     let Some(row) = tx.query_opt(
         "SELECT project_key, current_session_id, session_ids_json FROM node_agents WHERE node_id = ?1 AND agent_id = ?2",
@@ -528,15 +535,22 @@ pub(super) fn remove_node_agent_tx(
     if let Some(cs) = row.get_opt_str(1)?.map(str::to_owned) {
         sids.insert(cs);
     }
-    for sid in &sids {
-        detach_session_from_rooms_tx(tx, sid)?;
+    watch_session_rooms_tx(tx, tracker, &sids)?;
+    if let Some(ref pk) = project_key {
+        for room in tx.query_col::<String>(
+            "SELECT name FROM relay_rooms WHERE kind = 'project' AND project_key = ?1",
+            sql_params!(pk),
+        )? {
+            tracker.watch_tx(tx, &room)?;
+        }
     }
+    detach_sessions_from_rooms_tx(tx, &sids)?;
     tx.execute(
         "DELETE FROM node_agents WHERE node_id = ?1 AND agent_id = ?2",
         sql_params!(node_id, agent_id),
     )?;
     if let Some(pk) = project_key {
-        reconcile_project_room_tx(tx, id_gen, &pk, now_ms)?;
+        reconcile_project_room_tx(tx, id_gen, &pk, now_ms, tracker)?;
     }
     Ok(true)
 }

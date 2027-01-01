@@ -633,6 +633,9 @@ const attentionUpdatedSchema = s.obj({
 	botId: s.opt(label(128)),
 	updatedAt: time,
 });
+const roomUpdatedSchema = s.obj({
+	room: label(65),
+});
 
 export type RouteFrame = Tagged<"type", "frame", typeof routeFrameSchema>;
 export type RouteClose = Tagged<"type", "close", typeof routeCloseSchema>;
@@ -651,6 +654,7 @@ export type Refused = Tagged<"type", "refused", typeof refusedSchema>;
 export type CloudConvStatus = Tagged<"type", "cloud_conv_status", typeof cloudConvStatusSchema>;
 export type AttentionUpdated = Tagged<"type", "attention_updated", typeof attentionUpdatedSchema>;
 export type AttentionUpdatedFrame = AttentionUpdated;
+export type RoomUpdated = Tagged<"type", "room_updated", typeof roomUpdatedSchema>;
 
 const clientToServerSchemas = { open: clientOpenSchema, frame: routeFrameSchema, close: routeCloseSchema, ping: s.empty, pong: s.empty };
 const serverToClientSchemas = {
@@ -663,6 +667,7 @@ const serverToClientSchemas = {
 	pong: s.empty,
 	cloud_conv_status: cloudConvStatusSchema,
 	attention_updated: attentionUpdatedSchema,
+	room_updated: roomUpdatedSchema,
 };
 
 export type ClientToServer = TaggedUnion<typeof clientToServerSchemas>;

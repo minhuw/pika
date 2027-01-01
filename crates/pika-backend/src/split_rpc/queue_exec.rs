@@ -151,6 +151,7 @@ pub async fn worker_execute_sweep_gc<O: Objects>(
         objects_deleted,
         multiparts_aborted,
         has_more,
+        deleted_rooms: std::collections::BTreeSet::new(),
     };
     Ok(SweepGcExecOutcome {
         stats,
