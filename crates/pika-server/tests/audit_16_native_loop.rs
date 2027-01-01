@@ -160,6 +160,10 @@ async fn audit_16_loop_ticks_once_at_the_earliest_of_several_later_requests() {
 #[tokio::test(flavor = "multi_thread")]
 async fn audit_16_loop_ticks_for_the_user_with_the_earliest_deadline() {
     let server = Server::start().await;
+    // Creating three databases takes long on a busy machine, so it must not count against `due`.
+    for uid in ["ann", "bob", "eve"] {
+        server.rt.users.get_or_open(uid).unwrap();
+    }
     let due = now_ms() + 3_000;
     for (uid, due_ms) in [("ann", due + 60_000), ("bob", due), ("eve", due + 90_000)] {
         let user = server.rt.users.get_or_open(uid).unwrap();
