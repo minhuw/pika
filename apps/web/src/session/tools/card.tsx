@@ -315,6 +315,7 @@ export function ToolCardOutputSection({
 							variant="ghost"
 							size="xs"
 							type="button"
+							aria-expanded={true}
 							onClick={() => setExpanded(false)}
 							{...{ [`data-${attrPrefix}-collapse-output`]: "" }}
 							className="font-sans text-meta text-subtle hover:text-ink"
@@ -444,6 +445,7 @@ export function ToolCardOutputSection({
 								variant="ghost"
 								size="xs"
 								type="button"
+								aria-expanded={false}
 								onClick={() => setShowAllChars(true)}
 								{...{ [`data-${attrPrefix}-show-all-chars`]: "" }}
 								className="mt-1.5 font-sans text-meta text-muted underline decoration-line-strong underline-offset-2 hover:text-ink"
@@ -460,6 +462,7 @@ export function ToolCardOutputSection({
 						<Pressable
 							variant="row"
 							type="button"
+							aria-expanded={false}
 							onClick={() => setExpanded(true)}
 							{...{ [`data-${attrPrefix}-expand-output`]: "" }}
 							className="group/fold my-1.5 gap-2 rounded-xs py-0.5 font-sans text-meta text-subtle transition-colors hover:text-ink"

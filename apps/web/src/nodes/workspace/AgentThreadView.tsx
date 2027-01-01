@@ -4,7 +4,7 @@ import {
 	elementScroll,
 	useVirtualizer,
 } from "@tanstack/react-virtual";
-import { ArrowDown, Ellipsis, GitBranch, GitFork, Image as ImageIcon, X } from "lucide-react";
+import { Ellipsis, GitBranch, GitFork, Image as ImageIcon, X } from "lucide-react";
 import {
 	type ChangeEvent,
 	type FormEvent,
@@ -112,6 +112,7 @@ import {
 	type FloatingHighlightsTerminalItem,
 } from "./FloatingHighlightsCard";
 import { ContextDetailsDialog } from "./hud/ContextDetailsDialog";
+import { JumpToBottomChip } from "./JumpToBottomChip";
 import { MessageContextChips } from "./MessageContextChips";
 import { type HarnessModelProvider, isThinkingLevel, saveLastSelection } from "./modelPreferences";
 import { OrchestrationInspector } from "./OrchestrationInspector";
@@ -1193,7 +1194,12 @@ export const UserPromptBubble = memo(function UserPromptBubble({
 							<div className="mt-1 flex items-center gap-2.5 text-meta text-subtle">
 								{showLegacyImageCount && <span>{imageCount} attached image(s)</span>}
 								{isLong && (
-									<Pressable type="button" onClick={() => setExpanded((v) => !v)} className="font-medium text-muted hover:text-ink">
+									<Pressable
+										type="button"
+										aria-expanded={expanded}
+										onClick={() => setExpanded((v) => !v)}
+										className="font-medium text-muted hover:text-ink"
+									>
 										{expanded ? "Show less" : "Show full directive"}
 									</Pressable>
 								)}
@@ -1296,32 +1302,6 @@ export const SessionEntryView = memo(function SessionEntryView({
 	}
 	return null;
 });
-
-/**
- * The transcript always ends with `pb-10`, so the floating chip (28 px, centred 8 px above the composer's edge)
- * never covers the last readable line and no text moves when it comes or goes.
- */
-export function JumpToBottomChip({ visible, hasUnread, onClick }: { visible: boolean; hasUnread: boolean; onClick: () => void }) {
-	if (!visible) return null;
-	return (
-		<div className="pointer-events-none absolute inset-x-0 bottom-2 z-[2] flex justify-center" data-jump-room="">
-			<Button
-				type="button"
-				variant="outline"
-				size="sm"
-				onClick={onClick}
-				aria-label="Jump to bottom"
-				data-jump-to-bottom=""
-				data-jump-unread={hasUnread ? "true" : "false"}
-				className="hud-pop pointer-events-auto rounded-full font-medium text-ink shadow-float active:scale-[var(--scale-press)]"
-			>
-				{hasUnread && <span className="size-1.5 shrink-0 rounded-full bg-blue-glyph" data-jump-unread-dot="" aria-hidden="true" />}
-				<span>Jump to bottom</span>
-				<ArrowDown {...uiIcon(14)} className="shrink-0 text-muted" />
-			</Button>
-		</div>
-	);
-}
 
 const EMPTY_HANDOFF_KEYS: ReadonlyMap<string, string> = new Map<string, string>();
 const EMPTY_ENTRIES: readonly AgentAttachEntry[] = [];
@@ -1696,8 +1676,6 @@ function VirtualizedHistoricalTranscriptList(props: HistoricalTranscriptListProp
 		},
 		enabled: virtualized,
 	});
-	virtualizer.shouldAdjustScrollPositionOnItemSizeChange = (item, _delta, instance) => item.start < (instance.scrollOffset ?? 0);
-
 	if (!virtualized) {
 		const fallbackNodes: ReactNode[] = [];
 		for (let i = 0; i < count; i++) {

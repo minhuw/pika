@@ -299,6 +299,7 @@ export function RunDirectiveHeader({
 						{isLong && (
 							<Button
 								type="button"
+								aria-expanded={expanded}
 								onClick={() => setExpanded((v) => !v)}
 								className="cursor-pointer font-medium text-muted hover:text-ink"
 								variant="ghost"
@@ -413,6 +414,7 @@ export function RunReceiptBar({ receipt, onOpenFile }: RunReceiptBarProps) {
 					{hiddenFileCount > 0 && (
 						<Pressable
 							type="button"
+							aria-expanded={false}
 							onClick={() => setShowAllFiles(true)}
 							className={cn(
 								"inline-flex cursor-pointer items-center rounded-xs bg-code px-1.5 font-mono text-muted transition-colors hover:bg-hover hover:text-ink",

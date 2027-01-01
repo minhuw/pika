@@ -43,6 +43,29 @@ const UPWARD_INTENT_WINDOW_MS = 200;
 const scrollOffsetLru = new Map<string, StoredScrollPosition>();
 const recentPrependAt = new WeakMap<HTMLElement, number>();
 
+const OPEN_CONTROL_SELECTOR =
+	'button, summary, a[href], input, select, textarea, [role="button"], [aria-expanded], [data-expand-button], [data-unmodified-lines], [data-expand-line]';
+const SHADOW_EXPANDER_SELECTOR = "[data-expand-button], [data-unmodified-lines], [data-expand-line]";
+
+function pendingOpenFromEvent(event: Event, el: HTMLElement) {
+	const path = typeof event.composedPath === "function" ? event.composedPath() : [];
+	const at = path.indexOf(el);
+	const inside = at < 0 ? path : path.slice(0, at);
+	const control = inside.find((node): node is Element => node instanceof Element && node.matches(OPEN_CONTROL_SELECTOR));
+	if (!control || (control as HTMLButtonElement).disabled || control.getAttribute("aria-disabled") === "true") return null;
+	if (control.hasAttribute("aria-haspopup")) return null;
+	const shadowExpander = inside.some(
+		(node) => node instanceof Element && node.matches(SHADOW_EXPANDER_SELECTOR) && node.getRootNode() instanceof ShadowRoot,
+	);
+	return { control, ariaExpanded: control.getAttribute("aria-expanded"), shadowExpander, raf: null as number | null };
+}
+type PendingOpen = NonNullable<ReturnType<typeof pendingOpenFromEvent>>;
+function pendingOpenChanged(pending: PendingOpen): boolean {
+	if (pending.shadowExpander) return true;
+	if (!pending.control.isConnected) return pending.ariaExpanded === "false";
+	return pending.ariaExpanded === "false" && pending.control.getAttribute("aria-expanded") === "true";
+}
+
 const nowMs = () => (typeof performance !== "undefined" ? performance.now() : Date.now());
 const readReducedMotion = () =>
 	typeof window !== "undefined" && typeof window.matchMedia === "function" && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
@@ -162,6 +185,7 @@ export function useStickyScroll({
 	const scrollbarDragRef = useRef(false);
 	const upwardIntentUntilRef = useRef(0);
 	const threadKeyRef = useRef<string | null>(threadKey);
+	const pendingOpenRef = useRef<PendingOpen | null>(null);
 
 	const cancelAnimation = useCallback(() => {
 		if (rafRef.current !== null && typeof cancelAnimationFrame === "function") cancelAnimationFrame(rafRef.current);
@@ -170,20 +194,33 @@ export function useStickyScroll({
 		glideRef.current = null;
 	}, []);
 
+	const cancelPendingOpen = useCallback(() => {
+		const pending = pendingOpenRef.current;
+		if (!pending) return;
+		if (pending.raf !== null && typeof cancelAnimationFrame === "function") cancelAnimationFrame(pending.raf);
+		pendingOpenRef.current = null;
+	}, []);
+
 	const persistOffset = useCallback((el: HTMLElement | null, mode: StickyScrollMode, scrollTop?: number) => {
 		if (el && threadKeyRef.current) saveScrollOffset(threadKeyRef.current, { mode, scrollTop: scrollTop ?? el.scrollTop });
 	}, []);
 
+	const syncDetached = useCallback(
+		(el = scrollRef.current) => {
+			const visible = modeRef.current === "detached" && (!el || !isEffectivelyAtBottom(el));
+			setIsDetached((current) => (current === visible ? current : visible));
+		},
+		[scrollRef],
+	);
+
 	const setMode = useCallback(
 		(next: StickyScrollMode, clearUnread: boolean, el = scrollRef.current) => {
-			if (modeRef.current !== next) {
-				modeRef.current = next;
-				setIsDetached(next === "detached");
-			}
+			modeRef.current = next;
+			syncDetached(el);
 			if (clearUnread) setHasUnread(false);
 			persistOffset(el, next);
 		},
-		[persistOffset, scrollRef],
+		[persistOffset, syncDetached],
 	);
 
 	const setScrollTopProgrammatic = useCallback(
@@ -233,6 +270,11 @@ export function useStickyScroll({
 				glideRef.current = null;
 				return;
 			}
+			if (pendingOpenRef.current) {
+				lastFrameTimeRef.current = null;
+				rafRef.current = requestAnimationFrame(step);
+				return;
+			}
 			const now = Number.isFinite(timestamp) ? timestamp : nowMs();
 			const liveTarget = maxScrollTop(currentEl);
 			const activeGlide = glideRef.current;
@@ -240,7 +282,7 @@ export function useStickyScroll({
 			if (activeGlide) {
 				const t = Math.max(0, Math.min(1, (now - activeGlide.startTime) / activeGlide.durationMs));
 				const nextTop = activeGlide.startTop + (liveTarget - activeGlide.startTop) * (1 - (1 - t) ** 5);
-				if (t >= 1 || Math.abs(liveTarget - nextTop) < STICKY_SNAP_EPSILON_PX) {
+				if (t >= 1 || Math.abs(liveTarget - nextTop) < STICKY_SNAP_EPSILON_PX || Math.round(nextTop) === Math.round(currentEl.scrollTop)) {
 					glideRef.current = null;
 					lastFrameTimeRef.current = null;
 					setScrollTopProgrammatic(currentEl, liveTarget);
@@ -259,7 +301,13 @@ export function useStickyScroll({
 				setScrollTopProgrammatic(currentEl, liveTarget);
 				return;
 			}
-			setScrollTopProgrammatic(currentEl, currentEl.scrollTop + currentDiff * (1 - Math.exp(-STICKY_LERP_LAMBDA * dt)));
+			const nextTop = currentEl.scrollTop + currentDiff * (1 - Math.exp(-STICKY_LERP_LAMBDA * dt));
+			if (Math.round(nextTop) === Math.round(currentEl.scrollTop)) {
+				lastFrameTimeRef.current = null;
+				setScrollTopProgrammatic(currentEl, liveTarget);
+				return;
+			}
+			setScrollTopProgrammatic(currentEl, nextTop);
 			rafRef.current = requestAnimationFrame(step);
 		};
 
@@ -269,6 +317,7 @@ export function useStickyScroll({
 	const scrollToBottom = useCallback(
 		(options?: ScrollToBottomOptions) => {
 			const el = scrollRef.current;
+			cancelPendingOpen();
 			repinNow();
 			if (!el) return;
 			const target = maxScrollTop(el);
@@ -286,13 +335,14 @@ export function useStickyScroll({
 			lastFrameTimeRef.current = null;
 			startFollowLoop();
 		},
-		[cancelAnimation, repinNow, scrollRef, setScrollTopProgrammatic, startFollowLoop],
+		[cancelAnimation, cancelPendingOpen, repinNow, scrollRef, setScrollTopProgrammatic, startFollowLoop],
 	);
 
 	const onContentMutate = useCallback(
 		(options?: { forcePin?: boolean }) => {
 			const el = scrollRef.current;
 			if (options?.forcePin) {
+				cancelPendingOpen();
 				repinNow();
 				if (el) {
 					// Intentionally not lastClientHeightRef: a viewport shrink pending its
@@ -302,20 +352,15 @@ export function useStickyScroll({
 				}
 				return;
 			}
-			if (el) {
-				lastScrollHeightRef.current = el.scrollHeight;
-				if (modeRef.current === "detached" && isEffectivelyAtBottom(el)) {
-					repinNow();
-					return;
-				}
-			}
+			if (el) lastScrollHeightRef.current = el.scrollHeight;
 			if (modeRef.current === "pinned") startFollowLoop();
 			else setHasUnread(true);
 		},
-		[repinNow, scrollRef, startFollowLoop],
+		[cancelPendingOpen, repinNow, scrollRef, startFollowLoop],
 	);
 
 	useLayoutEffect(() => {
+		cancelPendingOpen();
 		threadKeyRef.current = threadKey;
 		if (!enabled) return;
 		const el = scrollRef.current;
@@ -335,9 +380,8 @@ export function useStickyScroll({
 
 		return () => {
 			cancelAnimation();
-			if (threadKey) saveScrollOffset(threadKey, { mode: modeRef.current, scrollTop: el.scrollTop });
 		};
-	}, [cancelAnimation, enabled, scrollRef, setScrollTopProgrammatic, threadKey]);
+	}, [cancelAnimation, cancelPendingOpen, enabled, scrollRef, setScrollTopProgrammatic, threadKey]);
 
 	useEffect(() => {
 		if (!enabled) return;
@@ -347,6 +391,7 @@ export function useStickyScroll({
 		lastClientHeightRef.current = el.clientHeight;
 
 		const markUpwardIntent = () => {
+			cancelPendingOpen();
 			if (!isScrollable(el)) {
 				if (modeRef.current === "detached") repinNow();
 				return;
@@ -364,11 +409,35 @@ export function useStickyScroll({
 		const clearDrag = () => {
 			scrollbarDragRef.current = false;
 		};
+		const rememberOpen = (event: Event) => {
+			const pending = pendingOpenFromEvent(event, el);
+			cancelPendingOpen();
+			if (!pending) return;
+			pendingOpenRef.current = pending;
+			const check = () => {
+				if (pendingOpenRef.current !== pending) return;
+				pendingOpenRef.current = null;
+				if (!pendingOpenChanged(pending)) return;
+				cancelAnimation();
+				setMode("detached", false, el);
+			};
+			pending.raf = typeof requestAnimationFrame === "function" ? requestAnimationFrame(check) : (queueMicrotask(check), null);
+		};
+		listen(el, "click", rememberOpen, { capture: true, passive: true });
+		listen(
+			el,
+			"keydown",
+			((event: KeyboardEvent) => {
+				if (event.key === "Enter" || event.key === " ") rememberOpen(event);
+			}) as EventListener,
+			{ capture: true, passive: true },
+		);
 
 		listen(
 			el,
 			"wheel",
 			((e: WheelEvent) => {
+				cancelPendingOpen();
 				if (e.deltaY < 0) markUpwardIntent();
 			}) as EventListener,
 			{ passive: true },
@@ -377,6 +446,7 @@ export function useStickyScroll({
 			el,
 			"touchstart",
 			((e: TouchEvent) => {
+				cancelPendingOpen();
 				touchStartYRef.current = e.touches[0]?.clientY ?? null;
 			}) as EventListener,
 			{ passive: true },
@@ -419,11 +489,6 @@ export function useStickyScroll({
 			el,
 			"scroll",
 			() => {
-				if (isEffectivelyAtBottom(el)) {
-					if (modeRef.current === "detached") repinNow();
-					else persistOffset(el, "pinned");
-					return;
-				}
 				const now = nowMs();
 				if (
 					!scrollbarDragRef.current &&
@@ -431,6 +496,11 @@ export function useStickyScroll({
 					now <= programmaticUntilRef.current &&
 					Math.abs(el.scrollTop - programmaticTopRef.current) <= 2
 				) {
+					return;
+				}
+				if (isEffectivelyAtBottom(el)) {
+					if (modeRef.current === "detached") repinNow();
+					else persistOffset(el, "pinned");
 					return;
 				}
 				const dist = distanceFromBottom(el);
@@ -443,6 +513,7 @@ export function useStickyScroll({
 					repinNow();
 				} else {
 					persistOffset(el, modeRef.current);
+					syncDetached(el);
 				}
 			},
 			{ passive: true },
@@ -464,20 +535,19 @@ export function useStickyScroll({
 				// without scrollHeight growing; pinned mode must follow it or the last
 				// line sits slammed above the composer instead of in the pb-10 tail room.
 				const viewportShrank = nextClientHeight < lastClientHeightRef.current;
+				const shrank = nextHeight < lastScrollHeightRef.current;
 				lastScrollHeightRef.current = nextHeight;
 				lastClientHeightRef.current = nextClientHeight;
-				if (modeRef.current === "detached" && isEffectivelyAtBottom(el)) {
-					repinNow();
+				if (modeRef.current === "detached") {
+					if (shrank && isEffectivelyAtBottom(el)) {
+						repinNow();
+						return;
+					}
+					syncDetached(el);
 					return;
 				}
 				if (nowMs() <= (recentPrependAt.get(el) ?? 0)) return;
-				if (modeRef.current === "pinned") {
-					if (grew || viewportShrank) startFollowLoop();
-				} else if (grew) {
-					// Viewport-only resize while detached: preserve scrollback position
-					// and never mark unread — only new content (scrollHeight growth) does.
-					setHasUnread(true);
-				}
+				if (modeRef.current === "pinned" && (grew || viewportShrank)) startFollowLoop();
 			});
 			resizeObserver.observe(el);
 			if (observedTarget && observedTarget !== el) resizeObserver.observe(observedTarget);
@@ -485,10 +555,23 @@ export function useStickyScroll({
 
 		return () => {
 			cancelAnimation();
+			cancelPendingOpen();
 			resizeObserver?.disconnect();
 			for (const off of cleanups) off();
 		};
-	}, [cancelAnimation, contentRef, detachNow, enabled, persistOffset, repinNow, scrollRef, startFollowLoop]);
+	}, [
+		cancelAnimation,
+		cancelPendingOpen,
+		contentRef,
+		detachNow,
+		enabled,
+		persistOffset,
+		repinNow,
+		scrollRef,
+		setMode,
+		startFollowLoop,
+		syncDetached,
+	]);
 
 	return { isDetached, hasUnread, scrollToBottom, onContentMutate };
 }

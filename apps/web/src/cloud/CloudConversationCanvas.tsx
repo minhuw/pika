@@ -92,6 +92,7 @@ import {
 import { ComposerLanguagePicker } from "../nodes/workspace/ComposerLanguagePicker";
 import { inferMaker, MakerLogo, ServiceTierIcon } from "../nodes/workspace/hud/modelIcons";
 import { SERVICE_TIERS, TIER_META } from "../nodes/workspace/hud/types";
+import { JumpToBottomChip } from "../nodes/workspace/JumpToBottomChip";
 import { MessageContextChips } from "../nodes/workspace/MessageContextChips";
 import { cleanModelLabel, ModelPickerPopover } from "../nodes/workspace/ModelPickerPopover";
 import { findModelMetadata, type HarnessModelProvider, isThinkingLevel, loadModelPreferences } from "../nodes/workspace/modelPreferences";
@@ -100,6 +101,7 @@ import { WorkingRing } from "../nodes/workspace/status";
 import { parseSurfaceContextPrefix } from "../nodes/workspace/surfaceContext";
 import { ThinkingEffortPicker } from "../nodes/workspace/ThinkingEffortPicker";
 import { useDraftLanguage, useHoverTimers } from "../nodes/workspace/threadCanvasHooks";
+import { useLoadMoreScrollAnchor, useStickyScroll } from "../nodes/workspace/useStickyScroll";
 import { CloudDeleteConfirmDialog } from "./CloudDeleteConfirmDialog";
 import { CloudStatusDot, cloudStatusLabel } from "./CloudStatusDot";
 import {
@@ -612,6 +614,15 @@ export function CloudConversationCanvas({
 
 	const fileInputRef = useRef<HTMLInputElement>(null);
 	const scrollRef = useRef<HTMLDivElement>(null);
+	const contentRef = useRef<HTMLDivElement>(null);
+	const cloudLoaded = isDraft || (!detailLoading && !detailFailed && !ctrl.loadingDetail);
+	useLoadMoreScrollAnchor(scrollRef, ctrl.messages[0]?.id ?? null, ctrl.messages.length, activeConversationId ?? null);
+	const { isDetached, hasUnread, scrollToBottom, onContentMutate } = useStickyScroll({
+		scrollRef,
+		contentRef,
+		threadKey: isDraft ? "cloud:draft" : activeConversationId,
+		enabled: cloudLoaded,
+	});
 
 	const openModelPicker = useCallback(
 		(byHover: boolean) => {
@@ -714,15 +725,16 @@ export function CloudConversationCanvas({
 	}, [activeComposerKey, closeModelPicker]);
 
 	// Keep transcript scrolled near bottom as new messages/stream arrive.
-	const transcriptScrollSignal = `${ctrl.messages.length}:${ctrl.streaming.text.length}:${ctrl.streaming.thinking.length}`;
+	const lastMessage = ctrl.messages[ctrl.messages.length - 1];
+	const tailSignal = useMemo(() => (lastMessage ? JSON.stringify(lastMessage) : ""), [lastMessage]);
+	const transcriptScrollSignal = `${tailSignal}:${ctrl.streaming.text.length}:${ctrl.streaming.thinking.length}`;
+	const prevTranscriptRef = useRef<{ key: string; signal: string; loaded: boolean } | null>(null);
 	useEffect(() => {
-		const el = scrollRef.current;
-		if (!el) return;
-		const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
-		if (distanceFromBottom < 180) {
-			el.scrollTop = el.scrollHeight;
-		}
-	}, [transcriptScrollSignal]);
+		const key = activeConversationId ?? (isDraft ? "cloud:draft" : "");
+		const prev = prevTranscriptRef.current;
+		prevTranscriptRef.current = { key, signal: transcriptScrollSignal, loaded: cloudLoaded };
+		if (cloudLoaded && prev?.loaded && prev.key === key && prev.signal !== transcriptScrollSignal) onContentMutate();
+	}, [activeConversationId, cloudLoaded, isDraft, transcriptScrollSignal, onContentMutate]);
 
 	const activeProvider = detail?.provider ?? draftModel.provider;
 	const activeModelId = detail?.model ?? draftModel.modelId;
@@ -1037,6 +1049,7 @@ export function CloudConversationCanvas({
 					...(attached.length > 0 ? { images: attached } : {}),
 					delivery: submitDelivery,
 				});
+				if (activeComposerKeyRef.current === detail.id) onContentMutate({ forcePin: true });
 				if (retryDeliveryRef.current?.conversationId === detail.id) {
 					retryDeliveryRef.current = null;
 				}
@@ -1375,8 +1388,9 @@ export function CloudConversationCanvas({
 			)}
 
 			{/* Transcript / empty draft canvas */}
-			<div ref={scrollRef} className="min-h-0 flex-1 overflow-y-auto px-5 py-5" data-cloud-transcript="">
-				<div className="mx-auto flex w-full max-w-chat flex-col gap-4">
+			<div className="relative flex min-h-0 flex-1 flex-col">
+			<div ref={scrollRef} className="min-h-0 flex-1 overflow-y-auto px-5 pt-5 pb-10" data-cloud-transcript="">
+				<div ref={contentRef} className="mx-auto flex w-full max-w-chat flex-col gap-4">
 					{isDraft ? (
 						<div className="flex flex-col items-center justify-center py-14 text-center" data-cloud-draft-empty="">
 							<KubaiConversationHero size={48} className="mb-3" />
@@ -1506,6 +1520,8 @@ export function CloudConversationCanvas({
 						</>
 					)}
 				</div>
+			</div>
+			<JumpToBottomChip visible={cloudLoaded && isDetached} hasUnread={hasUnread} onClick={() => scrollToBottom()} />
 			</div>
 
 			{/* Bottom Composer dock (Graphite Flat Compact `.surface-composer`) */}

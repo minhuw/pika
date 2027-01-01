@@ -1165,38 +1165,39 @@ function ThinkingScrollBody({ text, open, isLive }: { text: string; open: boolea
 	const contentRef = useRef<HTMLDivElement>(null);
 	const pinnedRef = useRef(true);
 	const prevOpenRef = useRef(false);
-
+	const scrollToEnd = useCallback(() => {
+		const el = scrollRef.current;
+		if (el) el.scrollTop = Math.max(0, el.scrollHeight - el.clientHeight);
+	}, []);
 	const handleScroll = useCallback(() => {
 		const el = scrollRef.current;
 		if (el) pinnedRef.current = el.scrollHeight - el.scrollTop - el.clientHeight <= THINKING_FOLLOW_THRESHOLD_PX;
 	}, []);
-
+	// biome-ignore lint/correctness/useExhaustiveDependencies: text growth is the live resize that must follow.
 	useLayoutEffect(() => {
 		const wasOpen = prevOpenRef.current;
 		prevOpenRef.current = open;
 		if (!open || !isLive) return;
 		if (!wasOpen) pinnedRef.current = true;
-		if (!pinnedRef.current || !scrollRef.current) return;
-		scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
+		if (!pinnedRef.current) return;
+		scrollToEnd();
 		if (!wasOpen && typeof requestAnimationFrame === "function") {
 			const rafId = requestAnimationFrame(() => {
-				if (scrollRef.current && pinnedRef.current) scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
+				if (pinnedRef.current) scrollToEnd();
 			});
 			return () => cancelAnimationFrame(rafId);
 		}
-	}, [open, isLive, text]);
-
+	}, [open, isLive, scrollToEnd, text]);
 	useEffect(() => {
 		const scrollEl = scrollRef.current;
 		if (!open || !isLive || !scrollEl || typeof ResizeObserver === "undefined") return;
 		const ro = new ResizeObserver(() => {
-			if (pinnedRef.current && scrollRef.current) scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
+			if (pinnedRef.current) scrollToEnd();
 		});
 		ro.observe(scrollEl);
 		if (contentRef.current) ro.observe(contentRef.current);
 		return () => ro.disconnect();
-	}, [open, isLive]);
-
+	}, [open, isLive, scrollToEnd]);
 	return (
 		<div ref={scrollRef} onScroll={handleScroll} data-thinking-scroll="" className="max-h-72 overflow-auto pr-1 select-text">
 			<div ref={contentRef}>
@@ -2033,6 +2034,7 @@ export const WorklogGroupView = memo(function WorklogGroupView({
 								<span>{showActionsThinking ? "All steps" : "Actions only"}</span>
 								<Button
 									type="button"
+									aria-expanded={showActionsThinking}
 									onClick={() => setShowActionsThinking((prev) => !prev)}
 									data-worklog-toggle-thoughts=""
 									className="rounded-xs px-1.5 py-0.5 text-meta font-medium text-muted transition-colors hover:bg-hover hover:text-ink"

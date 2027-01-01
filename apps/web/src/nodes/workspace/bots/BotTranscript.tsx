@@ -10,7 +10,9 @@ import { Disclosure } from "../../../components/ui/section";
 import { type CloudMessageEntry, normalizeCloudMessageEntry } from "../../../lib/cloud";
 import { formatDuration } from "../../../lib/format";
 import { sanitize } from "../../contract";
+import { JumpToBottomChip } from "../JumpToBottomChip";
 import { WorkingRing } from "../status";
+import { useLoadMoreScrollAnchor, useStickyScroll } from "../useStickyScroll";
 
 // ---------------------------------------------------------------------------
 // Entries -> rows
@@ -313,10 +315,6 @@ function TranscriptRow({ item }: { item: TranscriptItem }): ReactNode {
 // Scroller
 // ---------------------------------------------------------------------------
 
-/** Where the owner stopped reading, by conversation. One that was left at its end has no place here. */
-const readingPlaces = new Map<string, number>();
-const END_SLACK_PX = 48;
-
 export interface BotTranscriptProps {
 	/** Mount with `key={conversationId}`: the reading place belongs to one conversation. */
 	conversationId: string;
@@ -349,84 +347,64 @@ export function BotTranscript({
 	const last = items[items.length - 1];
 	const scrollerRef = useRef<HTMLDivElement>(null);
 	const columnRef = useRef<HTMLDivElement>(null);
-	const placedRef = useRef(false);
-	const atEndRef = useRef(true);
-
-	useLayoutEffect(() => {
-		const scroller = scrollerRef.current;
-		if (!scroller || !loaded || placedRef.current) return;
-		placedRef.current = true;
-		const place = readingPlaces.get(conversationId);
-		atEndRef.current = place === undefined;
-		scroller.scrollTop = place ?? scroller.scrollHeight;
-	}, [conversationId, loaded]);
+	const threadKey = `bot:${conversationId}`;
+	useLoadMoreScrollAnchor(scrollerRef, entries[0]?.id ?? null, entries.length, threadKey);
+	const { isDetached, hasUnread, scrollToBottom, onContentMutate } = useStickyScroll({
+		scrollRef: scrollerRef,
+		contentRef: columnRef,
+		threadKey,
+		enabled: loaded,
+	});
 
 	// What the owner sends is always shown.
 	useLayoutEffect(() => {
-		if (pendingText) atEndRef.current = true;
-	}, [pendingText]);
+		if (pendingText) onContentMutate({ forcePin: true });
+	}, [pendingText, onContentMutate]);
 
+	const wasLoadedRef = useRef(false);
+	const lastEntry = entries[entries.length - 1];
+	const tailSignal = useMemo(() => (lastEntry ? JSON.stringify(lastEntry) : ""), [lastEntry]);
 	// Follow new text only while the owner reads at the end.
-	// biome-ignore lint/correctness/useExhaustiveDependencies: each of these makes the column longer.
-	useLayoutEffect(() => {
-		const scroller = scrollerRef.current;
-		if (scroller && atEndRef.current) scroller.scrollTop = scroller.scrollHeight;
-	}, [items, pendingText, streamingText, active]);
-
-	// Pictures, code colours and a growing composer change the height without a render of this component.
+	// biome-ignore lint/correctness/useExhaustiveDependencies: the tail and live text are what grow.
 	useEffect(() => {
-		const scroller = scrollerRef.current;
-		const column = columnRef.current;
-		if (!scroller || !column || typeof ResizeObserver === "undefined") return;
-		const observer = new ResizeObserver(() => {
-			if (atEndRef.current) scroller.scrollTop = scroller.scrollHeight;
-		});
-		observer.observe(scroller);
-		observer.observe(column);
-		return () => observer.disconnect();
-	}, []);
+		const wasLoaded = wasLoadedRef.current;
+		wasLoadedRef.current = loaded;
+		if (loaded && wasLoaded) onContentMutate();
+	}, [tailSignal, streamingText, loaded, onContentMutate]);
 
 	return (
-		<div
-			ref={scrollerRef}
-			className="min-h-0 flex-1 overflow-y-auto scroll-stable px-5 py-5"
-			data-bot-chat-transcript=""
-			onScroll={(event) => {
-				if (!placedRef.current) return;
-				const el = event.currentTarget;
-				atEndRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < END_SLACK_PX;
-				if (atEndRef.current) readingPlaces.delete(conversationId);
-				else readingPlaces.set(conversationId, el.scrollTop);
-			}}
-		>
-			<div ref={columnRef} className="mx-auto flex w-full max-w-chat flex-col gap-5">
-				{loading && entries.length === 0 && !pendingText && (
-					<p className="text-talk text-subtle" role="status">
-						Loading conversation…
-					</p>
-				)}
-				{items.map((item) => (
-					<TranscriptRow key={item.key} item={item} />
-				))}
-				{pendingText && <OwnerBubble text={pendingText} data-bot-chat-optimistic="" />}
-				{streamingText && (
-					<div className="min-w-0 text-read text-ink" data-bot-chat-streaming="">
-						<Markdown text={streamingText} />
-					</div>
-				)}
-				{active && !streamingText && (
-					<div className="flex items-center gap-2 text-meta text-muted" role="status">
-						<WorkingRing size={14} />
-						<span>{sanitize(botName)} is thinking…</span>
-					</div>
-				)}
-				{lastError && !(last?.kind === "error" && last.text === lastError) && (
-					<p role="alert" className="rounded-sm bg-red-soft px-3 py-2 text-meta break-words text-red">
-						{lastError}
-					</p>
-				)}
-				{children}
+		<div className="relative flex min-h-0 flex-1 flex-col">
+			<div ref={scrollerRef} className="min-h-0 flex-1 overflow-y-auto scroll-stable px-5 pt-5 pb-10" data-bot-chat-transcript="">
+				<div ref={columnRef} className="mx-auto flex w-full max-w-chat flex-col gap-5">
+					{loading && entries.length === 0 && !pendingText && (
+						<p className="text-talk text-subtle" role="status">
+							Loading conversation…
+						</p>
+					)}
+					{items.map((item) => (
+						<TranscriptRow key={item.key} item={item} />
+					))}
+					{pendingText && <OwnerBubble text={pendingText} data-bot-chat-optimistic="" />}
+					{streamingText && (
+						<div className="min-w-0 text-read text-ink" data-bot-chat-streaming="">
+							<Markdown text={streamingText} />
+						</div>
+					)}
+					{active && !streamingText && (
+						<div className="flex items-center gap-2 text-meta text-muted" role="status">
+							<WorkingRing size={14} />
+							<span>{sanitize(botName)} is thinking…</span>
+						</div>
+					)}
+					{lastError && !(last?.kind === "error" && last.text === lastError) && (
+						<p role="alert" className="rounded-sm bg-red-soft px-3 py-2 text-meta break-words text-red">
+							{lastError}
+						</p>
+					)}
+					{children}
+				</div>
 			</div>
+			<JumpToBottomChip visible={loaded && isDetached} hasUnread={hasUnread} onClick={() => scrollToBottom()} />
 		</div>
 	);
 }

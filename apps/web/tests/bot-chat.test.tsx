@@ -808,12 +808,12 @@ describe("the open chat", () => {
 		const view = render(tab(client, { selectedConversationId: "cc_s1" }));
 		await opened();
 		const scroller = () => q("[data-bot-chat-transcript]")!;
-		expect(scroller().scrollTop).toBe(1_000);
+		expect(scroller().scrollTop).toBe(800);
 		scroller().scrollTop = 120;
 		fireEvent.scroll(scroller());
 
 		view.rerender(tab(client, { selectedConversationId: "cc_s2" }));
-		await waitFor(() => expect(scroller().scrollTop).toBe(1_000));
+		await waitFor(() => expect(scroller().scrollTop).toBe(800));
 		view.rerender(tab(client, { selectedConversationId: "cc_s1" }));
 		await waitFor(() => expect(scroller().scrollTop).toBe(120));
 	});

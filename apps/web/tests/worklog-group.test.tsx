@@ -254,7 +254,7 @@ describe("WorklogGroupView default-folded thinking & tool calls", () => {
 
 		mockScrollHeight = 560;
 		rerender(<StreamingThinkingBlock thinking="Line 1\nLine 2\nLine 3" defaultExpanded />);
-		expect(scrollEl.scrollTop).toBe(560);
+		expect(scrollEl.scrollTop).toBe(272);
 
 		scrollEl.scrollTop = 40;
 		fireEvent.scroll(scrollEl);
@@ -266,7 +266,7 @@ describe("WorklogGroupView default-folded thinking & tool calls", () => {
 		fireEvent.scroll(scrollEl);
 		mockScrollHeight = 840;
 		rerender(<StreamingThinkingBlock thinking="Line 1\nLine 2\nLine 3\nLine 4\nLine 5" defaultExpanded />);
-		expect(scrollEl.scrollTop).toBe(840);
+		expect(scrollEl.scrollTop).toBe(552);
 	});
 
 	it("renders Markdown (bold, lists, inline code, fenced code blocks) inside both streaming and settled thinking blocks", () => {
