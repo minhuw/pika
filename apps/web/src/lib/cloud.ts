@@ -33,13 +33,30 @@ export const DEFAULT_CLOUD_TOOLS: Readonly<CloudConversationTools> = {
 	browser: false,
 };
 
-export interface CloudConversationUsage {
+/** pi-durable `UsageDoc` shape: cumulative per-model (and per-tool) buckets. */
+export interface CloudUsageCost {
+	input?: number;
+	output?: number;
+	cacheRead?: number;
+	cacheWrite?: number;
+	total?: number;
+}
+
+export interface CloudUsageBucket {
 	input?: number;
 	output?: number;
 	cacheRead?: number;
 	cacheWrite?: number;
 	totalTokens?: number;
-	costUsd?: number;
+	reasoning?: number;
+	cacheWrite1h?: number;
+	imageOutput?: number;
+	cost?: CloudUsageCost;
+}
+
+export interface CloudConversationUsage {
+	models?: Record<string, CloudUsageBucket>;
+	tools?: Record<string, CloudUsageBucket>;
 }
 
 export interface CloudConversationSummary {

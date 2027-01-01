@@ -723,8 +723,8 @@ describe("WorkspacePage integration: zero-modal Draft Thread & inline Providers 
 		);
 
 		const threadEl = await waitForEl("[data-agent-thread='ag-live-hud']");
-		expect(q("[data-hud-tps]", threadEl)).toBeNull();
-		expect(q("[data-hud-context-ring]", threadEl)).not.toBeNull();
+		await waitFor(() => expect(q("[data-hud-tps]", threadEl)?.textContent).toBe("72"));
+		expect(q("[data-hud-variant='strip']", threadEl)).not.toBeNull();
 
 		// Live thread displays its pinned language and switches via `/language <name>` without touching Settings.
 		await waitFor(() => expect(q("[data-language-picker]", threadEl)?.getAttribute("data-active-language")).toBe("简体中文"));

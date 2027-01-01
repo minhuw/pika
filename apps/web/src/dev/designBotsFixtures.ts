@@ -362,7 +362,19 @@ function pikaDevConversations(now: number): CloudConversationDetail[] {
 			createdAt: now - 6 * DAY,
 			ago: 2 * MINUTE + 20 * SECOND,
 			contextUsage: { tokens: 180_000, contextWindow: 1_000_000, percent: 18 },
-			usage: { input: 96_000, output: 14_200, cacheRead: 1_240_000, cacheWrite: 88_000, totalTokens: 1_438_200, costUsd: 1.14 },
+			usage: {
+				models: {
+					"magpie/claude-sonnet-5-5": {
+						input: 96_000,
+						output: 14_200,
+						cacheRead: 1_240_000,
+						cacheWrite: 88_000,
+						totalTokens: 1_438_200,
+						cost: { input: 0.12, output: 0.18, cacheRead: 0.72, cacheWrite: 0.12, total: 1.14 },
+					},
+				},
+				tools: {},
+			},
 		}),
 		own({
 			...push,

@@ -1,15 +1,24 @@
-import { createContext, type ReactNode, useContext } from "react";
+import { createContext, type ReactNode, useCallback, useContext } from "react";
 import { useStore } from "zustand";
 import { useShallow } from "zustand/react/shallow";
 import { usePhoneViewport } from "../../lib/phone";
 import type { SidebarColumnState } from "../../nodes/chrome/SidebarColumn";
+import { UsageStripProvider } from "../../nodes/workspace/hud/UsageStripContext";
 import type { WorkspaceShellSnapshot, WorkspaceShellStore } from "./store";
 
 const WorkspaceShellContext = createContext<WorkspaceShellStore | null>(null);
 
 /** Hands one `<NodesWorkspace>` mount's own shell store (Zustand `createStore`) down to its subtree. */
 export function WorkspaceShellProvider({ store, children }: { store: WorkspaceShellStore; children: ReactNode }) {
-	return <WorkspaceShellContext.Provider value={store}>{children}</WorkspaceShellContext.Provider>;
+	const usageStripOpen = useStore(store.store, (state) => state.layout.usageStripOpen);
+	const setUsageStripOpen = useCallback((next: boolean) => store.setLayout({ usageStripOpen: next }), [store]);
+	return (
+		<WorkspaceShellContext.Provider value={store}>
+			<UsageStripProvider open={usageStripOpen} onOpenChange={setUsageStripOpen}>
+				{children}
+			</UsageStripProvider>
+		</WorkspaceShellContext.Provider>
+	);
 }
 
 /** Returns the active `WorkspaceShellStore` instance from context (throws if used outside `WorkspaceShellProvider`). */

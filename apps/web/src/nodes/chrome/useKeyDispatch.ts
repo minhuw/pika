@@ -21,6 +21,11 @@ export function useKeyDispatch(commands: MutableRefObject<PageCommands>) {
 				// its destination jumps close Settings (see `CommandPalette` items in Workspace.tsx).
 				if (action !== "settings" && action !== "commandPalette") return;
 			}
+			if (action === "usage.toggle" && event.repeat) {
+				event.preventDefault();
+				event.stopPropagation();
+				return;
+			}
 			const command = action && commands.current[action];
 			if (!command || command() === false) return;
 			event.preventDefault();

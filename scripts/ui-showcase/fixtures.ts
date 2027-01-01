@@ -1228,7 +1228,27 @@ export function buildShowcaseData(now = Date.now()): ShowcaseData {
 			updatedAt: now - 4 * MIN,
 			lastTurnAt: now - 4 * MIN,
 			projectId: "proj_pika",
-			usage: { input: 52_400, output: 8_320, cacheRead: 418_000, cacheWrite: 24_000, totalTokens: 502_720, costUsd: 0.42, cacheSavedUsd: 3.26 },
+			usage: {
+				models: {
+					"magpie/claude-sonnet-5-5": {
+						input: 32_400,
+						output: 5_320,
+						cacheRead: 300_000,
+						cacheWrite: 24_000,
+						totalTokens: 361_720,
+						cost: { input: 0.04, output: 0.06, cacheRead: 0.16, cacheWrite: 0.05, total: 0.31 },
+					},
+					"openai/gpt-6.2-astra": {
+						input: 20_000,
+						output: 3_000,
+						cacheRead: 118_000,
+						cacheWrite: 0,
+						totalTokens: 141_000,
+						cost: { input: 0.02, output: 0.03, cacheRead: 0.06, cacheWrite: 0, total: 0.11 },
+					},
+				},
+				tools: {},
+			},
 			contextUsage: { tokens: 96_400, contextWindow: 1_000_000, percent: 10 },
 		},
 		{

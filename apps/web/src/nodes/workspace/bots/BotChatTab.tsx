@@ -40,6 +40,7 @@ import {
 	type StopTaskTarget,
 	sanitize,
 } from "../../contract";
+import { cloudUsageTelemetry } from "../../../cloud/usage";
 import { type DraftPlace, useHasDraft, useMessageDrafts } from "../../message-drafts";
 import type { AgentMutationMeta } from "../../optimistic-ledger";
 import { ComposerDock, type ComposerDockProps, type ComposerSubmitPayload } from "../ComposerDock";
@@ -739,6 +740,7 @@ function ConversationPane({
 							responseLanguage={config.language ?? undefined}
 							onChangeResponseLanguage={(next) => patchConfig({ language: next ?? null })}
 							contextUsage={detail?.contextUsage}
+							telemetry={cloudUsageTelemetry(detail?.usage)}
 							mutationMeta={stopMeta}
 							running={active}
 							sending={sending}

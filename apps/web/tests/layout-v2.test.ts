@@ -61,6 +61,7 @@ describe("Workspace v2 layout persistence", () => {
 			sidebar: "files",
 			diffInline: false,
 			highlightsOpen: false,
+			usageStripOpen: true,
 			companionOpen: true,
 			majorMode: "agent",
 			domain: "agents",
@@ -83,6 +84,7 @@ describe("Workspace v2 layout persistence", () => {
 		expect(loadStored(partial)).toEqual({
 			...partial,
 			highlightsOpen: false,
+			usageStripOpen: true,
 			companionOpen: true,
 			majorMode: "agent",
 			domain: "agents",
@@ -126,7 +128,15 @@ describe("Workspace v2 layout persistence", () => {
 
 	it("falls back to safe defaults for invalid or wrong-typed v2 field values", () => {
 		expect(
-			loadStored({ rail: 300, railOpen: false, highlightsOpen: "yes", companionOpen: 0, majorMode: "vim", domain: "dashboard" }),
+			loadStored({
+				rail: 300,
+				railOpen: false,
+				highlightsOpen: "yes",
+				usageStripOpen: "no",
+				companionOpen: 0,
+				majorMode: "vim",
+				domain: "dashboard",
+			}),
 		).toEqual({
 			...LAYOUT_DEFAULTS,
 			rail: 300,
@@ -137,6 +147,16 @@ describe("Workspace v2 layout persistence", () => {
 			domain: "agents",
 		});
 		expect(loadStored({ highlightsOpen: null, companionOpen: {}, majorMode: "CODE", domain: "PIKA" })).toEqual(LAYOUT_DEFAULTS);
+	});
+
+	it("defaults the usage strip to shown for stored layouts written before it and persists a collapse", () => {
+		expect(loadStored({ rail: 300, highlightsOpen: true }).usageStripOpen).toBe(true);
+		expect(loadStored({ usageStripOpen: false }).usageStripOpen).toBe(false);
+		const storage = memoryStorage();
+		saveLayout({ ...LAYOUT_DEFAULTS, usageStripOpen: false }, storage);
+		expect(loadLayout(storage).usageStripOpen).toBe(false);
+		saveLayout({ ...LAYOUT_DEFAULTS, usageStripOpen: true }, storage);
+		expect(loadLayout(storage).usageStripOpen).toBe(true);
 	});
 
 	it("handles non-object JSON blobs, corrupt JSON, and throwing storage gracefully", () => {
@@ -173,13 +193,14 @@ describe("Workspace v2 Major Mode & Minor Mode keybindings", () => {
 		"mode.desktop",
 		"companion.toggle",
 		"highlights.toggle",
+		"usage.toggle",
 	];
 	const modeIds: readonly ActionId[] = ["mode.agent", "mode.code", "mode.writing", "mode.browser", "mode.desktop"];
 	const optShiftCmd = { metaKey: true, altKey: true, shiftKey: true },
 		ctrlCmd = { metaKey: true, ctrlKey: true },
 		ctrlShift = { ctrlKey: true, shiftKey: true };
 
-	it("registers all 7 v2 actions with unique IDs and zero collisions on macOS and non-macOS", () => {
+	it("registers the v2 actions with unique IDs and zero collisions on macOS and non-macOS", () => {
 		expect(new Set(ACTIONS.map((s) => s.id)).size).toBe(ACTIONS.length);
 		for (const id of V2_ACTIONS) {
 			const spec = ACTIONS.find((item) => item.id === id);
@@ -222,6 +243,7 @@ describe("Workspace v2 Major Mode & Minor Mode keybindings", () => {
 				["mode.desktop", "⌥⇧⌘5"],
 				["companion.toggle", "⌃⌘\\"],
 				["highlights.toggle", "⌃⌘H"],
+				["usage.toggle", "⌘J"],
 			],
 			events: [
 				["mode.switcher", key("m", { ...ctrlCmd, code: "KeyM" })],
@@ -231,6 +253,7 @@ describe("Workspace v2 Major Mode & Minor Mode keybindings", () => {
 				]),
 				["companion.toggle", key("\\", { ...ctrlCmd, code: "Backslash" })],
 				["highlights.toggle", key("h", { ...ctrlCmd, code: "KeyH" })],
+				["usage.toggle", key("j", { metaKey: true, code: "KeyJ" })],
 			],
 		},
 		{
@@ -241,12 +264,14 @@ describe("Workspace v2 Major Mode & Minor Mode keybindings", () => {
 				["mode.desktop", "Ctrl+Shift+F5"],
 				["companion.toggle", "Ctrl+Shift+L"],
 				["highlights.toggle", "Ctrl+Alt+Shift+H"],
+				["usage.toggle", "Ctrl+Alt+Shift+J"],
 			],
 			events: [
 				["mode.switcher", key("M", { ...ctrlShift, altKey: true, code: "KeyM" })],
 				...modeIds.map((id, i): [ActionId, KeyEventLike] => [id, key(`F${i + 1}`, ctrlShift)]),
 				["companion.toggle", key("L", { ...ctrlShift, code: "KeyL" })],
 				["highlights.toggle", key("H", { ...ctrlShift, altKey: true, code: "KeyH" })],
+				["usage.toggle", key("J", { ...ctrlShift, altKey: true, code: "KeyJ" })],
 			],
 		},
 	])("resolves Major Mode and Minor Mode shortcuts across normal, text, and terminal focus on $label", ({ mac, formatted, events }) => {

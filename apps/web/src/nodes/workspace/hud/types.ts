@@ -1,4 +1,4 @@
-import type { AgentThinkingLevel, ServiceTier } from "../../contract";
+import type { AgentTelemetrySnapshot as ProtocolAgentTelemetrySnapshot, AgentThinkingLevel, ServiceTier } from "../../contract";
 
 export {
 	type AgentChatroomSummary,
@@ -15,6 +15,72 @@ export {
 	SERVICE_TIERS,
 	type ServiceTier,
 } from "../../contract";
+
+/** Reported cost split (from a UsageDoc bucket); absent fields were not reported. */
+export interface HudUsageCostBreakdown {
+	input?: number;
+	output?: number;
+	cacheRead?: number;
+	cacheWrite?: number;
+	total?: number;
+}
+
+export type HudUsageTelemetry = NonNullable<ProtocolAgentTelemetrySnapshot["usage"]> & {
+	costBreakdown?: HudUsageCostBreakdown;
+	scope?: "session" | "conversation";
+};
+
+export type HudTelemetrySnapshot = Omit<ProtocolAgentTelemetrySnapshot, "usage"> & { usage?: HudUsageTelemetry };
+
+export interface HudContextRow {
+	key: string;
+	label: string;
+	val: number;
+	color: string;
+	opacity: number;
+}
+
+export interface HudContextSegment {
+	key: string;
+	share: number;
+	color: string;
+	opacity: number;
+}
+
+export interface HudContextMap {
+	hasData: boolean;
+	mode: "semantic" | "summary";
+	hasShare: boolean;
+	rawPct?: number;
+	pct: number;
+	used: number;
+	window: number;
+	remaining?: number;
+	rows: HudContextRow[];
+	segments: HudContextSegment[];
+}
+
+export interface HudTokenRow {
+	label: string;
+	val: number;
+	color: string;
+}
+
+export interface HudCostRow {
+	label: string;
+	cost: number;
+	color: string;
+}
+
+export interface HudUsageStats {
+	scope: "session" | "conversation";
+	totalTok: number;
+	cacheHitPct?: number;
+	tokenRows: HudTokenRow[];
+	totalCost?: number;
+	costRows: HudCostRow[];
+	cacheSaved?: number;
+}
 
 export type ChartEffort = "low" | "medium" | "high" | "xhigh" | "max";
 export const CHART_EFFORTS: readonly ChartEffort[] = ["low", "medium", "high", "xhigh", "max"] as const;
@@ -75,6 +141,7 @@ export function fmtPrice(v: number): string {
 
 export function fmtCost(v: number): string {
 	if (!Number.isFinite(v) || v <= 0) return "$0.00";
+	if (v < 0.001) return "<$0.001";
 	if (v >= 10) return `$${v.toFixed(1).replace(/\.0$/, "")}`;
 	return v < 0.1 ? `$${v.toFixed(3)}` : `$${v.toFixed(2)}`;
 }

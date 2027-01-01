@@ -29,6 +29,7 @@ export type ActionId =
 	| "sidebar.left"
 	| "companion.toggle"
 	| "highlights.toggle"
+	| "usage.toggle"
 	| "settings"
 	| "help"
 	| "quickOpen"
@@ -244,6 +245,15 @@ export const ACTIONS: readonly ActionSpec[] = [
 		group: "General",
 		mac: ["Cmd+Ctrl+H"],
 		other: ["Ctrl+Shift+Alt+H"],
+		terminal: true,
+		text: true,
+	},
+	{
+		id: "usage.toggle",
+		label: "Show or hide the composer usage strip",
+		group: "General",
+		mac: ["Cmd+J"],
+		other: ["Ctrl+Shift+Alt+J"],
 		terminal: true,
 		text: true,
 	},

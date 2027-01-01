@@ -71,7 +71,8 @@ import { ContextTelemetryTrigger, type HudStripPopover } from "./hud/HudBezel";
 import { useHudTelemetry } from "./hud/HudTelemetryContext";
 import { matchCatalogEntry, useModelCatalog } from "./hud/modelCatalogClient";
 import { inferMaker, MakerLogo, ServiceTierIcon } from "./hud/modelIcons";
-import { type AgentTelemetrySnapshot, SERVICE_TIERS, type ServiceTier, TIER_META, thinkingToChartEffort } from "./hud/types";
+import { type HudTelemetrySnapshot, SERVICE_TIERS, type ServiceTier, TIER_META } from "./hud/types";
+import { useUsageStripState } from "./hud/UsageStripContext";
 import { cleanModelLabel, ModelPickerPopover } from "./ModelPickerPopover";
 import { ModeStatusPill } from "./ModeStatusPill";
 import { type PictureProblem, useMessagePictures } from "./messagePictures";
@@ -266,11 +267,12 @@ export function UnkeptPicture({ image }: { image: { data: string } }) {
 	);
 }
 
-function LiveCompactContextUsageMeter(props: {
+export function LiveCompactContextUsageMeter(props: {
 	fallbackUsage?: HarnessContextUsage;
 	onCompact?: () => void;
 	compacting?: boolean;
 	disabled: boolean;
+	className?: string;
 }) {
 	const stream = useOptionalTargetAgentStream();
 	const usage = stream?.contextUsage ?? props.fallbackUsage;
@@ -278,7 +280,15 @@ function LiveCompactContextUsageMeter(props: {
 	// Serene compact footer: the ring rests below 75% and only speaks when compaction is near,
 	// matching the 75/90 severity tones of `HudBezel` (`severityTextTone`).
 	if (!props.compacting && usage.percent < 75) return null;
-	return <ContextUsageMeter usage={usage} onCompact={props.onCompact} compacting={props.compacting} disabled={props.disabled} />;
+	return (
+		<ContextUsageMeter
+			usage={usage}
+			onCompact={props.onCompact}
+			compacting={props.compacting}
+			disabled={props.disabled}
+			className={props.className}
+		/>
+	);
 }
 
 /** Restrained Graphite Flat Compact inline alert banner shown directly above a composer. */
@@ -318,20 +328,27 @@ export function ContextUsageMeter({
 	onCompact,
 	compacting = false,
 	disabled = false,
+	className,
 }: {
 	usage: HarnessContextUsage;
 	onCompact?: () => void;
 	compacting?: boolean;
 	disabled?: boolean;
+	className?: string;
 }) {
-	const pct = Math.max(0, Math.min(100, Math.round(usage.percent)));
+	const hasShare = Number.isFinite(usage.contextWindow) && usage.contextWindow > 0;
+	if (!compacting && !hasShare) return null;
+	const rawPct = hasShare ? Math.max(0, Math.min(100, usage.percent)) : 0;
+	const pct = Math.round(rawPct);
 	const radius = 5;
 	const circumference = 2 * Math.PI * radius;
 	const tokensLabel = formatContextWindow(usage.tokens) ?? String(usage.tokens);
 	const windowLabel = formatContextWindow(usage.contextWindow) ?? String(usage.contextWindow);
 	const tipText = compacting
 		? "Compacting context…"
-		: `Context ${tokensLabel} / ${windowLabel} (${pct}%)${onCompact ? " — Click to compact" : ""}`;
+		: hasShare
+			? `Context ${tokensLabel} / ${windowLabel} (${pct}%)${onCompact ? " — Click to compact" : ""}`
+			: `Context ${tokensLabel} tokens${onCompact ? " — Click to compact" : ""}`;
 
 	return (
 		<Pressable
@@ -346,8 +363,9 @@ export function ContextUsageMeter({
 			className={cn(
 				"h-7 rounded-sm px-2 text-ui",
 				// 75/90 severity tones, matching `HudBezel.severityTextTone`.
-				pct >= 90 ? "text-red" : pct >= 75 ? "text-yellow" : "text-muted",
+				rawPct >= 90 ? "text-red" : rawPct >= 75 ? "text-yellow" : "text-muted",
 				onCompact && !disabled && !compacting ? "hover:bg-hover" : "opacity-75",
+				className,
 			)}
 		>
 			{compacting ? (
@@ -368,11 +386,11 @@ export function ContextUsageMeter({
 							strokeWidth={1.6}
 							strokeLinecap="round"
 							strokeDasharray={circumference}
-							strokeDashoffset={circumference * (1 - pct / 100)}
+							strokeDashoffset={circumference * (1 - rawPct / 100)}
 						/>
 					</svg>
 					{/* The narrow pane has the ring; the number is in its label and tooltip. */}
-					<span className="hidden tnum @[340px]:inline">{pct}%</span>
+					<span className="hidden tnum @[320px]:inline">{pct}%</span>
 				</>
 			)}
 		</Pressable>
@@ -421,7 +439,7 @@ export interface ComposerDockProps {
 	sessionDefaultLanguage?: string;
 	sessionLanguagePinned?: boolean;
 	onChangeResponseLanguage?: (language: string | undefined) => void | Promise<void>;
-	telemetry?: AgentTelemetrySnapshot;
+	telemetry?: HudTelemetrySnapshot;
 	sessionModes?: readonly string[];
 	botPermissionMode?: BotPermissionMode;
 	/** Optional slot rendered beside `ModeStatusPill` (e.g. `SandboxStatusPill`, `RFC-013` §9). */
@@ -463,7 +481,7 @@ export interface ComposerDockProps {
 	onModelPreferencesChange?: (prefs: ModelPreferences) => void;
 	/** Surface identity (`"agent"` for coding threads/bots, `"conversation"` for repo-less chat). */
 	surface?: "agent" | "conversation";
-	/** Show the top integrated telemetry strip (`HudBezel`). Defaults to `!compact`. */
+	/** Show the usage strip and its collapsed ring/meter (`HudBezel`). Defaults to true. */
 	showHudStrip?: boolean;
 	/** Optional trailing toolbar slot rendered beside the send/stop button (e.g. Conversation tool toggles). */
 	toolsBar?: ReactNode;
@@ -553,7 +571,8 @@ export const ComposerDock = memo(function ComposerDock({
 	const enableFileMentions = !isConversation;
 	const showModePill = !isConversation;
 	const allowDeliverySelector = !isConversation;
-	const effectiveShowHudStrip = showHudStrip ?? !compact;
+	const effectiveShowHudStrip = showHudStrip ?? true;
+	const usageStrip = useUsageStripState();
 	const hudCtx = useHudTelemetry();
 	const telemetry = propTelemetry ?? hudCtx?.telemetry;
 	const effectiveServiceTier: ServiceTier = propServiceTier ?? hudCtx?.serviceTier ?? "standard";
@@ -649,6 +668,7 @@ export const ComposerDock = memo(function ComposerDock({
 	const lastMeasuredHeightRef = useRef("");
 	const openedByHoverAtRef = useRef(0);
 	const lastSubmittedRef = useRef<{ text: string; images: AgentImage[] } | null>(null);
+	const narrowUsageRef = useRef<boolean | null>(null);
 	const prevHasMentionRef = useRef(/(?:^|\s)@/.test(draft));
 	const prevResetKeyRef = useRef<string | undefined>(resetKey);
 	const modelHover = useHoverTimers();
@@ -671,7 +691,14 @@ export const ComposerDock = memo(function ComposerDock({
 	useEffect(() => {
 		const el = dockWrapRef.current;
 		if (!el || typeof ResizeObserver === "undefined") return;
-		const update = (w: number) => setDockNarrow(w > 0 && w < 720);
+		const update = (w: number) => {
+			setDockNarrow(w > 0 && w < 720);
+			const narrow = w > 0 && w < 480;
+			if (narrowUsageRef.current !== null && narrowUsageRef.current !== narrow) {
+				setActivePopover((cur) => (cur !== null && cur !== "model" ? null : cur));
+			}
+			narrowUsageRef.current = narrow;
+		};
 		update(el.getBoundingClientRect().width);
 		const ro = new ResizeObserver((entries) => update(entries[0]?.contentRect.width ?? el.getBoundingClientRect().width));
 		ro.observe(el);
@@ -681,6 +708,10 @@ export const ComposerDock = memo(function ComposerDock({
 	const modelPickerOpen = activePopover === "model";
 	const stripPopover: HudStripPopover = activePopover !== null && activePopover !== "model" ? activePopover : null;
 	const catalog = useModelCatalog(modelPickerOpen || stripPopover !== null || Boolean(telemetry?.usage));
+
+	useEffect(() => {
+		setActivePopover((cur) => (cur !== null && cur !== "model" ? null : cur));
+	}, [usageStrip.open]);
 
 	const openModelPicker = useCallback(
 		(byHover: boolean) => {
@@ -903,7 +934,6 @@ export const ComposerDock = memo(function ComposerDock({
 			),
 		[activeCatalogModel?.contextLabel, activeCatalogModel?.name, activeModelMeta?.contextWindow, activeModelMeta?.modelName, modelId],
 	);
-	const chartEffort = thinkingToChartEffort(thinking);
 
 	const trigger = useMemo(() => {
 		const detected = detectAutocompleteTrigger(draft, Math.min(caret, draft.length));
@@ -1228,7 +1258,7 @@ export const ComposerDock = memo(function ComposerDock({
 					"data-service-tier": effectiveTierForModel,
 					className: cn(
 						TOOLBAR_TRIGGER_BASE,
-						"font-medium",
+						"font-medium @max-[380px]:hidden @max-[520px]:[&>span]:hidden",
 						effectiveTierForModel === "fast" ? "bg-soft text-ink hover:opacity-85" : "bg-green-soft text-green hover:opacity-85",
 					),
 				}
@@ -1238,14 +1268,37 @@ export const ComposerDock = memo(function ComposerDock({
 		<>
 			<ServiceTierIcon tier={effectiveTierForModel} size={14} />
 			<span>{TIER_META[effectiveTierForModel].name}</span>
-			{canChangeServiceTier && <ChevronDown {...uiIcon(14)} className="shrink-0 opacity-65" />}
+			{canChangeServiceTier && <ChevronDown {...uiIcon(14)} className="shrink-0 opacity-65 @max-[520px]:hidden" />}
 		</>
 	);
+
+	const usageTriggerProps = {
+		telemetry,
+		contextUsage,
+		onCompact,
+		compacting: isCompacting,
+		onSelectContextCategory,
+		running,
+		disabled,
+		activePopover: stripPopover,
+		onActivePopoverChange: (next: HudStripPopover) => {
+			modelHover.cancelOpen();
+			modelHover.cancelClose();
+			setActivePopover(next);
+		},
+		suppressHover: modelPickerOpen || effortMenuOpen || autocompleteOpen,
+		onToggleUsage: usageStrip.toggle,
+		contentInset: compact ? 12 : 16,
+	};
 
 	return (
 		<div
 			ref={dockWrapRef}
-			className={cn("relative mx-auto w-full", compact ? "@container flex max-w-[680px] flex-col" : "max-w-chat", className)}
+			className={cn(
+				"relative mx-auto w-full @container",
+				compact ? "flex max-w-[680px] flex-col" : "max-w-chat",
+				className,
+			)}
 			onKeyDown={handleDockKeyDown}
 			data-composer-dock=""
 		>
@@ -1294,6 +1347,11 @@ export const ComposerDock = memo(function ComposerDock({
 				compact={compact}
 				overflowHidden={compact}
 				dragActive={dragActive}
+				header={
+					effectiveShowHudStrip && usageStrip.open ? (
+						<ContextTelemetryTrigger variant="strip" className="@max-[480px]:hidden" {...usageTriggerProps} />
+					) : undefined
+				}
 				frameProps={{
 					...({ "data-composer-frame": "", ...(isConversation ? { "data-conversation-composer": "" } : {}) } as Record<string, string>),
 					onDragOver: (e: DragEvent<HTMLDivElement>) => {
@@ -1438,7 +1496,7 @@ export const ComposerDock = memo(function ComposerDock({
 								const movingUp = e.clientY <= e.currentTarget.getBoundingClientRect().top + 4;
 								scheduleModelClose(movingUp ? HUD_UPWARD_TRAVEL_GRACE_MS : HUD_SIDE_LEAVE_CLOSE_DELAY_MS);
 							}}
-							className="relative inline-flex items-center"
+							className="relative inline-flex min-w-0 shrink items-center"
 						>
 							<Button
 								type="button"
@@ -1454,7 +1512,7 @@ export const ComposerDock = memo(function ComposerDock({
 								data-tip-keys="⌘⇧M"
 								onClick={handleModelTriggerClick}
 								className={cn(
-									"relative h-7 max-w-[248px] justify-start overflow-hidden px-2 text-ui text-muted hover:bg-hover hover:text-ink @max-[308px]:max-w-[140px]",
+									"relative h-7 min-w-0 max-w-[248px] shrink justify-start overflow-hidden px-2 text-ui text-muted hover:bg-hover hover:text-ink @max-[308px]:max-w-[140px]",
 									modelPickerOpen && "bg-hover",
 									modelId?.trim() ? "font-medium text-ink" : onSelectModel ? "font-medium text-ink" : "text-muted",
 								)}
@@ -1472,16 +1530,22 @@ export const ComposerDock = memo(function ComposerDock({
 									</span>
 								)}
 								<span
-									className={cn("truncate font-medium", compact ? "text-meta font-medium text-muted" : "hud-model-title text-ui text-ink")}
+									className={cn(
+										"min-w-0 truncate font-medium",
+										compact ? "text-meta font-medium text-muted" : "hud-model-title text-ui text-ink",
+									)}
 								>
 									{compact ? activeCleanModel.title.replace(/^Claude /, "") : activeCleanModel.title}
 								</span>
 								{!compact && activeCleanModel.contextTag && (
-									<span className="shrink-0 font-mono text-meta font-normal text-subtle tnum" data-model-trigger-context="">
+									<span
+										className="shrink-0 font-mono text-meta font-normal text-subtle tnum @max-[420px]:hidden"
+										data-model-trigger-context=""
+									>
 										{activeCleanModel.contextTag}
 									</span>
 								)}
-								<ChevronDown {...uiIcon(14)} className="shrink-0 opacity-65 @max-[308px]:hidden" />
+								<ChevronDown {...uiIcon(14)} className="shrink-0 opacity-65 @max-[420px]:hidden" />
 							</Button>
 						</div>
 
@@ -1504,7 +1568,7 @@ export const ComposerDock = memo(function ComposerDock({
 								showBars
 								className={cn(
 									TOOLBAR_TRIGGER_BASE,
-									"text-muted hover:bg-hover hover:text-ink",
+									"text-muted hover:bg-hover hover:text-ink @max-[520px]:[&>span.truncate]:hidden @max-[320px]:hidden",
 									// Compact speaks one calm voice with the model label: text-meta, medium, muted.
 									compact && "font-medium text-meta",
 								)}
@@ -1554,6 +1618,7 @@ export const ComposerDock = memo(function ComposerDock({
 								orchestrationState={orchestrationState}
 								onOpenBoard={onOpenBoard}
 								disabled={disabled}
+								className="@max-[440px]:hidden @max-[520px]:[&_span]:hidden"
 							/>
 						)}
 					</>
@@ -1608,36 +1673,26 @@ export const ComposerDock = memo(function ComposerDock({
 							</DropdownMenu>
 						)}
 
-						{!compact && effectiveShowHudStrip && (
+						{effectiveShowHudStrip && usageStrip.open && (
 							<ContextTelemetryTrigger
 								variant="ring"
-								telemetry={telemetry}
-								contextUsage={contextUsage}
-								onCompact={onCompact}
-								compacting={isCompacting}
-								onSelectContextCategory={onSelectContextCategory}
-								activeCatalogModel={activeCatalogModel}
-								serviceTier={effectiveTierForModel}
-								chartEffort={chartEffort}
-								running={running}
-								disabled={disabled}
-								activePopover={stripPopover}
-								onActivePopoverChange={(next) => {
-									modelHover.cancelOpen();
-									modelHover.cancelClose();
-									setActivePopover(next);
-								}}
-								suppressHover={modelPickerOpen || effortMenuOpen || autocompleteOpen}
+								className="@[480px]:hidden"
+								{...usageTriggerProps}
+								onToggleUsage={undefined}
 							/>
 						)}
 
-						{compact && (
-							<LiveCompactContextUsageMeter
-								fallbackUsage={contextUsage}
-								onCompact={onCompact}
-								compacting={isCompacting}
-								disabled={disabled}
-							/>
+						{effectiveShowHudStrip && !usageStrip.open && (
+							<>
+								<ContextTelemetryTrigger variant="ring" className="@max-[480px]:hidden" {...usageTriggerProps} />
+								<LiveCompactContextUsageMeter
+									className="@[480px]:hidden"
+									fallbackUsage={contextUsage}
+									onCompact={onCompact}
+									compacting={isCompacting}
+									disabled={disabled}
+								/>
+							</>
 						)}
 
 						{showStopButton ? (

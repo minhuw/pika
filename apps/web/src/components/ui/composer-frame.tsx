@@ -14,6 +14,8 @@ export interface ComposerFrameProps {
 	before?: ReactNode;
 	/** Positioned overlays anchored relative to the composer container (autocomplete/mention listbox). */
 	overlay?: ReactNode;
+	/** Full-width slot at the very top inside the card (e.g. the usage strip). */
+	header?: ReactNode;
 	/** Borderless top context strip inside the frame (context chips, attachments, Notify pills). */
 	topStrip?: ReactNode;
 	/** Main composer input area (auto-grow sans textarea). */
@@ -36,6 +38,7 @@ export function ComposerFrame({
 	frameRef,
 	before,
 	overlay,
+	header,
 	topStrip,
 	children,
 	controlsLeft,
@@ -63,6 +66,7 @@ export function ComposerFrame({
 					frameProps?.className,
 				)}
 			>
+				{header}
 				{topStrip && (
 					<div
 						data-slot="composer-top-strip"
@@ -77,9 +81,9 @@ export function ComposerFrame({
 				{(controlsLeft || controlsRight) && (
 					<div
 						data-slot="composer-controls"
-						className={cn("flex flex-nowrap items-end justify-between gap-2", compact ? "px-2 pt-1 pb-2" : "px-2.5 pt-1.5 pb-2.5")}
+						className={cn("flex min-w-0 flex-nowrap items-end justify-between gap-2", compact ? "px-2 pt-1 pb-2" : "px-2.5 pt-1.5 pb-2.5")}
 					>
-						<div className="flex min-w-0 flex-1 flex-wrap items-center gap-1">{controlsLeft}</div>
+						<div className="flex min-w-0 flex-1 flex-nowrap items-center gap-1">{controlsLeft}</div>
 						<div className="flex shrink-0 items-center gap-1.5">{controlsRight}</div>
 					</div>
 				)}

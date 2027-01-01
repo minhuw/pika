@@ -10,7 +10,7 @@ import type { RelayRoom } from "../src/lib/types";
 import { CommandPalette } from "../src/nodes/chrome/CommandPalette";
 import { type CommandPaletteItem, filterCommandPaletteItems, GROUP_ACTIONS, GROUP_AGENTS } from "../src/nodes/chrome/commandPaletteItems";
 import { NodesClient } from "../src/nodes/client";
-import { IS_MAC } from "../src/nodes/keys";
+import { actionShortcut, IS_MAC } from "../src/nodes/keys";
 import { WorkspaceRuntimeProvider } from "../src/nodes/runtime";
 import { agentInboxKey } from "../src/nodes/workspace/inbox";
 import { loadSessionMajorMode, saveSessionMajorMode } from "../src/nodes/workspace/majorMode";
@@ -428,6 +428,39 @@ describe("CommandPalette in the workspace", () => {
 		fireEvent.keyDown(input(), { key: "Enter" });
 		await waitFor(() => expect(paletteOpen()).toBe(false));
 		await waitFor(() => expect(q("[data-client-settings]")).toBeNull(), firstRender);
+	});
+
+	it("toggles the composer usage strip from the command palette", async () => {
+		const page = await mountWorkspacePage({
+			nodeId: "n1",
+			nodeName: "mac",
+			capabilities: ["agent"],
+			agents: [makeAgent("here", { contextUsage: { tokens: 50_000, contextWindow: 200_000, percent: 25 } })],
+			initialPath: "/workspace/n1/agent:here",
+			fetchOverride: (url) => {
+				if (url.includes("/api/health")) return jsonResponse({ ok: true, version: "0.4.0", basePath: "/", features: ["nodes"] });
+				if (url.includes("/api/v1/documents")) return jsonResponse({ items: [] });
+				if (url.includes("/api/v1/attention")) return jsonResponse({ attentionSeq: 0, items: [] });
+				return undefined;
+			},
+		});
+		try {
+			await act(() => settle(30));
+			await waitFor(() => expect(q("[data-hud-variant='strip']")).not.toBeNull(), firstRender);
+			dispatchPaletteKey("k");
+			await waitFor(() => expect(paletteOpen()).toBe(true));
+			fireEvent.change(input(), { target: { value: "usage strip" } });
+			await waitFor(() => expect(itemIds()).toContain("action:toggle-usage-strip"));
+			expect(q('[data-command-palette-item="action:toggle-usage-strip"]')?.textContent).toContain(actionShortcut("usage.toggle"));
+			fireEvent.keyDown(input(), { key: "Enter" });
+			await waitFor(() => expect(paletteOpen()).toBe(false));
+			await waitFor(() => expect(q("[data-hud-variant='strip']")).toBeNull());
+			await waitFor(() => expect(q("[data-hud-context-ring]")).not.toBeNull());
+		} finally {
+			page.view.unmount();
+			page.client.dispose();
+			await act(() => settle(10));
+		}
 	});
 
 	it("Open Needs you reveals the agent rail", async () => {

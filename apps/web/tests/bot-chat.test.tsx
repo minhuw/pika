@@ -20,6 +20,7 @@ const picker = vi.hoisted(() => ({
 				modelId?: string;
 				thinking?: string;
 				contextUsage?: unknown;
+				telemetry?: { usage?: { totalTokens?: number; costUsd?: number; scope?: string } };
 				disabled?: boolean;
 				onSelectModel?: (provider: string, model: string, tier?: string, thinking?: string) => void;
 				onThinkingChange?: (level: string) => void;
@@ -251,15 +252,30 @@ describe("settings of an existing chat", () => {
 		expect(client.patchConversation).not.toHaveBeenCalled();
 	});
 
-	it("passes the context use of the server on, and nothing when there is none", async () => {
+	it("passes the context use and summed usage of the server on, and nothing when there is none", async () => {
 		const contextUsage = { tokens: 36_000, contextWindow: 200_000, percent: 18 };
-		const client = makeClient([makeDetail({ contextUsage }), makeDetail({ id: "cc_2" })]);
+		const usage = {
+			models: {
+				"magpie/one": {
+					input: 1_000,
+					output: 500,
+					cacheRead: 100,
+					cacheWrite: 50,
+					totalTokens: 1_650,
+					cost: { input: 0.01, output: 0.02, cacheRead: 0.003, cacheWrite: 0.002, total: 0.035 },
+				},
+			},
+			tools: {},
+		};
+		const client = makeClient([makeDetail({ contextUsage, usage }), makeDetail({ id: "cc_2" })]);
 		const view = render(tab(client, { selectedConversationId: "cc_1" }));
 		await opened();
 		expect(picker.props?.contextUsage).toEqual(contextUsage);
+		expect(picker.props?.telemetry?.usage).toMatchObject({ totalTokens: 1_650, costUsd: 0.035, scope: "conversation" });
 		view.rerender(tab(client, { selectedConversationId: "cc_2" }));
 		await opened();
 		expect(picker.props?.contextUsage).toBeUndefined();
+		expect(picker.props?.telemetry).toBeUndefined();
 	});
 });
 

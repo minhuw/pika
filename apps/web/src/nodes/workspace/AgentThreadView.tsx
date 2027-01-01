@@ -3601,7 +3601,7 @@ export function AgentThreadView(props: AgentThreadViewProps) {
 								filePathsLoading={isConversation ? false : ctrl.agentFilesLoading}
 								availableCommands={ctrl.resolvedCommands}
 								slashCommandKind={isConversation ? "conversation" : "agent"}
-								showHudStrip={isConversation ? Boolean(agent) : !compact}
+								showHudStrip={!isConversation || Boolean(agent)}
 								toolsBar={toolsBar}
 								running={ctrl.running}
 								sending={isDraft ? Boolean(draft?.sending) : false}

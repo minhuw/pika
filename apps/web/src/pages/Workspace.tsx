@@ -39,6 +39,7 @@ import { CommandPalette, toggleCommandPalette } from "../nodes/chrome/CommandPal
 import { type CommandPaletteItem, GROUP_ACTIONS } from "../nodes/chrome/commandPaletteItems";
 import { buildQuickRoots, makeNativeDirectoryPicker, makeNodeListFolders } from "../nodes/chrome/folderPickerWiring";
 import { useMenu } from "../nodes/chrome/Menu";
+import { actionShortcut } from "../nodes/keys";
 import type { SwitcherEntry } from "../nodes/chrome/ModeArcSwitcher";
 import {
 	agentRows,
@@ -833,6 +834,7 @@ function NodesWorkspaceContent({ routeView, documentsEnabled }: { routeView: Wor
 		majorMode: layout.majorMode,
 		railOpen: layout.railOpen,
 		highlightsOpen: layout.highlightsOpen,
+		usageStripOpen: layout.usageStripOpen,
 		companionOpen: layout.companionOpen,
 		busy,
 		ready,
@@ -1108,6 +1110,17 @@ function NodesWorkspaceContent({ routeView, documentsEnabled }: { routeView: Wor
 					]
 				: []),
 			{
+				id: "action:toggle-usage-strip",
+				group: GROUP_ACTIONS,
+				title: "Show or hide the composer usage strip",
+				subtitle: "Composer",
+				hint: actionShortcut("usage.toggle"),
+				run: () => {
+					shell.closeClientSettings();
+					shell.setLayout({ usageStripOpen: !shell.getState().layout.usageStripOpen });
+				},
+			},
+			{
 				id: "action:open-needs",
 				group: GROUP_ACTIONS,
 				title: "Open Needs you",
@@ -1161,6 +1174,7 @@ function NodesWorkspaceContent({ routeView, documentsEnabled }: { routeView: Wor
 		api,
 		botsCtrl,
 		client,
+		commandPaletteOpen,
 		cloudCtrl,
 		cmd,
 		domain,

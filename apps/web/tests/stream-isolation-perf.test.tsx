@@ -265,8 +265,14 @@ describe("Phase 1 Stream Isolation & Perf Guarantees", () => {
 			expect(streamingSurface).not.toBeNull();
 			expect(streamingSurface?.textContent).toContain("t0 ");
 			expect(streamingSurface?.textContent).toContain("t99");
-			expect(container.querySelector("[data-hud-tps]")).toBeNull();
-			expect(container.querySelector("[data-hud-ctx-pct]")?.textContent).toBe("50%");
+			const liveTps = container.querySelector("[data-hud-tps]");
+			expect(liveTps?.textContent).toBe("80");
+			expect(liveTps?.className).toContain("tnum");
+			expect(container.querySelector('[data-hud-spare="tps"]')?.getAttribute("style")).toContain("1ch");
+			expect(container.querySelector("[data-hud-variant='strip']")).not.toBeNull();
+			const ctxPct = container.querySelector("[data-hud-ctx-pct]");
+			expect(ctxPct?.textContent).toBe("50%");
+			expect(ctxPct?.className).toContain("w-[4ch]");
 			expect(container.querySelector("[data-chatrooms-header-unread='20']")?.textContent).toBe("20 new");
 			fireEvent.click(container.querySelector<HTMLButtonElement>('[data-highlights-summary="chatrooms"]')!);
 			expect(container.querySelector("[data-highlights-chatroom='live-room'] [data-chatroom-unread='20']")?.textContent).toBe("20 new");
@@ -774,6 +780,8 @@ describe("Phase 1 Stream Isolation & Perf Guarantees", () => {
 				}}
 			/>,
 		);
+		await waitFor(() => expect(container.querySelector("[data-hud-collapse]")).not.toBeNull());
+		fireEvent.click(container.querySelector("[data-hud-collapse]")!);
 		await waitFor(() => expect(container.querySelector("[data-context-usage-meter]")).not.toBeNull());
 		await act(() => settle(25));
 

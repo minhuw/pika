@@ -1,5 +1,6 @@
-import { ChevronRight } from "lucide-react";
+import { Gauge, PanelTopClose, PanelTopOpen } from "lucide-react";
 import {
+	type ComponentProps,
 	type MouseEvent as ReactMouseEvent,
 	type ReactNode,
 	type RefObject,
@@ -10,44 +11,84 @@ import {
 	useState,
 } from "react";
 import { uiIcon } from "../../../components/icons";
-import { Button, cn, Pressable } from "../../../components/ui";
+import { Button, cn, IconButton } from "../../../components/ui";
 import { Popover, PopoverContent } from "../../../components/ui/popover";
 import { Tabs, TabsList, TabsTab } from "../../../components/ui/tabs";
+import { tip } from "../../chrome/Tooltips";
 import { type AgentStreamTarget, useOptionalTargetAgentStream } from "../AgentStreamContext";
 import type { HarnessContextUsage } from "../ComposerDock";
-import { formatContextWindow } from "../modelPreferences";
 import { WorkingRing } from "../status";
 import { useHoverTimers } from "../threadCanvasHooks";
-import { type ModelCatalogEntry, modelMetrics } from "./modelCatalogClient";
-import { CompactCompressIcon, CubeTokensIcon, ReceiptCostIcon, ServiceTierIcon, WrenchToolIcon } from "./modelIcons";
+import { HudContextBar, HudContextPanel, HudCostPanel, HudTokensPanel, severityTextTone } from "./HudPanels";
+import { CubeTokensIcon, ReceiptCostIcon, WrenchToolIcon } from "./modelIcons";
 import { ToolStatsPopover } from "./ToolStatsPopover";
 import {
 	type AgentContextCategory,
-	type AgentTelemetrySnapshot,
-	type ChartEffort,
 	fmtCost,
 	fmtDurationMs,
 	fmtTok,
-	type ServiceTier,
-	TIER_META,
+	type HudContextMap,
+	type HudContextSegment,
+	type HudTelemetrySnapshot,
+	type HudUsageStats,
 } from "./types";
 import { WaterfallPopover } from "./WaterfallPopover";
 
 export type HudStripPopover = "waterfall" | "context" | "tools" | "tokens" | "cost" | null;
+
+const HUD_PANEL_ORDER: readonly Exclude<HudStripPopover, null>[] = ["waterfall", "tools", "tokens", "cost", "context"];
+
+const HUD_PANEL_LABELS: Readonly<Record<Exclude<HudStripPopover, null>, string>> = {
+	waterfall: "Speed",
+	tools: "Tools",
+	tokens: "Tokens",
+	cost: "Cost",
+	context: "Context",
+};
+
+const RING_PANEL_META: Readonly<
+	Record<
+		Exclude<HudStripPopover, null>,
+		{ widthClass: string; ariaLabel: string; dialogAttrs: Record<string, string> }
+	>
+> = {
+	waterfall: {
+		widthClass: "w-[min(420px,calc(100vw-24px))]",
+		ariaLabel: "Live Turn Waterfall",
+		dialogAttrs: { "data-hud-waterfall-popover": "" },
+	},
+	tools: {
+		widthClass: "w-[min(368px,calc(100vw-24px))]",
+		ariaLabel: "Tool Execution and Latency",
+		dialogAttrs: { "data-hud-tools-popover": "" },
+	},
+	tokens: {
+		widthClass: "w-[308px]",
+		ariaLabel: "Session token breakdown",
+		dialogAttrs: { "data-hud-token-popover": "", "data-hud-token-breakdown": "" },
+	},
+	cost: {
+		widthClass: "w-[308px]",
+		ariaLabel: "Session cost breakdown",
+		dialogAttrs: { "data-hud-cost-popover": "", "data-hud-cost-breakdown": "" },
+	},
+	context: {
+		widthClass: "w-[308px]",
+		ariaLabel: "Context window breakdown",
+		dialogAttrs: { "data-hud-telemetry-popover": "", "data-hud-context-popover": "" },
+	},
+};
 
 export const HUD_STRIP_HOVER_OPEN_DELAY_MS = 90;
 export const HUD_STRIP_UPWARD_GRACE_MS = 280;
 export const HUD_STRIP_LEAVE_CLOSE_DELAY_MS = 160;
 
 export interface ContextTelemetryTriggerProps {
-	telemetry?: AgentTelemetrySnapshot;
+	telemetry?: HudTelemetrySnapshot;
 	contextUsage?: HarnessContextUsage;
 	streamTarget?: AgentStreamTarget | null;
 	onCompact?: () => void;
 	compacting?: boolean;
-	activeCatalogModel?: ModelCatalogEntry;
-	serviceTier?: ServiceTier;
-	chartEffort?: ChartEffort;
 	running?: boolean;
 	disabled?: boolean;
 	activePopover?: HudStripPopover;
@@ -55,16 +96,18 @@ export interface ContextTelemetryTriggerProps {
 	suppressHover?: boolean;
 	onSelectHotspot?: (callId: string) => void;
 	onSelectContextCategory?: (category: AgentContextCategory) => void;
+	/** Collapses the strip from its end button, or shows it again from the ring popover. */
+	onToggleUsage?: () => void;
 	/** Compact ring placement (standalone control row): no top bar; the ring opens the detail popovers. */
 	variant?: "strip" | "ring";
+	/** Extra root classes, e.g. the width-driven visibility of the large or small form. */
+	className?: string;
+	/** Where the text below starts inside the composer card; the strip aligns its first part to it. */
+	contentInset?: number;
 }
 
 const HUD_TRIGGER_BASE =
 	"inline-flex h-6 shrink-0 items-center rounded-xs px-1.5 transition-colors duration-[120ms] outline-none hover:bg-hover hover:text-ink focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-solid focus-visible:outline-blue-glyph";
-
-const severityTextTone = (pct: number) => (pct >= 90 ? "text-red" : pct >= 75 ? "text-yellow" : "text-muted");
-const severityBadgeTone = (pct: number) =>
-	pct >= 90 ? "bg-red-soft text-red" : pct >= 75 ? "bg-yellow-soft text-yellow" : "bg-soft text-muted";
 
 function buildSparklinePoints(samples: readonly number[] | undefined) {
 	if (!samples || samples.length === 0) return { points: "0,12 44,12", lastX: 44, lastY: 12, hasData: false };
@@ -87,13 +130,14 @@ function HudPopoverCard(props: {
 	anchor: RefObject<HTMLButtonElement | null>;
 	align: "start" | "center" | "end";
 	widthClass: string;
-	paddingClass?: string;
 	ariaLabel: string;
 	dialogAttrs: Record<string, string>;
 	wrapRef: RefObject<HTMLDivElement | null>;
 	onDismiss: () => void;
 	onMouseEnter: () => void;
 	onMouseLeave: (event: ReactMouseEvent<HTMLDivElement>) => void;
+	initialFocus?: ComponentProps<typeof PopoverContent>["initialFocus"];
+	finalFocus?: ComponentProps<typeof PopoverContent>["finalFocus"];
 	children: ReactNode;
 }) {
 	return (
@@ -112,8 +156,8 @@ function HudPopoverCard(props: {
 				align={props.align}
 				sideOffset={8}
 				collisionPadding={12}
-				initialFocus={false}
-				finalFocus={false}
+				initialFocus={props.initialFocus ?? false}
+				finalFocus={props.finalFocus ?? false}
 				aria-label={props.ariaLabel}
 				data-open={props.open ? "true" : "false"}
 				{...props.dialogAttrs}
@@ -121,8 +165,7 @@ function HudPopoverCard(props: {
 				onMouseEnter={props.onMouseEnter}
 				onMouseLeave={props.onMouseLeave}
 				className={cn(
-					"surface-popover max-w-[calc(100vw-24px)] rounded-md border border-menu-line bg-float font-sans text-meta text-ink shadow-[var(--shadow-popover,var(--shadow-float))]",
-					props.paddingClass ?? "p-3.5",
+					"surface-popover max-w-[calc(100vw-24px)] rounded-md border border-menu-line bg-float p-3.5 font-sans text-meta text-ink shadow-[var(--shadow-popover,var(--shadow-float))]",
 					props.widthClass,
 					!props.open && "pointer-events-none",
 				)}
@@ -135,119 +178,58 @@ function HudPopoverCard(props: {
 
 function HudRingPanelSwitcher({
 	activePanel,
+	panels,
 	onSelect,
+	onShowStrip,
 }: {
 	activePanel: HudStripPopover;
+	panels: readonly Exclude<HudStripPopover, null>[];
 	onSelect: (panel: Exclude<HudStripPopover, null>) => void;
+	onShowStrip?: () => void;
 }) {
+	const shown = HUD_PANEL_ORDER.filter((panel) => panels.includes(panel));
+	if (shown.length <= 1 && !onShowStrip) return null;
 	return (
-		<Tabs
-			value={activePanel}
-			onValueChange={(value) => {
-				if (typeof value === "string") onSelect(value as Exclude<HudStripPopover, null>);
-			}}
-			className="mb-2.5 border-b border-line pb-2"
-		>
-			<TabsList variant="bare" activateOnFocus aria-label="Usage details" data-hud-ring-switcher="" className="gap-0.5">
-				{(
-					[
-						["waterfall", "Speed"],
-						["tools", "Tools"],
-						["tokens", "Tokens"],
-						["cost", "Cost"],
-						["context", "Context"],
-					] as const
-				).map(([panel, label]) => (
-					<TabsTab
-						key={panel}
-						value={panel}
-						data-hud-ring-panel={panel}
-						className={cn(
-							"inline-flex h-6 items-center rounded-xs px-2 text-meta font-medium transition-colors",
-							activePanel === panel ? "bg-soft text-ink" : "text-subtle hover:bg-hover hover:text-ink",
-						)}
-					>
-						{label}
-					</TabsTab>
-				))}
-			</TabsList>
-		</Tabs>
-	);
-}
-
-function HudBreakdownRow(props: {
-	color: string;
-	opacity?: number;
-	label: string;
-	right: ReactNode;
-	rowKey?: string;
-	onClick?: () => void;
-}) {
-	if (props.onClick) {
-		return (
-			<Pressable
-				onClick={props.onClick}
-				aria-label={`Inspect ${props.label} details`}
-				{...(props.rowKey ? { "data-hud-ctx-row": props.rowKey } : {})}
-				className="group/row -mx-1.5 flex w-[calc(100%+12px)] items-center justify-between rounded-xs px-1.5 py-1 text-left transition-colors duration-[120ms] hover:bg-hover"
-			>
-				<span className="inline-flex min-w-0 items-center gap-2 text-muted transition-colors group-hover/row:text-ink">
-					<span
-						className="inline-block h-2.5 w-[2.5px] shrink-0 rounded-full"
-						style={{ background: props.color, ...(props.opacity !== undefined ? { opacity: props.opacity } : {}) }}
-					/>
-					<span className="truncate">{props.label}</span>
-				</span>
-				<span className="inline-flex shrink-0 items-center gap-1">
-					{props.right}
-					<ChevronRight
-						{...uiIcon(14)}
-						className="text-subtle opacity-0 transition-opacity duration-[120ms] group-hover/row:opacity-100 group-focus-visible/row:opacity-100"
-					/>
-				</span>
-			</Pressable>
-		);
-	}
-	return (
-		<div className="flex items-center justify-between py-0.5" {...(props.rowKey ? { "data-hud-ctx-row": props.rowKey } : {})}>
-			<span className="inline-flex items-center gap-2 text-muted">
-				<span
-					className="inline-block h-2.5 w-[2.5px] rounded-full"
-					style={{ background: props.color, ...(props.opacity !== undefined ? { opacity: props.opacity } : {}) }}
-				/>
-				<span>{props.label}</span>
-			</span>
-			{props.right}
-		</div>
-	);
-}
-
-function HudProportionalBar({
-	items,
-	total,
-	className,
-}: {
-	items: readonly { key: string; val: number; color: string }[];
-	total: number;
-	className?: string;
-}) {
-	return (
-		<div className={cn("mt-2.5 flex h-[6px] w-full gap-px overflow-hidden rounded-full bg-soft", className)}>
-			{items.map((row) =>
-				row.val > 0 && total > 0 ? (
-					<div
-						key={row.key}
-						className="h-full min-w-[2px]"
-						style={{ width: `${((row.val / total) * 100).toFixed(2)}%`, background: row.color }}
-					/>
-				) : null,
+		<div className="mb-2.5 flex items-center gap-1.5 border-b border-line pb-2">
+			{shown.length > 1 && (
+				<Tabs
+					value={activePanel ?? shown[0]}
+					onValueChange={(value) => {
+						if (typeof value === "string") onSelect(value as Exclude<HudStripPopover, null>);
+					}}
+					className="min-w-0 flex-1"
+				>
+					<TabsList variant="bare" activateOnFocus aria-label="Usage details" data-hud-ring-switcher="" className="gap-0.5">
+						{shown.map((panel) => (
+							<TabsTab
+								key={panel}
+								value={panel}
+								data-hud-ring-panel={panel}
+								className={cn(
+									"inline-flex h-6 items-center rounded-xs px-1.5 text-meta font-medium transition-colors",
+									activePanel === panel ? "bg-soft text-ink" : "text-subtle hover:bg-hover hover:text-ink",
+								)}
+							>
+								{HUD_PANEL_LABELS[panel]}
+							</TabsTab>
+						))}
+					</TabsList>
+				</Tabs>
+			)}
+			{onShowStrip && (
+				<IconButton
+					label="Show usage strip"
+					size="icon-xs"
+					onClick={onShowStrip}
+					{...tip("Show usage strip", "usage.toggle")}
+					data-hud-show-strip=""
+					className={cn("shrink-0 text-muted hover:bg-hover hover:text-ink", shown.length <= 1 && "ml-auto")}
+				>
+					<PanelTopOpen {...uiIcon(14)} />
+				</IconButton>
 			)}
 		</div>
 	);
-}
-
-function HudEmptyNotice({ text, centered = true }: { text: string; centered?: boolean }) {
-	return <div className={cn("mt-2.5 rounded-sm bg-soft px-2.5 py-2 text-meta text-subtle", centered && "text-center")}>{text}</div>;
 }
 
 /** Integrated top telemetry status strip inside `.surface-composer` with five mutually-exclusive popovers. */
@@ -257,9 +239,6 @@ export function ContextTelemetryTrigger({
 	streamTarget,
 	onCompact,
 	compacting = false,
-	activeCatalogModel,
-	serviceTier = "standard",
-	chartEffort = "high",
 	running = false,
 	disabled = false,
 	activePopover: controlledActivePopover,
@@ -267,10 +246,13 @@ export function ContextTelemetryTrigger({
 	suppressHover = false,
 	onSelectHotspot,
 	onSelectContextCategory,
+	onToggleUsage,
 	variant = "strip",
+	className,
+	contentInset = 16,
 }: ContextTelemetryTriggerProps) {
 	const stream = useOptionalTargetAgentStream(true, streamTarget);
-	const telemetry = stream?.telemetry ?? propTelemetry;
+	const telemetry: HudTelemetrySnapshot | undefined = stream?.telemetry ?? propTelemetry;
 	const contextUsage = stream?.contextUsage ?? propContextUsage;
 
 	const [localActive, setLocalActive] = useState<HudStripPopover>(null);
@@ -311,6 +293,11 @@ export function ContextTelemetryTrigger({
 		pinnedRef.current = false;
 		setActivePanel(null);
 	}, [hoverTimers, setActivePanel]);
+
+	const toggleUsage = useCallback(() => {
+		closePopover();
+		onToggleUsage?.();
+	}, [closePopover, onToggleUsage]);
 
 	const dismissPanel = useCallback(
 		(panel: Exclude<HudStripPopover, null>) => {
@@ -389,15 +376,18 @@ export function ContextTelemetryTrigger({
 	);
 
 	const spark = useMemo(() => buildSparklinePoints(telemetry?.sparkline), [telemetry?.sparkline]);
-	const liveTps =
-		typeof telemetry?.tokensPerSec === "number" && Number.isFinite(telemetry.tokensPerSec) ? Math.round(telemetry.tokensPerSec) : undefined;
-	const liveTtft = typeof telemetry?.ttftMs === "number" && Number.isFinite(telemetry.ttftMs) ? fmtDurationMs(telemetry.ttftMs) : undefined;
+	const rawTps = telemetry?.tokensPerSec;
+	const roundedTps = typeof rawTps === "number" && Number.isFinite(rawTps) && rawTps > 0 ? Math.round(rawTps) : undefined;
+	const liveTps = roundedTps !== undefined && roundedTps > 0 ? roundedTps : undefined;
+	const rawTtft = telemetry?.ttftMs;
+	const ttftLabel = typeof rawTtft === "number" && Number.isFinite(rawTtft) && rawTtft > 0 ? fmtDurationMs(rawTtft) : undefined;
+	const liveTtft = ttftLabel && ttftLabel !== "0ms" ? ttftLabel : undefined;
 
-	const contextMap = useMemo(() => {
+	const contextMap = useMemo<HudContextMap>(() => {
 		const cb = telemetry?.contextBreakdown;
 		if (cb && cb.window > 0) {
 			const allRows = [
-				{ key: "systemPrompt", label: "System prompt", val: cb.systemPrompt, color: "var(--color-subtle)", opacity: 0.7 },
+				{ key: "systemPrompt", label: "System prompt", val: cb.systemPrompt, color: "var(--color-muted)", opacity: 0.9 },
 				{ key: "toolDefinitions", label: "Tool definitions", val: cb.toolDefinitions, color: "var(--color-yellow)", opacity: 0.95 },
 				{ key: "userMessages", label: "User", val: cb.userMessages, color: "var(--color-blue)", opacity: 1 },
 				{ key: "assistantText", label: "Assistant", val: cb.assistantText, color: "var(--color-ink)", opacity: 1 },
@@ -407,111 +397,186 @@ export function ContextTelemetryTrigger({
 			];
 			const used = allRows.reduce((sum, r) => sum + r.val, 0);
 			const rows = allRows.filter((r) => r.val > 0);
-			const denom = Math.max(cb.window, used);
+			const shown = rows.length > 0 ? rows : allRows;
+			const hasShare = cb.window > 0;
+			const rawPct = hasShare ? Math.max(0, Math.min(100, (used / cb.window) * 100)) : undefined;
 			return {
 				hasData: true,
-				mode: "semantic" as const,
-				pct: Math.max(0, Math.min(100, Math.round((used / cb.window) * 100))),
+				mode: "semantic",
+				hasShare,
+				...(rawPct !== undefined ? { rawPct } : {}),
+				pct: rawPct !== undefined ? Math.round(rawPct) : 0,
 				used,
 				window: cb.window,
-				remaining: Math.max(0, cb.window - used),
-				rows: rows.length > 0 ? rows : allRows,
-				segments: allRows
-					.map((r) => ({ key: r.key, width: r.val > 0 ? Math.max(1.5, (r.val / denom) * 100) : 0, color: r.color, opacity: r.opacity }))
-					.filter((s) => s.width > 0),
+				...(hasShare ? { remaining: Math.max(0, cb.window - used) } : {}),
+				rows: shown,
+				segments: shown.map((r) => ({
+					key: r.key,
+					share: used > 0 ? r.val / used : 0,
+					color: r.color,
+					opacity: r.opacity,
+				})),
 			};
 		}
 		if (contextUsage) {
-			const pct = Math.max(0, Math.min(100, Math.round(contextUsage.percent)));
 			const used = Math.max(0, contextUsage.tokens);
-			const window = Math.max(1, contextUsage.contextWindow);
+			const window =
+				typeof contextUsage.contextWindow === "number" && Number.isFinite(contextUsage.contextWindow) && contextUsage.contextWindow > 0
+					? contextUsage.contextWindow
+					: 0;
+			const hasShare = window > 0;
+			const rawPct = hasShare ? Math.max(0, Math.min(100, (used / window) * 100)) : undefined;
 			return {
 				hasData: true,
-				mode: "summary" as const,
-				pct,
+				mode: "summary",
+				hasShare,
+				...(rawPct !== undefined ? { rawPct } : {}),
+				pct: rawPct !== undefined ? Math.round(rawPct) : 0,
 				used,
 				window,
-				remaining: Math.max(0, window - used),
-				rows: [{ key: "active", label: "Active Context", val: used, color: "var(--color-blue)", opacity: 0.85 }],
-				segments: pct > 0 ? [{ key: "active", width: pct, color: "var(--color-blue)", opacity: 0.85 }] : [],
+				...(hasShare ? { remaining: Math.max(0, window - used) } : {}),
+				rows: [{ key: "active", label: "Active context", val: used, color: "var(--color-muted)", opacity: 0.8 }],
+				segments: [{ key: "active", share: 1, color: "var(--color-muted)", opacity: 0.8 }],
 			};
 		}
 		return {
 			hasData: false,
-			mode: "summary" as const,
+			mode: "summary",
+			hasShare: false,
 			pct: 0,
 			used: 0,
 			window: 0,
-			remaining: 0,
-			rows: [] as Array<{ key: string; label: string; val: number; color: string; opacity: number }>,
-			segments: [] as Array<{ key: string; width: number; color: string; opacity: number }>,
+			rows: [],
+			segments: [],
 		};
 	}, [contextUsage, telemetry?.contextBreakdown]);
 
-	const usageStats = useMemo(() => {
+	const usageStats = useMemo<HudUsageStats | null>(() => {
 		const u = telemetry?.usage;
 		if (!u) return null;
-		const pm = activeCatalogModel ? modelMetrics(activeCatalogModel, serviceTier, chartEffort) : undefined;
-		const hasCW = pm ? pm.priceCacheWrite != null : u.cacheWrite > 0;
-		const inputTok = hasCW ? u.input : u.input + u.cacheWrite;
-		const cwTok = hasCW ? u.cacheWrite : 0;
+		const inputTok = u.input;
+		const cwTok = u.cacheWrite;
 		const totalTok = u.totalTokens > 0 ? u.totalTokens : inputTok + cwTok + u.cacheRead + u.thinking + u.output;
 		const promptTotal = inputTok + cwTok + u.cacheRead;
-		const cacheHitPct = promptTotal > 0 ? Math.round((u.cacheRead / promptTotal) * 100) : 0;
+		const cacheHitPct = promptTotal > 0 ? Math.round((u.cacheRead / promptTotal) * 100) : undefined;
 		const tokenRows = [
 			{ label: "Cached Read", val: u.cacheRead, color: "var(--color-green)" },
-			...(hasCW ? [{ label: "Cached Write", val: cwTok, color: "var(--color-yellow)" }] : []),
+			{ label: "Cached Write", val: cwTok, color: "var(--color-yellow)" },
 			{ label: "Input", val: inputTok, color: "var(--color-blue)" },
 			{ label: "Thinking", val: u.thinking, color: "var(--color-hud-think)" },
 			{ label: "Output", val: u.output, color: "var(--color-ink)" },
-		];
-		const rawCosts = pm
-			? [
-					{ label: "Thinking", cost: (u.thinking / 1e6) * pm.priceOut, color: "var(--color-hud-think)" },
-					{ label: "Output", cost: (u.output / 1e6) * pm.priceOut, color: "var(--color-ink)" },
-					{ label: "Input", cost: (inputTok / 1e6) * pm.priceIn, color: "var(--color-blue)" },
-					...(hasCW
-						? [
-								{
-									label: "Cached Write",
-									cost: pm.priceCacheWrite != null ? (cwTok / 1e6) * pm.priceCacheWrite : 0,
-									color: "var(--color-yellow)",
-								},
-							]
-						: []),
-					{ label: "Cached Read", cost: (u.cacheRead / 1e6) * pm.priceCacheRead, color: "var(--color-green)" },
-				]
-			: [
-					{ label: "Thinking", cost: 0, color: "var(--color-hud-think)" },
-					{ label: "Output", cost: 0, color: "var(--color-ink)" },
-					{ label: "Input", cost: 0, color: "var(--color-blue)" },
-					...(hasCW ? [{ label: "Cached Write", cost: 0, color: "var(--color-yellow)" }] : []),
-					{ label: "Cached Read", cost: 0, color: "var(--color-green)" },
-				];
-		const estimatedTotal = rawCosts.reduce((s, r) => s + r.cost, 0);
-		const totalCost = typeof u.costUsd === "number" && Number.isFinite(u.costUsd) ? u.costUsd : pm ? estimatedTotal : undefined;
-		const scale =
-			totalCost !== undefined && estimatedTotal > 0 && Math.abs(totalCost - estimatedTotal) > 1e-6 ? totalCost / estimatedTotal : 1;
-		const cacheSaved = u.cacheSavedUsd ?? (pm ? (u.cacheRead / 1e6) * Math.max(0, pm.priceIn - pm.priceCacheRead) : 0);
+		].filter((row) => row.val > 0);
+		const reported = u.costBreakdown;
+		const reportedTotal = typeof u.costUsd === "number" && Number.isFinite(u.costUsd) && u.costUsd > 0 ? u.costUsd : undefined;
+		const breakdownTotal =
+			typeof reported?.total === "number" && Number.isFinite(reported.total) && reported.total > 0 ? reported.total : undefined;
+		const totalCost = reportedTotal ?? breakdownTotal;
+		const costRows =
+			totalCost === undefined
+				? []
+				: [
+						{ label: "Output", cost: reported?.output ?? 0, color: "var(--color-ink)" },
+						{ label: "Input", cost: reported?.input ?? 0, color: "var(--color-blue)" },
+						{ label: "Cached Write", cost: reported?.cacheWrite ?? 0, color: "var(--color-yellow)" },
+						{ label: "Cached Read", cost: reported?.cacheRead ?? 0, color: "var(--color-green)" },
+					].filter((row) => row.cost > 0);
+		const cacheSaved =
+			typeof u.cacheSavedUsd === "number" && Number.isFinite(u.cacheSavedUsd) && u.cacheSavedUsd > 0 ? u.cacheSavedUsd : undefined;
 		return {
+			scope: u.scope ?? "session",
 			totalTok,
-			cacheHitPct,
+			...(cacheHitPct !== undefined ? { cacheHitPct } : {}),
 			tokenRows,
-			totalCost,
-			costRows: totalCost !== undefined ? rawCosts.map((r) => ({ ...r, cost: r.cost * scale })) : [],
-			cacheSaved,
-			resolvedTier: (pm ? pm.tier : serviceTier) as ServiceTier,
+			...(totalCost !== undefined ? { totalCost } : {}),
+			costRows,
+			...(cacheSaved !== undefined ? { cacheSaved } : {}),
 		};
-	}, [telemetry?.usage, activeCatalogModel, serviceTier, chartEffort]);
-
-	if (!contextMap.hasData && !telemetry && !onCompact) return null;
+	}, [telemetry?.usage]);
 
 	const toolStats = telemetry?.toolStats;
 	const toolCalls = toolStats?.totalCalls ?? 0;
 	const toolDurationMs = toolStats?.totalDurationMs ?? 0;
+	const toolDurationLabel = toolDurationMs > 0 ? fmtDurationMs(toolDurationMs) : undefined;
 	const toolErrors = toolStats?.errorCount ?? 0;
+	const showToolCount = toolStats !== undefined && toolCalls > 0;
+	const showToolDuration = toolStats !== undefined && toolDurationLabel !== undefined && toolDurationLabel !== "0ms";
+	const showToolErrors = toolStats !== undefined && toolErrors > 0;
+	const showTools = showToolCount || showToolDuration || showToolErrors;
+	const hasTurnWall = (telemetry?.turns ?? []).some((t) => t.ttftMs + t.thinkingMs + t.outputMs + t.toolMs > 0);
+	const hasToolsPanel =
+		showTools || (toolStats?.byTool?.length ?? 0) > 0 || (toolStats?.hotspots?.length ?? 0) > 0 || hasTurnWall;
+	const showToolsTrigger = hasToolsPanel;
+
+	const turns = telemetry?.turns ?? [];
+	const hasTurns = turns.length > 0;
+	const showTps = liveTps !== undefined;
+	const showTtft = liveTtft !== undefined;
+	const showSpeed = showTps || showTtft;
+	const showSpeedCurve = showTps && spark.hasData;
+	const speedPanelAvailable = hasTurns;
+	const showSpeedTrigger = showSpeed || speedPanelAvailable;
+	const contextHasData =
+		contextMap.hasData && (contextMap.used > 0 || (contextMap.hasShare && (contextMap.rawPct ?? 0) > 0));
+	const showContext = contextHasData || compacting;
+	const hasTokens = usageStats !== null && usageStats.totalTok > 0;
+	const hasCost = usageStats !== null && usageStats.totalCost !== undefined && usageStats.totalCost > 0;
+	const hasRight = showToolsTrigger || hasTokens || hasCost;
+
+	const panelAvailability: Readonly<Record<Exclude<HudStripPopover, null>, boolean>> = {
+		waterfall: speedPanelAvailable,
+		context: showContext,
+		tools: hasToolsPanel,
+		tokens: hasTokens,
+		cost: hasCost,
+	};
+	const availablePanels = HUD_PANEL_ORDER.filter((panel) => panelAvailability[panel]);
+	const hasStripContent = showSpeedTrigger || showContext || hasRight;
+	if (variant === "ring" ? availablePanels.length === 0 : !hasStripContent) return null;
 
 	const circumferenceForRing = 2 * Math.PI * 5;
+	const rawPct = contextMap.rawPct;
+	const pctLabel =
+		contextHasData && contextMap.hasShare && rawPct !== undefined
+			? contextMap.pct === 0 && contextMap.used > 0
+				? "<1%"
+				: `${contextMap.pct}%`
+			: undefined;
+	const contextReading = contextHasData
+		? pctLabel
+			? `Context ${pctLabel} used`
+			: `Context ${fmtTok(contextMap.used)} tokens`
+		: "Context usage details";
+	const severityBarColor = (rawPct ?? 0) >= 90 ? "var(--color-red)" : (rawPct ?? 0) >= 75 ? "var(--color-yellow)" : undefined;
+	const barSegments: readonly HudContextSegment[] = severityBarColor
+		? [{ key: "severity", share: 1, color: severityBarColor, opacity: 1 }]
+		: contextMap.segments;
+	const tpsSpare = showTps ? Math.max(0, 3 - String(liveTps).length) : 0;
+	const toolCountSpare = showToolCount ? Math.max(0, 3 - String(toolCalls).length) : 0;
+	const toolDurationSpare = showToolDuration ? Math.max(0, 5 - toolDurationLabel.length) : 0;
+	const totalTokLabel = hasTokens ? fmtTok(usageStats!.totalTok) : undefined;
+	const costLabel = hasCost ? fmtCost(usageStats!.totalCost!) : undefined;
+	const scopeWord = usageStats?.scope === "conversation" ? "conversation" : "session";
+	const ringDefaultPanel: Exclude<HudStripPopover, null> = panelAvailability.context ? "context" : availablePanels[0]!;
+	const ttftHiddenClass = showTps ? "@max-[620px]:hidden" : "";
+
+	const speedReadingParts = [
+		showTps ? `${liveTps} tok/s` : undefined,
+		showTtft ? `TTFT ${liveTtft}` : undefined,
+	].filter((part): part is string => part !== undefined);
+	const speedAriaLabel = speedPanelAvailable
+		? `Inspect live turn waterfall${speedReadingParts.length > 0 ? ` — ${speedReadingParts.join(", ")}` : ""}`
+		: speedReadingParts.join(", ");
+	const toolReadingParts = [
+		showToolCount ? `${toolCalls} ${toolCalls === 1 ? "call" : "calls"}` : undefined,
+		showToolDuration ? toolDurationLabel : undefined,
+		showToolErrors ? `${toolErrors} ${toolErrors === 1 ? "error" : "errors"}` : undefined,
+	].filter((part): part is string => part !== undefined);
+	const toolsAriaLabel = `Inspect tool call count and execution latency${toolReadingParts.length > 0 ? ` — ${toolReadingParts.join(", ")}` : ""}`;
+	const tokensAriaLabel = `Inspect ${scopeWord} token breakdown${totalTokLabel ? ` — ${totalTokLabel} tokens` : ""}`;
+	const costAriaLabel = `Inspect ${scopeWord} cost breakdown${costLabel ? ` — ${costLabel}` : ""}`;
+	const contextAriaLabel = compacting ? "Compacting context…" : `${contextReading} — hover or click for context breakdown`;
+	const ringAriaLabel = compacting ? "Compacting context…" : `${contextReading} — click for usage details`;
+	const ringTip = compacting ? "Compacting context…" : contextReading;
 
 	const triggerProps = (panel: Exclude<HudStripPopover, null>, ariaLabel: string, extraClass?: string) => {
 		const open = activePanel === panel;
@@ -527,172 +592,321 @@ export function ContextTelemetryTrigger({
 		};
 	};
 
-	const rightBtnClass = "gap-1 font-mono text-meta text-muted tnum";
+	const rightBtnClass = "gap-0 font-mono text-meta text-muted tnum";
+
+	const speedContent = (
+		<>
+			{(showSpeedCurve || showTps) && (
+				<span className="inline-flex items-center gap-1.5">
+					{showSpeedCurve && (
+						<svg width="34" height="12" viewBox="0 0 44 14" aria-hidden="true" className="shrink-0 overflow-visible">
+							<line x1="0" y1="12.5" x2="44" y2="12.5" stroke="var(--color-line)" strokeWidth={1} />
+							<polyline
+								fill="none"
+								stroke="var(--color-muted)"
+								strokeOpacity={0.8}
+								strokeWidth={1.3}
+								strokeLinecap="round"
+								strokeLinejoin="round"
+								points={spark.points}
+							/>
+							<circle
+								cx={spark.lastX}
+								cy={spark.lastY}
+								r={1.85}
+								fill={running ? "var(--color-blue-glyph)" : "var(--color-subtle)"}
+								opacity={0.92}
+							/>
+						</svg>
+					)}
+					{showTps && (
+						<span className="inline-flex items-baseline gap-1 font-mono text-meta tnum">
+							<span
+								className="font-medium text-muted transition-colors group-hover/hud:text-ink tnum"
+								data-hud-tps=""
+							>
+								{liveTps}
+							</span>
+							<span className="text-subtle">tok/s</span>
+						</span>
+					)}
+				</span>
+			)}
+			{tpsSpare > 0 && (
+				<span
+					aria-hidden="true"
+					className="inline-block shrink-0 font-mono"
+					style={{ width: `${tpsSpare}ch` }}
+					data-hud-spare="tps"
+				/>
+			)}
+			{showTtft && (
+				<span
+					className={cn(
+						"inline-flex items-baseline gap-1 font-mono text-meta text-subtle tnum",
+						ttftHiddenClass,
+						(showSpeedCurve || showTps) && "ml-1.5",
+					)}
+					data-hud-ttft=""
+				>
+					<span>TTFT</span>
+					<span className="inline-block min-w-[5ch] text-left text-muted">{liveTtft}</span>
+				</span>
+			)}
+		</>
+	);
+
+	const contextPanelBody = (
+		<HudContextPanel
+			contextMap={contextMap}
+			barSegments={barSegments}
+			{...(pctLabel ? { pctLabel } : {})}
+			compacting={compacting}
+			{...(onCompact ? { onCompact } : {})}
+			disabled={disabled}
+			{...(onSelectContextCategory ? { onSelectContextCategory } : {})}
+			onClose={closePopover}
+		/>
+	);
+	const tokensPanelBody = hasTokens && usageStats ? <HudTokensPanel usageStats={usageStats} /> : null;
+	const costPanelBody = hasCost && usageStats ? <HudCostPanel usageStats={usageStats} /> : null;
+	const toolsPanelBody = <ToolStatsPopover toolStats={telemetry?.toolStats} turns={telemetry?.turns} onSelectHotspot={onSelectHotspot} onClose={closePopover} />;
+	const speedPanelBody = <WaterfallPopover turns={telemetry?.turns} onClose={closePopover} />;
+
+	const ringSwitcher =
+		variant === "ring" ? (
+			<HudRingPanelSwitcher
+				activePanel={activePanel}
+				panels={availablePanels}
+				onSelect={(panel) => {
+					pinnedRef.current = true;
+					setActivePanel(panel);
+				}}
+				onShowStrip={onToggleUsage ? toggleUsage : undefined}
+			/>
+		) : null;
+
+	const ringPanel =
+		activePanel === "waterfall"
+			? speedPanelBody
+			: activePanel === "tools"
+				? toolsPanelBody
+				: activePanel === "context"
+					? contextPanelBody
+					: activePanel === "tokens"
+						? tokensPanelBody
+						: activePanel === "cost"
+							? costPanelBody
+							: null;
+	const ringMeta = activePanel ? RING_PANEL_META[activePanel] : RING_PANEL_META.context;
 
 	return (
 		<div
 			ref={wrapRef}
 			data-hud-bezel=""
 			data-hud-telemetry-wrap=""
+			data-hud-variant={variant}
 			className={cn(
-				"group/hud relative flex items-center justify-between gap-2 font-sans text-meta text-muted select-none",
-				variant === "ring" ? "h-7" : "h-7 rounded-t-md px-3",
+				"group/hud relative font-sans text-meta text-muted select-none",
+				variant === "ring" ? "flex h-7 items-center" : "@container w-full",
+				className,
 			)}
 		>
 			{variant !== "ring" ? (
-				<>
-					<Button
-						variant="ghost"
-						size="xs"
-						ref={wfTriggerRef}
-						{...triggerProps("waterfall", "Inspect live turn waterfall", "min-w-0 gap-2")}
-						data-hud-wf-trigger=""
-						data-hud-speed-meter=""
-					>
-						<span className="inline-flex items-center gap-1.5">
-							<svg width="34" height="12" viewBox="0 0 44 14" aria-hidden="true" className="shrink-0 overflow-visible">
-								<line x1="0" y1="12.5" x2="44" y2="12.5" stroke="var(--color-line)" strokeWidth={1} />
-								<polyline
-									fill="none"
-									stroke={spark.hasData ? "var(--color-muted)" : "var(--color-subtle)"}
-									strokeOpacity={spark.hasData ? 0.8 : 0.35}
-									strokeWidth={1.3}
-									strokeLinecap="round"
-									strokeLinejoin="round"
-									points={spark.points}
-								/>
-								<circle
-									cx={spark.lastX}
-									cy={spark.lastY}
-									r={1.85}
-									fill={running ? "var(--color-blue-glyph)" : "var(--color-subtle)"}
-									opacity={spark.hasData || running ? 0.92 : 0.4}
-								/>
-							</svg>
-							<span className="font-mono text-meta tnum">
-								<span className="font-medium text-muted transition-colors group-hover/hud:text-ink" data-hud-tps="">
-									{liveTps ?? "—"}
-								</span>{" "}
-								<span className="text-subtle">tok/s</span>
-							</span>
-						</span>
-						<span className="hidden font-mono text-meta text-subtle tnum sm:inline" data-hud-ttft="">
-							TTFT <span className="text-muted">{liveTtft ?? "—"}</span>
-						</span>
-					</Button>
-
-					<span className="h-2.5 w-px shrink-0 bg-line" aria-hidden="true" />
-
-					<Button
-						variant="ghost"
-						size="xs"
-						ref={contextTriggerRef}
-						{...triggerProps(
-							"context",
-							compacting
-								? "Compacting context…"
-								: contextMap.hasData
-									? `Context ${contextMap.pct}% used — hover or click for context breakdown`
-									: "Inspect context usage details",
-							cn("min-w-0 flex-1 justify-center gap-2", contextMap.hasData ? severityTextTone(contextMap.pct) : "text-muted"),
-						)}
-						aria-busy={compacting || undefined}
-						data-hud-telemetry-trigger=""
-						data-hud-context-map=""
-						data-hud-compacting={compacting ? "true" : undefined}
-					>
-						{compacting ? (
-							<>
-								<WorkingRing size={14} />
-								<span className="text-meta text-muted">Compacting…</span>
-							</>
+				<div
+					className="flex h-7 min-w-0 flex-nowrap items-center justify-between gap-1 whitespace-nowrap"
+					style={{ paddingLeft: Math.max(0, contentInset - 6), paddingRight: Math.max(0, contentInset - 5) }}
+				>
+					{showSpeedTrigger &&
+						(speedPanelAvailable ? (
+							<Button
+								variant="ghost"
+								size="xs"
+								ref={wfTriggerRef}
+								{...triggerProps("waterfall", speedAriaLabel, "min-w-0 gap-0")}
+								data-hud-wf-trigger=""
+								data-hud-speed-meter=""
+							>
+								{showSpeed ? speedContent : <Gauge {...uiIcon(14)} className="shrink-0" />}
+							</Button>
 						) : (
-							<>
-								<span className="relative flex h-[4px] w-full max-w-[112px] min-w-[44px] gap-px overflow-hidden rounded-full bg-line/70 xl:max-w-[144px] 2xl:max-w-[172px]">
-									{contextMap.segments.map((seg) => (
+							<span
+								className="inline-flex h-6 shrink-0 items-center gap-0 px-1.5 font-mono text-meta text-muted tnum"
+								data-hud-speed-meter=""
+							>
+								{speedContent}
+							</span>
+						))}
+
+					{showContext && (
+						<Button
+							variant="ghost"
+							size="xs"
+							ref={contextTriggerRef}
+							{...triggerProps(
+								"context",
+								contextAriaLabel,
+								cn("min-w-0 flex-1 justify-start gap-0", contextHasData ? severityTextTone(rawPct ?? 0) : "text-muted"),
+							)}
+							aria-busy={compacting || undefined}
+							data-hud-telemetry-trigger=""
+							data-hud-context-map=""
+							data-hud-compacting={compacting ? "true" : undefined}
+						>
+							{compacting ? (
+								<>
+									<WorkingRing size={14} />
+									<span className="text-meta text-muted">Compacting…</span>
+								</>
+							) : (
+								<>
+									<HudContextBar
+										share={contextMap.hasShare ? rawPct : undefined}
+										segments={barSegments}
+										className="h-[4px] max-w-[112px] min-w-[44px] flex-1 bg-line/70 @[560px]:max-w-[144px]"
+										barAttrs={{ "data-hud-ctx-bar": "" }}
+									/>
+									{contextHasData && pctLabel && (
 										<span
-											key={seg.key}
-											className="h-full min-w-[1.5px] first:rounded-l-full last:rounded-r-full transition-[width] duration-(--dur-meter) ease-(--ease-out-quint) motion-reduce:transition-none"
-											style={{ width: `${seg.width.toFixed(1)}%`, background: seg.color, opacity: seg.opacity }}
+											className={cn(
+												"ml-1.5 inline-block w-[4ch] text-left font-mono text-meta tnum",
+												(rawPct ?? 0) >= 75 && "font-medium",
+											)}
+											data-hud-ctx-pct=""
+										>
+											{pctLabel}
+										</span>
+									)}
+									{contextHasData && !pctLabel && (
+										<span className="ml-1.5 font-mono text-meta tnum" data-hud-ctx-total="">
+											{fmtTok(contextMap.used)}
+										</span>
+									)}
+								</>
+							)}
+						</Button>
+					)}
+
+					{hasRight && (
+						<div className="flex shrink-0 items-center gap-1">
+							{showToolsTrigger && (
+								<Button
+									variant="ghost"
+									size="xs"
+									ref={toolsTriggerRef}
+									{...triggerProps("tools", toolsAriaLabel, rightBtnClass)}
+									data-hud-tools-trigger=""
+								>
+									<WrenchToolIcon size={14} />
+									{showToolCount && (
+										<span
+											className="ml-1 inline-block font-medium text-muted transition-colors group-hover/hud:text-ink tnum"
+											data-hud-tool-count=""
+										>
+											{toolCalls}
+										</span>
+									)}
+									{showToolDuration && (
+										<span
+											className={cn("text-subtle tnum @max-[560px]:hidden", showToolCount ? "ml-1.5" : "ml-1")}
+											data-hud-tool-duration=""
+										>
+											{toolDurationLabel}
+										</span>
+									)}
+									{showToolErrors && (
+										<span
+											className={cn(
+												"text-red @max-[620px]:hidden",
+												showToolCount || showToolDuration ? "ml-1.5" : "ml-1",
+											)}
+											data-hud-tool-errors=""
+										>
+											{toolErrors} err
+										</span>
+									)}
+									{toolCountSpare > 0 && (
+										<span
+											aria-hidden="true"
+											className="inline-block shrink-0 font-mono"
+											style={{ width: `${toolCountSpare}ch` }}
+											data-hud-spare="tools-count"
 										/>
-									))}
-								</span>
-								{contextMap.hasData && (
-									<span className={cn("shrink-0 font-mono text-meta tnum", contextMap.pct >= 75 && "font-medium")} data-hud-ctx-pct="">
-										{contextMap.pct}%
+									)}
+									{showToolDuration && toolDurationSpare > 0 && (
+										<span
+											aria-hidden="true"
+											className="inline-block shrink-0 font-mono @max-[560px]:hidden"
+											style={{ width: `${toolDurationSpare}ch` }}
+											data-hud-spare="tools-duration"
+										/>
+									)}
+								</Button>
+							)}
+
+							{hasTokens && (
+								<Button
+									variant="ghost"
+									size="xs"
+									ref={tokensTriggerRef}
+									{...triggerProps("tokens", tokensAriaLabel, rightBtnClass)}
+									data-hud-tokens-trigger=""
+								>
+									<CubeTokensIcon size={14} />
+									<span
+										className="ml-1 inline-block min-w-[6ch] text-left font-medium text-muted transition-colors group-hover/hud:text-ink tnum"
+										data-hud-total-tokens=""
+									>
+										{totalTokLabel}
 									</span>
-								)}
-							</>
-						)}
-					</Button>
-
-					<span className="h-2.5 w-px shrink-0 bg-line" aria-hidden="true" />
-
-					<div className="flex shrink-0 items-center gap-0.5">
-						<Button
-							variant="ghost"
-							size="xs"
-							ref={toolsTriggerRef}
-							{...triggerProps("tools", "Inspect tool call count and execution latency", rightBtnClass)}
-							data-hud-tools-trigger=""
-						>
-							<WrenchToolIcon size={14} />
-							<span className="font-medium text-muted transition-colors group-hover/hud:text-ink" data-hud-tool-count="">
-								{toolCalls}
-							</span>
-							{toolDurationMs > 0 && (
-								<span className="hidden text-subtle sm:inline" data-hud-tool-duration="">
-									{fmtDurationMs(toolDurationMs)}
-								</span>
+								</Button>
 							)}
-							{toolErrors > 0 && (
-								<span className="text-red" data-hud-tool-errors="">
-									{toolErrors} err
-								</span>
+
+							{hasCost && (
+								<Button
+									variant="ghost"
+									size="xs"
+									ref={costTriggerRef}
+									{...triggerProps("cost", costAriaLabel, rightBtnClass)}
+									data-hud-cost-trigger=""
+								>
+									<ReceiptCostIcon size={14} />
+									<span
+										className="ml-1 inline-block min-w-[7ch] text-left font-medium text-muted transition-colors group-hover/hud:text-ink tnum"
+										data-hud-cost=""
+									>
+										{costLabel}
+									</span>
+								</Button>
 							)}
-						</Button>
+						</div>
+					)}
 
-						<Button
-							variant="ghost"
-							size="xs"
-							ref={tokensTriggerRef}
-							{...triggerProps("tokens", "Inspect session token breakdown", rightBtnClass)}
-							data-hud-tokens-trigger=""
+					{onToggleUsage && (
+						<IconButton
+							label="Collapse usage strip"
+							size="icon-xs"
+							onClick={toggleUsage}
+							{...tip("Collapse usage strip", "usage.toggle")}
+							data-hud-collapse=""
+							className="shrink-0 text-muted hover:bg-hover hover:text-ink"
 						>
-							<CubeTokensIcon size={14} />
-							<span className="font-medium text-muted transition-colors group-hover/hud:text-ink" data-hud-total-tokens="">
-								{usageStats ? fmtTok(usageStats.totalTok) : "—"}
-							</span>
-						</Button>
-
-						<Button
-							variant="ghost"
-							size="xs"
-							ref={costTriggerRef}
-							{...triggerProps("cost", "Inspect session cost breakdown", rightBtnClass)}
-							data-hud-cost-trigger=""
-						>
-							<ReceiptCostIcon size={14} />
-							<span className="font-medium text-muted transition-colors group-hover/hud:text-ink" data-hud-cost="">
-								{usageStats?.totalCost !== undefined ? fmtCost(usageStats.totalCost) : "—"}
-							</span>
-						</Button>
-					</div>
-				</>
+							<PanelTopClose {...uiIcon(14)} />
+						</IconButton>
+					)}
+				</div>
 			) : (
 				<Button
 					variant="ghost"
 					size="xs"
 					ref={contextTriggerRef}
 					{...triggerProps(
-						"context",
-						compacting
-							? "Compacting context…"
-							: contextMap.hasData
-								? `Context ${contextMap.pct}% used — click for usage details`
-								: "Inspect usage details",
-						cn("gap-1.5", contextMap.hasData ? severityTextTone(contextMap.pct) : "text-muted"),
+						ringDefaultPanel,
+						ringAriaLabel,
+						cn("gap-1.5", contextHasData ? severityTextTone(rawPct ?? 0) : "text-muted"),
 					)}
+					aria-expanded={activePanel !== null}
+					{...tip(ringTip)}
 					aria-busy={compacting || undefined}
 					data-hud-telemetry-trigger=""
 					data-hud-context-ring=""
@@ -712,325 +926,130 @@ export function ContextTelemetryTrigger({
 								strokeWidth={1.6}
 								strokeLinecap="round"
 								strokeDasharray={circumferenceForRing}
-								strokeDashoffset={circumferenceForRing * (1 - contextMap.pct / 100)}
+								strokeDashoffset={circumferenceForRing * (1 - (rawPct ?? 0) / 100)}
 							/>
 						</svg>
 					)}
-					{contextMap.hasData && (
-						<span className={cn("font-mono text-meta tnum", contextMap.pct >= 75 && "font-medium")} data-hud-ctx-pct="">
-							{contextMap.pct}%
+					{contextHasData && pctLabel && (
+						<span
+							className={cn(
+								"w-[4ch] font-mono text-meta tnum @max-[320px]:hidden",
+								(rawPct ?? 0) >= 75 && "font-medium",
+							)}
+							data-hud-ctx-pct=""
+						>
+							{pctLabel}
 						</span>
 					)}
 				</Button>
 			)}
 
-			<HudPopoverCard
-				open={activePanel === "waterfall"}
-				anchor={variant === "ring" ? contextTriggerRef : wfTriggerRef}
-				align={variant === "ring" ? "end" : "start"}
-				widthClass="w-[min(420px,calc(100vw-24px))]"
-				ariaLabel="Live Turn Waterfall"
-				dialogAttrs={{ "data-hud-waterfall-popover": "" }}
-				wrapRef={wrapRef}
-				onDismiss={() => dismissPanel("waterfall")}
-				onMouseEnter={handlePopoverEnter}
-				onMouseLeave={handlePopoverLeave}
-			>
-				{variant === "ring" && (
-					<HudRingPanelSwitcher
-						activePanel={activePanel}
-						onSelect={(panel) => {
-							pinnedRef.current = true;
-							setActivePanel(panel);
-						}}
-					/>
-				)}
-				<WaterfallPopover turns={telemetry?.turns} onClose={closePopover} />
-			</HudPopoverCard>
-
-			<HudPopoverCard
-				open={activePanel === "context"}
-				anchor={contextTriggerRef}
-				align={variant === "ring" ? "end" : "center"}
-				widthClass="w-[308px]"
-				ariaLabel="Context window breakdown"
-				dialogAttrs={{ "data-hud-telemetry-popover": "", "data-hud-context-popover": "" }}
-				wrapRef={wrapRef}
-				onDismiss={() => dismissPanel("context")}
-				onMouseEnter={handlePopoverEnter}
-				onMouseLeave={handlePopoverLeave}
-			>
-				{variant === "ring" && (
-					<HudRingPanelSwitcher
-						activePanel={activePanel}
-						onSelect={(panel) => {
-							pinnedRef.current = true;
-							setActivePanel(panel);
-						}}
-					/>
-				)}
-				<div data-hud-context-breakdown="" data-hud-context-mode={contextMap.mode}>
-					<div className="flex items-center justify-between gap-2">
-						<div className="flex min-w-0 items-center gap-1.5">
-							<span className="text-ui font-semibold text-ink">Context</span>
-							{contextMap.hasData && (
-								<span className={cn("rounded-xs px-1.5 py-0.5 font-mono text-meta font-medium tnum", severityBadgeTone(contextMap.pct))}>
-									{contextMap.pct}%
-								</span>
-							)}
-						</div>
-						{onCompact && (
-							<Button
-								type="button"
-								variant="secondary"
-								size="xs"
-								disabled={disabled || compacting}
-								aria-busy={compacting || undefined}
-								onClick={() => {
-									if (compacting) return;
-									closePopover();
-									onCompact();
-								}}
-								aria-label={compacting ? "Compacting context…" : `Compact context (${contextMap.pct}% used)`}
-								data-hud-compact-btn=""
-								data-hud-compacting={compacting ? "true" : undefined}
-								data-context-usage-meter=""
-								className={cn(
-									"group/compact relative inline-flex h-6 shrink-0 items-center gap-1.5 overflow-hidden rounded-sm px-2 text-meta font-medium transition-[background-color,color,scale] duration-(--dur-micro) ease-(--ease-standard) outline-none focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-solid focus-visible:outline-blue-glyph active:scale-[var(--scale-press)] disabled:cursor-not-allowed disabled:opacity-60 motion-reduce:transition-none",
-									compacting
-										? "bg-soft text-muted"
-										: contextMap.pct >= 75
-											? "bg-yellow-soft text-yellow hover:bg-yellow hover:text-page"
-											: "bg-soft text-ink hover:bg-ink hover:text-page",
-								)}
-							>
-								{compacting ? <WorkingRing size={14} /> : <CompactCompressIcon size={14} />}
-								<span>{compacting ? "Compacting…" : "Compact"}</span>
-								{!compacting && <span className="sr-only"> ({contextMap.pct}%)</span>}
-							</Button>
-						)}
-					</div>
-
-					{contextMap.hasData ? (
-						<>
-							<div className="relative mt-2.5 flex h-[6px] w-full gap-px overflow-hidden rounded-full bg-soft">
-								{contextMap.segments.map((seg) => (
-									<div
-										key={seg.key}
-										className="h-full min-w-[2px] first:rounded-l-full last:rounded-r-full transition-[width] duration-(--dur-meter) ease-(--ease-out-quint) motion-reduce:transition-none"
-										style={{ width: `${seg.width.toFixed(1)}%`, background: seg.color, opacity: seg.opacity }}
-									/>
-								))}
-								{compacting && (
-									<span
-										aria-hidden="true"
-										data-hud-context-compacting=""
-										className="pika-hairline-sweep pointer-events-none absolute inset-0"
-									/>
-								)}
-							</div>
-
-							<div className="mt-2 space-y-0.5 text-meta tnum">
-								{contextMap.rows.map((row) => {
-									const sharePct = contextMap.window > 0 ? Math.round((row.val / contextMap.window) * 100) : 0;
-									const targetCategory: AgentContextCategory =
-										contextMap.mode === "semantic" ? (row.key as AgentContextCategory) : "systemPrompt";
-									return (
-										<HudBreakdownRow
-											key={row.key}
-											rowKey={row.key}
-											color={row.color}
-											opacity={row.opacity}
-											label={row.label}
-											onClick={
-												onSelectContextCategory
-													? () => {
-															closePopover();
-															onSelectContextCategory(targetCategory);
-														}
-													: undefined
-											}
-											right={
-												<span className="inline-flex items-baseline gap-2.5">
-													<span className="font-mono text-meta font-medium text-ink">{fmtTok(row.val)}</span>
-													<span className="w-8 text-right font-mono text-meta text-subtle">
-														{row.val > 0 && sharePct === 0 ? "<1%" : `${sharePct}%`}
-													</span>
-												</span>
-											}
-										/>
-									);
-								})}
-							</div>
-
-							<div className="mt-2.5 flex items-center justify-between border-t border-line pt-2 text-meta tnum">
-								<span className="font-mono text-subtle">
-									{fmtTok(contextMap.used)} / {formatContextWindow(contextMap.window) ?? fmtTok(contextMap.window)}
-								</span>
-								<span className={cn("font-mono font-medium", severityTextTone(contextMap.pct))}>{fmtTok(contextMap.remaining)} free</span>
-							</div>
-						</>
-					) : (
-						<HudEmptyNotice text="No context window usage recorded yet." centered={false} />
+			{variant === "ring" ? (
+				<HudPopoverCard
+					open={activePanel !== null}
+					anchor={contextTriggerRef}
+					align="end"
+					widthClass={ringMeta.widthClass}
+					ariaLabel={ringMeta.ariaLabel}
+					dialogAttrs={{ ...ringMeta.dialogAttrs, "data-hud-usage-popover": "" }}
+					wrapRef={wrapRef}
+					onDismiss={closePopover}
+					onMouseEnter={handlePopoverEnter}
+					onMouseLeave={handlePopoverLeave}
+					initialFocus={(openType) => openType === "keyboard"}
+					finalFocus={(closeType) => closeType === "keyboard"}
+				>
+					{ringSwitcher}
+					{ringPanel}
+				</HudPopoverCard>
+			) : (
+				<>
+					{panelAvailability.waterfall && (
+						<HudPopoverCard
+							open={activePanel === "waterfall"}
+							anchor={wfTriggerRef}
+							align="start"
+							widthClass="w-[min(420px,calc(100vw-24px))]"
+							ariaLabel="Live Turn Waterfall"
+							dialogAttrs={{ "data-hud-waterfall-popover": "" }}
+							wrapRef={wrapRef}
+							onDismiss={() => dismissPanel("waterfall")}
+							onMouseEnter={handlePopoverEnter}
+							onMouseLeave={handlePopoverLeave}
+						>
+							{speedPanelBody}
+						</HudPopoverCard>
 					)}
-				</div>
-			</HudPopoverCard>
 
-			<HudPopoverCard
-				open={activePanel === "tools"}
-				anchor={variant === "ring" ? contextTriggerRef : toolsTriggerRef}
-				align={variant === "ring" ? "end" : "end"}
-				widthClass="w-[min(368px,calc(100vw-24px))]"
-				ariaLabel="Tool Execution and Latency"
-				dialogAttrs={{ "data-hud-tools-popover": "" }}
-				wrapRef={wrapRef}
-				onDismiss={() => dismissPanel("tools")}
-				onMouseEnter={handlePopoverEnter}
-				onMouseLeave={handlePopoverLeave}
-			>
-				{variant === "ring" && (
-					<HudRingPanelSwitcher
-						activePanel={activePanel}
-						onSelect={(panel) => {
-							pinnedRef.current = true;
-							setActivePanel(panel);
-						}}
-					/>
-				)}
-				<ToolStatsPopover
-					toolStats={telemetry?.toolStats}
-					turns={telemetry?.turns}
-					onSelectHotspot={onSelectHotspot}
-					onClose={closePopover}
-				/>
-			</HudPopoverCard>
-
-			<HudPopoverCard
-				open={activePanel === "tokens"}
-				anchor={variant === "ring" ? contextTriggerRef : tokensTriggerRef}
-				align={variant === "ring" ? "end" : "end"}
-				widthClass="w-[308px]"
-				ariaLabel="Session token breakdown"
-				dialogAttrs={{ "data-hud-token-popover": "", "data-hud-token-breakdown": "" }}
-				wrapRef={wrapRef}
-				onDismiss={() => dismissPanel("tokens")}
-				onMouseEnter={handlePopoverEnter}
-				onMouseLeave={handlePopoverLeave}
-			>
-				{variant === "ring" && (
-					<HudRingPanelSwitcher
-						activePanel={activePanel}
-						onSelect={(panel) => {
-							pinnedRef.current = true;
-							setActivePanel(panel);
-						}}
-					/>
-				)}
-				<div className="flex items-center justify-between gap-2">
-					<span className="text-ui font-semibold text-ink">Token Breakdown</span>
-					{usageStats && <span className="font-mono text-meta font-medium text-green tnum">{usageStats.cacheHitPct}% cached</span>}
-				</div>
-				{usageStats ? (
-					<>
-						<HudProportionalBar
-							items={usageStats.tokenRows.map((r) => ({ key: r.label, val: r.val, color: r.color }))}
-							total={usageStats.totalTok}
-						/>
-						<div className="mt-2 space-y-0.5 text-meta tnum">
-							{usageStats.tokenRows.map((row) => (
-								<HudBreakdownRow
-									key={row.label}
-									color={row.color}
-									label={row.label}
-									right={
-										<span className="inline-flex items-baseline gap-2.5 font-mono text-meta">
-											<span className="font-medium text-ink">{fmtTok(row.val)}</span>
-											<span className="w-7 text-right text-subtle">
-												{usageStats.totalTok > 0 ? Math.round((row.val / usageStats.totalTok) * 100) : 0}%
-											</span>
-										</span>
-									}
-								/>
-							))}
-						</div>
-						<div className="mt-2.5 flex items-center justify-between border-t border-line pt-2 text-meta tnum">
-							<span className="text-subtle">Session Total</span>
-							<span className="font-mono font-semibold text-ink">{fmtTok(usageStats.totalTok)} tokens</span>
-						</div>
-					</>
-				) : (
-					<HudEmptyNotice text="No token usage recorded yet." />
-				)}
-			</HudPopoverCard>
-
-			<HudPopoverCard
-				open={activePanel === "cost"}
-				anchor={variant === "ring" ? contextTriggerRef : costTriggerRef}
-				align={variant === "ring" ? "end" : "end"}
-				widthClass="w-[308px]"
-				ariaLabel="Session cost breakdown"
-				dialogAttrs={{ "data-hud-cost-popover": "", "data-hud-cost-breakdown": "" }}
-				wrapRef={wrapRef}
-				onDismiss={() => dismissPanel("cost")}
-				onMouseEnter={handlePopoverEnter}
-				onMouseLeave={handlePopoverLeave}
-			>
-				{variant === "ring" && (
-					<HudRingPanelSwitcher
-						activePanel={activePanel}
-						onSelect={(panel) => {
-							pinnedRef.current = true;
-							setActivePanel(panel);
-						}}
-					/>
-				)}
-				<div className="flex items-center justify-between gap-2">
-					<span className="text-ui font-semibold text-ink">Cost Breakdown</span>
-					{usageStats && (
-						<span className="inline-flex items-center gap-1 text-meta text-muted">
-							<ServiceTierIcon tier={usageStats.resolvedTier} size={14} />
-							<span>{TIER_META[usageStats.resolvedTier].name}</span>
-						</span>
+					{panelAvailability.context && (
+						<HudPopoverCard
+							open={activePanel === "context"}
+							anchor={contextTriggerRef}
+							align="center"
+							widthClass="w-[308px]"
+							ariaLabel="Context window breakdown"
+							dialogAttrs={{ "data-hud-telemetry-popover": "", "data-hud-context-popover": "" }}
+							wrapRef={wrapRef}
+							onDismiss={() => dismissPanel("context")}
+							onMouseEnter={handlePopoverEnter}
+							onMouseLeave={handlePopoverLeave}
+						>
+							{contextPanelBody}
+						</HudPopoverCard>
 					)}
-				</div>
-				{usageStats?.totalCost !== undefined ? (
-					<>
-						<HudProportionalBar
-							items={usageStats.costRows.map((r) => ({ key: r.label, val: r.cost, color: r.color }))}
-							total={usageStats.totalCost}
-						/>
-						<div className="mt-2 space-y-0.5 text-meta tnum">
-							{usageStats.costRows.map((row) => (
-								<HudBreakdownRow
-									key={row.label}
-									color={row.color}
-									label={row.label}
-									right={
-										<span className="inline-flex items-baseline gap-2.5 font-mono text-meta">
-											<span className="text-subtle">
-												{usageStats.totalCost && usageStats.totalCost > 0 ? Math.round((row.cost / usageStats.totalCost) * 100) : 0}%
-											</span>
-											<span className="w-12 text-right font-medium text-ink">{fmtCost(row.cost)}</span>
-										</span>
-									}
-								/>
-							))}
-						</div>
-						<div className="mt-2.5 space-y-1 border-t border-line pt-2 text-meta tnum">
-							<div className="flex items-center justify-between">
-								<span className="text-subtle">Cache Savings</span>
-								<span className="font-mono font-medium text-green">-{fmtCost(usageStats.cacheSaved)}</span>
-							</div>
-							<div className="flex items-center justify-between">
-								<span className="text-subtle">Session Total</span>
-								<span className="font-mono font-semibold text-ink">{fmtCost(usageStats.totalCost)}</span>
-							</div>
-						</div>
-					</>
-				) : (
-					<HudEmptyNotice text="No session cost recorded yet." />
-				)}
-			</HudPopoverCard>
+
+					{panelAvailability.tools && (
+						<HudPopoverCard
+							open={activePanel === "tools"}
+							anchor={toolsTriggerRef}
+							align="end"
+							widthClass="w-[min(368px,calc(100vw-24px))]"
+							ariaLabel="Tool Execution and Latency"
+							dialogAttrs={{ "data-hud-tools-popover": "" }}
+							wrapRef={wrapRef}
+							onDismiss={() => dismissPanel("tools")}
+							onMouseEnter={handlePopoverEnter}
+							onMouseLeave={handlePopoverLeave}
+						>
+							{toolsPanelBody}
+						</HudPopoverCard>
+					)}
+
+					{panelAvailability.tokens && (
+						<HudPopoverCard
+							open={activePanel === "tokens"}
+							anchor={tokensTriggerRef}
+							align="end"
+							widthClass="w-[308px]"
+							ariaLabel="Session token breakdown"
+							dialogAttrs={{ "data-hud-token-popover": "", "data-hud-token-breakdown": "" }}
+							wrapRef={wrapRef}
+							onDismiss={() => dismissPanel("tokens")}
+							onMouseEnter={handlePopoverEnter}
+							onMouseLeave={handlePopoverLeave}
+						>
+							{tokensPanelBody}
+						</HudPopoverCard>
+					)}
+
+					{panelAvailability.cost && (
+						<HudPopoverCard
+							open={activePanel === "cost"}
+							anchor={costTriggerRef}
+							align="end"
+							widthClass="w-[308px]"
+							ariaLabel="Session cost breakdown"
+							dialogAttrs={{ "data-hud-cost-popover": "", "data-hud-cost-breakdown": "" }}
+							wrapRef={wrapRef}
+							onDismiss={() => dismissPanel("cost")}
+							onMouseEnter={handlePopoverEnter}
+							onMouseLeave={handlePopoverLeave}
+						>
+							{costPanelBody}
+						</HudPopoverCard>
+					)}
+				</>
+			)}
 		</div>
 	);
 }

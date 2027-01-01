@@ -24,6 +24,8 @@ export interface NodesLayout {
 	diffInline: boolean;
 	/** Whether the Agent-mode docked right Session Inspector rail is open. */
 	highlightsOpen: boolean;
+	/** Whether the composer usage strip stands above the prompt; false keeps the collapsed ring or compact meter. */
+	usageStripOpen: boolean;
 	/** Whether the Docked Right Agent companion is open in non-Agent Major Modes. */
 	companionOpen: boolean;
 	/** Active Emacs-inspired Major Mode for the workspace canvas and left sidebar. */
@@ -47,6 +49,7 @@ export const LAYOUT_DEFAULTS: NodesLayout = {
 	sidebar: "files",
 	diffInline: false,
 	highlightsOpen: false,
+	usageStripOpen: true,
 	companionOpen: true,
 	majorMode: "agent",
 	domain: "agents",
@@ -95,7 +98,9 @@ export function loadLayout(storage: Pick<Storage, "getItem"> | undefined = globa
 		const value = stored[pane];
 		return typeof value === "number" && Number.isFinite(value) ? clampWidth(pane, value) : LAYOUT_DEFAULTS[pane];
 	};
-	const flag = (name: "railOpen" | "filesOpen" | "hidden" | "diffInline" | "highlightsOpen" | "companionOpen" | "botHomeOpen") => {
+	const flag = (
+		name: "railOpen" | "filesOpen" | "hidden" | "diffInline" | "highlightsOpen" | "usageStripOpen" | "companionOpen" | "botHomeOpen",
+	) => {
 		const value = stored[name];
 		return typeof value === "boolean" ? value : LAYOUT_DEFAULTS[name];
 	};
@@ -115,6 +120,7 @@ export function loadLayout(storage: Pick<Storage, "getItem"> | undefined = globa
 		sidebar,
 		diffInline: flag("diffInline"),
 		highlightsOpen: flag("highlightsOpen"),
+		usageStripOpen: flag("usageStripOpen"),
 		companionOpen: flag("companionOpen"),
 		majorMode,
 		domain,

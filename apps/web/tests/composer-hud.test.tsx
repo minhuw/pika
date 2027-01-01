@@ -1,8 +1,11 @@
 import { act, cleanup, fireEvent, render, waitFor } from "@testing-library/react";
-import type { ComponentProps } from "react";
+import { type ComponentProps, useRef, useState } from "react";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import type { AgentContextCategory, AgentContextDetailsResult, AgentInfo } from "../src/nodes/contract";
 import { EditorStore } from "../src/nodes/editor";
+import { useKeyDispatch } from "../src/nodes/chrome/useKeyDispatch";
+import { actionShortcut, currentKeymap, type PageCommands, saveKeySettings } from "../src/nodes/keys";
+import { LAYOUT_DEFAULTS } from "../src/nodes/layout";
 import type { TerminalSlots } from "../src/nodes/panes/slot-contract";
 import { AgentThreadView } from "../src/nodes/workspace/AgentThreadView";
 import {
@@ -22,6 +25,8 @@ import { addTab, agentTab, createWorkspace, draftTab, splitTab, terminalTab } fr
 import type { HarnessModelProvider } from "../src/nodes/workspace/modelPreferences";
 import type { SurfaceContextChip } from "../src/nodes/workspace/surfaceContext";
 import { type AgentThreadActions, type WorkspaceActions, WorkspaceView } from "../src/nodes/workspace/WorkspaceView";
+import { WorkspaceShellStore } from "../src/pages/workspace/store";
+import { WorkspaceShellProvider } from "../src/pages/workspace/WorkspaceContext";
 import { createDeferred, DEFAULT_HOME, makeAgent, makeThread } from "./support/workspace";
 
 beforeAll(() => {
@@ -234,7 +239,7 @@ function workspaceViewEl(
 }
 
 describe("Serene Single-Layer ComposerDock, on-demand Telemetry popover, and adaptive ModelPickerPopover", () => {
-	it("renders serene single-layer composer at rest without permanent top bezel, and opens rich on-demand Telemetry & Context popover", () => {
+	it("shows the usage strip at rest, collapses to the ring, and brings it back from the ring popover", () => {
 		const onCompact = vi.fn();
 		const baseProps = {
 			thinking: "high" as const,
@@ -252,6 +257,7 @@ describe("Serene Single-Layer ComposerDock, on-demand Telemetry popover, and ada
 		const bezel = q(container, "[data-hud-bezel]");
 		expect(bezel).not.toBeNull();
 		expect(frame.contains(bezel)).toBe(true);
+		expect(bezel.getAttribute("data-hud-variant")).toBe("strip");
 		expect(container.querySelector("[data-hud-loadout-capsule]")).toBeNull();
 		expect(frame.textContent).not.toContain("·");
 
@@ -259,10 +265,18 @@ describe("Serene Single-Layer ComposerDock, on-demand Telemetry popover, and ada
 		expect(txt(container, "[data-thinking-picker]")).toContain("High");
 		expect(attr(container, "[data-hud-effort-bars]", "data-hud-effort-bars")).toBe("3");
 		expect(txt(container, "[data-hud-tier-pill]")).toContain("Fast");
-		// Standalone telemetry lives only in the ring popover: no strip numbers at rest.
-		expect(container.querySelector("[data-hud-tps]")).toBeNull();
-		expect(container.querySelector("[data-hud-ttft]")).toBeNull();
-		expect(container.querySelector("[data-hud-wf-trigger]")).toBeNull();
+		// Shown by default: the strip's numbers stand at rest, and no ring is drawn.
+		expect(txt(container, "[data-hud-tps]")).toBe("84");
+		expect(txt(container, "[data-hud-ttft]")).toContain("620ms");
+		expect(container.querySelector("[data-hud-wf-trigger]")).not.toBeNull();
+		expect(container.querySelector("[data-hud-context-map]")).not.toBeNull();
+		expect(txt(container, "[data-hud-tools-trigger]")).toContain("11");
+		expect(txt(container, "[data-hud-total-tokens]")).toBe("82.6k");
+		expect(txt(container, "[data-hud-cost]")).toBe("$0.56");
+		// The small-width ring is mounted beside the strip and hidden from 480 px up.
+		const smallRing = q(container, "[data-hud-variant='ring']");
+		expect(smallRing.className).toContain("@[480px]:hidden");
+		expect(smallRing.querySelector("[data-hud-context-ring]")).not.toBeNull();
 
 		const telemetryTrigger = q<HTMLButtonElement>(container, "[data-hud-telemetry-trigger]");
 		expect(telemetryTrigger).not.toBeNull();
@@ -295,12 +309,20 @@ describe("Serene Single-Layer ComposerDock, on-demand Telemetry popover, and ada
 			"153.7k free",
 		]);
 
-		// Ring has no strip tokens/cost triggers at rest.
-		expect(container.querySelector("[data-hud-tokens-trigger]")).toBeNull();
-		expect(container.querySelector("[data-hud-cost-trigger]")).toBeNull();
+		// The strip carries a collapse button whose tooltip shows the shortcut.
+		const collapse = q<HTMLButtonElement>(container, "[data-hud-collapse]");
+		expect(collapse.getAttribute("aria-label")).toBe("Collapse usage strip");
+		expect(collapse.getAttribute("data-tip")).toBe("Collapse usage strip");
+		expect(collapse.getAttribute("data-tip-keys")).toBe(actionShortcut("usage.toggle"));
+		fireEvent.click(collapse);
+		expect(container.querySelector("[data-hud-variant='ring']")).not.toBeNull();
+		expect(container.querySelector("[data-hud-context-ring]")).not.toBeNull();
+		expect(container.querySelector("[data-hud-wf-trigger]")).toBeNull();
+		expect(container.querySelector("[data-hud-tps]")).toBeNull();
 
 		// Compact inside portaled Context card accepts mouseDown + click, invokes onCompact, and closes; compacting state disables button.
-		// (Popover already open from above; clicking the ring again would pin-toggle it shut.)
+		const ring = q<HTMLButtonElement>(container, "[data-hud-telemetry-trigger]");
+		fireEvent.click(ring);
 		const reopenedTelemetry = q(document, "[data-hud-telemetry-popover]");
 		expect(reopenedTelemetry.getAttribute("data-open")).toBe("true");
 		const compactBtn = q<HTMLButtonElement>(reopenedTelemetry, "[data-hud-compact-btn]");
@@ -309,12 +331,22 @@ describe("Serene Single-Layer ComposerDock, on-demand Telemetry popover, and ada
 		fireEvent.mouseDown(compactBtn);
 		fireEvent.click(compactBtn);
 		expect(onCompact).toHaveBeenCalledTimes(1);
-		expect(telemetryTrigger.getAttribute("aria-expanded")).toBe("false");
+		expect(ring.getAttribute("aria-expanded")).toBe("false");
 		expect(document.querySelector("[data-hud-telemetry-popover]")).toBeNull();
+
+		// The ring popover's button brings the strip back, with the same shortcut in its tooltip.
+		fireEvent.click(ring);
+		const showStrip = q<HTMLButtonElement>(document, "[data-hud-show-strip]");
+		expect(showStrip.getAttribute("aria-label")).toBe("Show usage strip");
+		expect(showStrip.getAttribute("data-tip")).toBe("Show usage strip");
+		expect(showStrip.getAttribute("data-tip-keys")).toBe(actionShortcut("usage.toggle"));
+		fireEvent.click(showStrip);
+		expect(container.querySelector("[data-hud-variant='strip']")).not.toBeNull();
+		expect(q(container, "[data-hud-variant='ring']").className).toContain("@[480px]:hidden");
+		expect(txt(container, "[data-hud-tps]")).toBe("84");
 
 		rerender(dockEl({ ...baseProps, compacting: true }));
 		expect(container.querySelector("[data-hud-telemetry-trigger]")).not.toBeNull();
-		// Ring is pinned open through compacting; open it fresh (toggle above closed it).
 		click(container, "[data-hud-telemetry-trigger]");
 		expect(document.querySelector("[data-hud-context-compacting]")).not.toBeNull();
 		expect(q<HTMLButtonElement>(document, "[data-hud-compact-btn]").disabled).toBe(true);
@@ -324,6 +356,7 @@ describe("Serene Single-Layer ComposerDock, on-demand Telemetry popover, and ada
 
 	it("opens the ring details popover on click, pins it, and suppresses hover while ModelPicker is open", () => {
 		const { container } = render(dockEl({ thinking: "high", serviceTier: "fast", telemetry: SAMPLE_TELEMETRY, onCompact: noop }));
+		fireEvent.click(q(container, "[data-hud-collapse]"));
 		const ring = q<HTMLButtonElement>(container, "[data-hud-telemetry-trigger]");
 		expect(ring).not.toBeNull();
 		expect(container.querySelector("[data-hud-context-ring]")).not.toBeNull();
@@ -336,6 +369,44 @@ describe("Serene Single-Layer ComposerDock, on-demand Telemetry popover, and ada
 		fireEvent.mouseEnter(ring);
 		expect(document.querySelector("[data-hud-telemetry-popover]")?.getAttribute("data-open")).not.toBe("true");
 		expect(document.querySelector("[data-model-picker-popover]")).not.toBeNull();
+	});
+
+	it("draws breakdown colours in the context bar, a neutral total segment, and amber/red at 75/90", () => {
+		const semantic: AgentTelemetrySnapshot = {
+			...SAMPLE_TELEMETRY,
+			contextBreakdown: {
+				window: 200_000,
+				systemPrompt: 3_600,
+				toolDefinitions: 6_400,
+				userMessages: 5_000,
+				assistantText: 9_000,
+				toolCalls: 4_000,
+				toolResults: 68_000,
+				thinking: 4_000,
+			},
+		};
+		const view = render(dockEl({ telemetry: semantic, onCompact: noop }));
+		const keys = (root: ParentNode) =>
+			[...root.querySelectorAll("[data-hud-ctx-segment]")].map((el) => el.getAttribute("data-hud-ctx-segment"));
+		const expected = ["systemPrompt", "toolDefinitions", "userMessages", "assistantText", "toolCalls", "toolResults", "thinking"];
+		expect(keys(q(view.container, "[data-hud-context-map]"))).toEqual(expected);
+		fireEvent.click(q(view.container, "[data-hud-telemetry-trigger]"));
+		expect(keys(q(document, "[data-hud-context-bar]"))).toEqual(expected);
+		expect(q(document, "[data-hud-context-bar]").innerHTML).toContain("--color-yellow");
+		view.unmount();
+
+		const summary = render(dockEl({ contextUsage: { tokens: 50_000, contextWindow: 200_000, percent: 25 }, onCompact: noop }));
+		const one = [...summary.container.querySelectorAll("[data-hud-context-map] [data-hud-ctx-segment]")];
+		expect(one).toHaveLength(1);
+		expect(one[0]?.getAttribute("style")).toContain("--color-muted");
+		summary.rerender(dockEl({ contextUsage: { tokens: 150_000, contextWindow: 200_000, percent: 75 }, onCompact: noop }));
+		expect(
+			summary.container.querySelector("[data-hud-context-map] [data-hud-ctx-segment]")?.getAttribute("style"),
+		).toContain("--color-yellow");
+		summary.rerender(dockEl({ contextUsage: { tokens: 180_000, contextWindow: 200_000, percent: 90 }, onCompact: noop }));
+		expect(
+			summary.container.querySelector("[data-hud-context-map] [data-hud-ctx-segment]")?.getAttribute("style"),
+		).toContain("--color-red");
 	});
 
 	it("renders Magpie-style semantic Context Breakdown (System prompt, Tool definitions, User, Assistant, Tool calls, Tool results, Thinking) and hides zero-token tool rows on non-tool chats", () => {
@@ -458,7 +529,7 @@ describe("Serene Single-Layer ComposerDock, on-demand Telemetry popover, and ada
 		expect(matchedPopover.querySelector("[data-model-right-pane]")).not.toBeNull();
 	});
 
-	it("degrades gracefully on older nodes without telemetry (falls back to legacy contextUsage and clean placeholders)", () => {
+	it("degrades gracefully on older nodes without telemetry: shows only context and leaves absent parts out", () => {
 		const { container } = render(
 			<ComposerDock
 				providers={PROVIDERS}
@@ -469,11 +540,22 @@ describe("Serene Single-Layer ComposerDock, on-demand Telemetry popover, and ada
 				onSubmit={noop}
 			/>,
 		);
-		expect(container.querySelector("[data-hud-context-ring]")).not.toBeNull();
+		expect(container.querySelector("[data-hud-context-map]")).not.toBeNull();
 		expect(txt(container, "[data-hud-ctx-pct]")).toBe("25%");
-		expect(container.querySelector("[data-hud-tps]")).toBeNull();
+		for (const absent of [
+			"[data-hud-tps]",
+			"[data-hud-ttft]",
+			"[data-hud-wf-trigger]",
+			"[data-hud-tools-trigger]",
+			"[data-hud-tokens-trigger]",
+			"[data-hud-cost-trigger]",
+		])
+			expect(container.querySelector(absent), absent).toBeNull();
 		click(container, "[data-hud-telemetry-trigger]");
 		expect(document.querySelector("[data-hud-telemetry-popover]")).not.toBeNull();
+		fireEvent.click(q(container, "[data-hud-collapse]"));
+		expect(container.querySelector("[data-hud-context-ring]")).not.toBeNull();
+		expect(txt(container, "[data-hud-ctx-pct]")).toBe("25%");
 	});
 
 	it("supports hover-to-open (90ms), 450ms click-after-hover guard, 560ms upward travel grace, and 240ms leave auto-close", () => {
@@ -555,6 +637,384 @@ describe("Serene Single-Layer ComposerDock, on-demand Telemetry popover, and ada
 		fireEvent.click(geminiRow);
 		expect(onSelectModel).toHaveBeenCalledWith("google", "gemini-4-neon");
 		expect(document.querySelector("[data-model-picker-popover]")).toBeNull();
+	});
+
+	it("reaches every usage panel from the strip parts and from the collapsed ring switcher", async () => {
+		const { container } = render(dockEl({ thinking: "high", serviceTier: "fast", telemetry: SAMPLE_TELEMETRY, onCompact: noop }));
+		const stripPairs = [
+			["[data-hud-wf-trigger]", "[data-hud-waterfall-popover]"],
+			["[data-hud-telemetry-trigger]", "[data-hud-telemetry-popover]"],
+			["[data-hud-tools-trigger]", "[data-hud-tools-popover]"],
+			["[data-hud-tokens-trigger]", "[data-hud-token-popover]"],
+			["[data-hud-cost-trigger]", "[data-hud-cost-popover]"],
+		] as const;
+		for (const [triggerSel, popoverSel] of stripPairs) {
+			const trigger = q<HTMLButtonElement>(container, triggerSel);
+			fireEvent.click(trigger);
+			await waitFor(() => expect(document.querySelector(popoverSel), popoverSel).not.toBeNull());
+			fireEvent.click(trigger);
+			await waitFor(() => expect(document.querySelector(popoverSel), popoverSel).toBeNull());
+		}
+		fireEvent.click(q(container, "[data-hud-collapse]"));
+		const ring = q<HTMLButtonElement>(container, "[data-hud-telemetry-trigger]");
+		fireEvent.click(ring);
+		await waitFor(() => expect(document.querySelector("[data-hud-ring-switcher]")).not.toBeNull());
+		for (const [panel, popoverSel] of [
+			["waterfall", "[data-hud-waterfall-popover]"],
+			["tools", "[data-hud-tools-popover]"],
+			["tokens", "[data-hud-token-popover]"],
+			["cost", "[data-hud-cost-popover]"],
+			["context", "[data-hud-telemetry-popover]"],
+		] as const) {
+			fireEvent.click(await waitFor(() => q(document, `[data-hud-ring-panel="${panel}"]`)));
+			await waitFor(() => expect(document.querySelector(popoverSel), popoverSel).not.toBeNull());
+		}
+	});
+
+	it("keeps every open composer on one strip state through the workspace store", () => {
+		const store = new WorkspaceShellStore({
+			routeView: "workspace",
+			hasNodeTarget: true,
+			layout: { ...LAYOUT_DEFAULTS },
+		});
+		const { container } = render(
+			<WorkspaceShellProvider store={store}>
+				<ComposerDock providers={PROVIDERS} provider="anthropic" modelId="claude-fable-5-2" telemetry={SAMPLE_TELEMETRY} onCompact={noop} onSubmit={noop} />
+				<ComposerDock providers={PROVIDERS} provider="anthropic" modelId="claude-fable-5-2" telemetry={SAMPLE_TELEMETRY} onCompact={noop} onSubmit={noop} />
+			</WorkspaceShellProvider>,
+		);
+		const collapses = container.querySelectorAll<HTMLButtonElement>("[data-hud-collapse]");
+		expect(collapses).toHaveLength(2);
+		fireEvent.click(collapses[0]!);
+		expect(container.querySelectorAll("[data-hud-variant='ring']")).toHaveLength(2);
+		expect(container.querySelectorAll("[data-hud-variant='strip']")).toHaveLength(0);
+		expect(store.getState().layout.usageStripOpen).toBe(false);
+		fireEvent.click(q<HTMLButtonElement>(container, "[data-hud-telemetry-trigger]"));
+		fireEvent.click(q<HTMLButtonElement>(document, "[data-hud-show-strip]"));
+		expect(container.querySelectorAll("[data-hud-variant='strip']")).toHaveLength(2);
+		const rings = [...container.querySelectorAll("[data-hud-variant='ring']")];
+		expect(rings).toHaveLength(2);
+		for (const ring of rings) expect(ring.className).toContain("@[480px]:hidden");
+		expect(store.getState().layout.usageStripOpen).toBe(true);
+	});
+
+	it("toggles the strip by shortcut without moving focus, caret, draft or scroll", () => {
+		function Harness() {
+			const [store] = useState(
+				() =>
+					new WorkspaceShellStore({
+						routeView: "workspace",
+						hasNodeTarget: true,
+						layout: { ...LAYOUT_DEFAULTS },
+					}),
+			);
+			const commands = useRef<PageCommands>({
+				"usage.toggle": () => store.setLayout({ usageStripOpen: !store.getState().layout.usageStripOpen }),
+			});
+			useKeyDispatch(commands);
+			return (
+				<WorkspaceShellProvider store={store}>
+					<div data-scroll-container="" style={{ height: 200, overflow: "auto" }}>
+						<div style={{ height: 900 }} />
+						<ComposerDock
+							providers={PROVIDERS}
+							provider="anthropic"
+							modelId="claude-fable-5-2"
+							telemetry={SAMPLE_TELEMETRY}
+							onCompact={noop}
+							onSubmit={noop}
+						/>
+					</div>
+				</WorkspaceShellProvider>
+			);
+		}
+		const { container } = render(<Harness />);
+		const textarea = q<HTMLTextAreaElement>(container, "[data-composer-textarea]");
+		fireEvent.change(textarea, { target: { value: "Keep my draft" } });
+		textarea.focus();
+		textarea.setSelectionRange(2, 6);
+		const outer = q<HTMLDivElement>(container, "[data-scroll-container]");
+		textarea.scrollTop = 12;
+		outer.scrollTop = 40;
+		expect(container.querySelector("[data-hud-variant='strip']")).not.toBeNull();
+
+		const chord = currentKeymap().bindings.get("usage.toggle")![0]!;
+		const eventInit = {
+			key: chord.key,
+			code: `Key${chord.key.toUpperCase()}`,
+			metaKey: chord.meta,
+			ctrlKey: chord.ctrl,
+			altKey: chord.alt,
+			shiftKey: chord.shift,
+		};
+		expect(fireEvent.keyDown(textarea, eventInit)).toBe(false);
+		expect(container.querySelector("[data-hud-variant='ring']")).not.toBeNull();
+		expect(document.activeElement).toBe(textarea);
+		expect([textarea.selectionStart, textarea.selectionEnd]).toEqual([2, 6]);
+		expect(textarea.value).toBe("Keep my draft");
+		expect(textarea.scrollTop).toBe(12);
+		expect(outer.scrollTop).toBe(40);
+
+		expect(fireEvent.keyDown(textarea, eventInit)).toBe(false);
+		expect(container.querySelector("[data-hud-variant='strip']")).not.toBeNull();
+		expect(document.activeElement).toBe(textarea);
+		expect([textarea.selectionStart, textarea.selectionEnd]).toEqual([2, 6]);
+	});
+
+	it("switches by composer width: strip and small ring when shown, large ring and compact meter when collapsed", async () => {
+		const callbacks: ResizeObserverCallback[] = [];
+		vi.stubGlobal(
+			"ResizeObserver",
+			class {
+				constructor(cb: ResizeObserverCallback) {
+					callbacks.push(cb);
+				}
+				observe() {}
+				unobserve() {}
+				disconnect() {}
+			},
+		);
+		const { container } = render(dockEl({ telemetry: SAMPLE_TELEMETRY, onCompact: noop }));
+		const strip = q(container, "[data-hud-variant='strip']");
+		expect(strip.className).toContain("@max-[480px]:hidden");
+		const smallRing = q(container, "[data-hud-variant='ring']");
+		expect(smallRing.className).toContain("@[480px]:hidden");
+		const ringButton = q<HTMLButtonElement>(smallRing, "[data-hud-context-ring]");
+		expect(ringButton.getAttribute("aria-label")).toContain("39%");
+		expect(ringButton.getAttribute("data-tip")).toContain("39%");
+		expect(q(smallRing, "[data-hud-ctx-pct]").className).toContain("@max-[320px]:hidden");
+		const stripHtml = strip.innerHTML;
+		for (const cls of ["@max-[440px]:hidden", "@max-[400px]:hidden", "@max-[360px]:hidden", "@max-[310px]:hidden"])
+			expect(stripHtml, cls).not.toContain(cls);
+		expect(q(strip, "[data-hud-ttft]").className).toContain("@max-[620px]:hidden");
+		expect(q(strip, "[data-hud-tool-duration]").className).toContain("@max-[560px]:hidden");
+		// Speed group: curve to number 6px, number to unit 4px, spare after the unit before TTFT (6px gap).
+		expect(q(strip, "[data-hud-wf-trigger] > span").className).toContain("gap-1.5");
+		expect(q(strip, "[data-hud-tps]").parentElement?.className).toContain("gap-1");
+		const wfChildren = [...q(strip, "[data-hud-wf-trigger]").children];
+		const spareIndex = wfChildren.findIndex((el) => el.getAttribute("data-hud-spare") === "tps");
+		const ttftIndex = wfChildren.findIndex((el) => el.hasAttribute("data-hud-ttft"));
+		expect(spareIndex).toBeGreaterThanOrEqual(0);
+		expect(ttftIndex).toBeGreaterThan(spareIndex);
+		expect(q(strip, "[data-hud-ttft]").className).toContain("ml-1.5");
+		expect(q(strip, "[data-hud-ttft] span:last-child").className).toContain("min-w-[5ch]");
+		// The strip's content starts where the composer text below starts.
+		expect(q(strip, ":scope > div").style.paddingLeft).toBe("10px");
+
+		const textarea = q<HTMLTextAreaElement>(container, "[data-composer-textarea]");
+		fireEvent.change(textarea, { target: { value: "Keep me" } });
+		textarea.focus();
+		textarea.setSelectionRange(1, 4);
+		fireEvent.click(ringButton);
+		await waitFor(() => expect(document.querySelector("[data-hud-usage-popover]")).not.toBeNull());
+		expect(document.querySelector("[data-hud-show-strip]")).toBeNull();
+		act(() => {
+			for (const cb of callbacks) {
+				cb(
+					[{ target: container.querySelector("[data-composer-dock]")!, contentRect: { width: 400 } } as unknown as ResizeObserverEntry],
+					{} as ResizeObserver,
+				);
+			}
+		});
+		expect(document.querySelector("[data-hud-usage-popover]")).toBeNull();
+		expect(document.activeElement).toBe(textarea);
+		expect([textarea.selectionStart, textarea.selectionEnd]).toEqual([1, 4]);
+		expect(textarea.value).toBe("Keep me");
+
+		fireEvent.click(q(container, "[data-hud-collapse]"));
+		expect(q(container, "[data-hud-variant='ring']").className).toContain("@max-[480px]:hidden");
+	});
+
+	it("keeps one ring popover mounted while tabs swap panels and returns focus to the ring on Escape", async () => {
+		const { container } = render(<ContextTelemetryTrigger variant="ring" telemetry={SAMPLE_TELEMETRY} onToggleUsage={noop} />);
+		const ring = q<HTMLButtonElement>(container, "[data-hud-context-ring]");
+		ring.focus();
+		fireEvent.click(ring);
+		await waitFor(() => expect(document.querySelector("[data-hud-usage-popover]")).not.toBeNull());
+		const popover = q(document, "[data-hud-usage-popover]");
+		expect(ring.getAttribute("aria-expanded")).toBe("true");
+		const contextTab = await waitFor(() => q<HTMLButtonElement>(document, '[data-hud-ring-panel="context"]'));
+		contextTab.focus();
+		fireEvent.click(contextTab);
+		await waitFor(() => expect(q(document, "[data-hud-usage-popover]").hasAttribute("data-hud-telemetry-popover")).toBe(true));
+		expect(document.querySelector("[data-hud-usage-popover]")).toBe(popover);
+		expect(document.activeElement).toBe(contextTab);
+		expect(ring.getAttribute("aria-expanded")).toBe("true");
+		fireEvent.keyDown(contextTab, { key: "ArrowLeft" });
+		await waitFor(() => expect(document.querySelector("[data-hud-usage-popover]")?.hasAttribute("data-hud-cost-popover")).toBe(true));
+		expect(document.activeElement?.getAttribute("data-hud-ring-panel")).toBe("cost");
+		fireEvent.keyDown(document.activeElement ?? document, { key: "Escape" });
+		await waitFor(() => expect(document.querySelector("[data-hud-usage-popover]")).toBeNull());
+		expect(document.activeElement).toBe(ring);
+		expect(ring.getAttribute("aria-expanded")).toBe("false");
+	});
+
+	it("shows only reported cost and savings, with <$0.001 below a tenth of a cent", () => {
+		const noCost: AgentTelemetrySnapshot = {
+			...SAMPLE_TELEMETRY,
+			usage: { ...SAMPLE_TELEMETRY.usage!, costUsd: undefined, cacheSavedUsd: undefined },
+		};
+		const view = render(dockEl({ provider: "gateway", modelId: "unmatched", telemetry: noCost, onCompact: noop }));
+		expect(view.container.querySelector("[data-hud-cost-trigger]")).toBeNull();
+		expect(view.container.querySelector("[data-hud-cost]")).toBeNull();
+		fireEvent.click(q(view.container, "[data-hud-tokens-trigger]"));
+		const tokenPanel = q(document, "[data-hud-token-breakdown]");
+		expect(tokenPanel.textContent).toContain("Cached Write");
+		expect(tokenPanel.textContent).toContain("6.3k");
+		expect(tokenPanel.textContent).toContain("Input");
+		expect(tokenPanel.textContent).toContain("12.1k");
+		view.unmount();
+
+		const tiny = render(
+			dockEl({
+				telemetry: { ...SAMPLE_TELEMETRY, usage: { ...SAMPLE_TELEMETRY.usage!, costUsd: 0.0002, cacheSavedUsd: undefined } },
+				onCompact: noop,
+			}),
+		);
+		expect(txt(tiny.container, "[data-hud-cost]")).toBe("<$0.001");
+		expect(q(tiny.container, "[data-hud-cost-trigger]").getAttribute("aria-label")).toContain("<$0.001");
+		fireEvent.click(q(tiny.container, "[data-hud-cost-trigger]"));
+		const costPanel = q(document, "[data-hud-cost-breakdown]");
+		expect(costPanel.textContent).toContain("Session Total");
+		expect(costPanel.textContent).not.toContain("Cache Savings");
+	});
+
+	it("draws the context bar with its real share, no minima, and omits an unknown window", () => {
+		const semantic: AgentTelemetrySnapshot = {
+			...SAMPLE_TELEMETRY,
+			contextBreakdown: {
+				window: 1_000_000,
+				systemPrompt: 12_000,
+				toolDefinitions: 8_000,
+				userMessages: 4_800,
+				assistantText: 10_000,
+				toolCalls: 3_000,
+				toolResults: 14_000,
+				thinking: 3_000,
+			},
+		};
+		const view = render(dockEl({ telemetry: semantic, onCompact: noop }));
+		const fill = q(view.container, "[data-hud-context-map] [data-hud-ctx-fill]");
+		expect(fill.getAttribute("style")).toContain("5.48%");
+		const segs = [...fill.querySelectorAll("[data-hud-ctx-segment]")];
+		expect(segs.map((el) => el.getAttribute("data-hud-ctx-segment"))).toEqual([
+			"systemPrompt",
+			"toolDefinitions",
+			"userMessages",
+			"assistantText",
+			"toolCalls",
+			"toolResults",
+			"thinking",
+		]);
+		expect(segs[0]?.getAttribute("style")).toContain("--color-muted");
+		for (const seg of segs) expect(seg.className).not.toContain("min-w-[");
+		view.unmount();
+
+		const unknown = render(dockEl({ contextUsage: { tokens: 1_000, contextWindow: 0, percent: 0 }, onCompact: noop }));
+		expect(unknown.container.querySelector("[data-hud-ctx-fill]")).toBeNull();
+		expect(unknown.container.querySelector("[data-hud-ctx-pct]")).toBeNull();
+		fireEvent.click(q(unknown.container, "[data-hud-telemetry-trigger]"));
+		const panel = q(document, "[data-hud-context-breakdown]");
+		expect(panel.textContent).toContain("Active context");
+		expect(panel.textContent).not.toContain("free");
+		expect(document.querySelector("[data-hud-context-bar]")).toBeNull();
+		unknown.unmount();
+
+		const fractional = render(dockEl({ contextUsage: { tokens: 149_200, contextWindow: 200_000, percent: 74.6 }, onCompact: noop }));
+		const trigger = q<HTMLButtonElement>(fractional.container, "[data-hud-telemetry-trigger]");
+		expect(txt(trigger, "[data-hud-ctx-pct]")).toBe("75%");
+		expect(trigger.className).toContain("text-muted");
+		expect(trigger.className).not.toContain("text-yellow");
+		expect(q(fractional.container, "[data-hud-context-map] [data-hud-ctx-segment]").getAttribute("style")).toContain("--color-muted");
+		fractional.rerender(dockEl({ contextUsage: { tokens: 150_000, contextWindow: 200_000, percent: 75 }, onCompact: noop }));
+		expect(q(fractional.container, "[data-hud-telemetry-trigger]").className).toContain("text-yellow");
+		expect(q(fractional.container, "[data-hud-context-map] [data-hud-ctx-segment]").getAttribute("style")).toContain("--color-yellow");
+		fractional.rerender(dockEl({ contextUsage: { tokens: 180_000, contextWindow: 200_000, percent: 90 }, onCompact: noop }));
+		expect(q(fractional.container, "[data-hud-telemetry-trigger]").className).toContain("text-red");
+		expect(q(fractional.container, "[data-hud-context-map] [data-hud-ctx-segment]").getAttribute("style")).toContain("--color-red");
+	});
+
+	it("includes readings in accessible names and opens no panel without data", () => {
+		const view = render(dockEl({ telemetry: SAMPLE_TELEMETRY, onCompact: noop }));
+		expect(q(view.container, "[data-hud-wf-trigger]").getAttribute("aria-label")).toContain("84 tok/s");
+		expect(q(view.container, "[data-hud-wf-trigger]").getAttribute("aria-label")).toContain("TTFT 620ms");
+		expect(q(view.container, "[data-hud-tools-trigger]").getAttribute("aria-label")).toContain("11 calls");
+		expect(q(view.container, "[data-hud-tools-trigger]").getAttribute("aria-label")).toContain("7.9s");
+		expect(q(view.container, "[data-hud-tools-trigger]").getAttribute("aria-label")).toContain("1 error");
+		expect(q(view.container, "[data-hud-tokens-trigger]").getAttribute("aria-label")).toContain("82.6k tokens");
+		expect(q(view.container, "[data-hud-cost-trigger]").getAttribute("aria-label")).toContain("$0.56");
+		expect(q(view.container, "[data-hud-context-map]").getAttribute("aria-label")).toContain("39%");
+		view.unmount();
+
+		const rateOnly = render(dockEl({ telemetry: { tokensPerSec: 72, sparkline: [40, 72] }, onCompact: noop }));
+		expect(txt(rateOnly.container, "[data-hud-tps]")).toBe("72");
+		expect(rateOnly.container.querySelector("[data-hud-wf-trigger]")).toBeNull();
+		fireEvent.click(q(rateOnly.container, "[data-hud-speed-meter]"));
+		expect(document.querySelector("[data-hud-waterfall-popover]")).toBeNull();
+		rateOnly.unmount();
+		const ringOnly = render(<ContextTelemetryTrigger variant="ring" telemetry={{ tokensPerSec: 72 }} />);
+		expect(ringOnly.container.querySelector("[data-hud-context-ring]")).toBeNull();
+		ringOnly.unmount();
+
+		const turnsOnly = render(dockEl({ telemetry: { turns: SAMPLE_TELEMETRY.turns }, onCompact: noop }));
+		const gaugeTrigger = q<HTMLButtonElement>(turnsOnly.container, "[data-hud-wf-trigger]");
+		expect(gaugeTrigger.getAttribute("aria-label")).toContain("Inspect live turn waterfall");
+		fireEvent.click(gaugeTrigger);
+		expect(document.querySelector("[data-hud-waterfall-popover]")?.textContent).not.toContain("No turns recorded yet");
+		turnsOnly.unmount();
+
+		const ttftOnly = render(dockEl({ telemetry: { ttftMs: 280, turns: SAMPLE_TELEMETRY.turns }, onCompact: noop }));
+		expect(ttftOnly.container.querySelector("[data-hud-wf-trigger]")).not.toBeNull();
+		expect(q(ttftOnly.container, "[data-hud-ttft]").className).not.toContain("@max-[620px]:hidden");
+		ttftOnly.unmount();
+
+		const totalOnly = render(
+			dockEl({
+				telemetry: { usage: { input: 0, output: 0, thinking: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 15 } },
+				onCompact: noop,
+			}),
+		);
+		fireEvent.click(q(totalOnly.container, "[data-hud-tokens-trigger]"));
+		expect(q(document, "[data-hud-token-breakdown]").textContent).not.toContain("cached");
+	});
+
+	it("reserves spare width at the end of changing groups", () => {
+		const view = render(dockEl({ telemetry: SAMPLE_TELEMETRY, onCompact: noop }));
+		expect(q(view.container, "[data-hud-total-tokens]").className).toContain("min-w-[6ch]");
+		expect(q(view.container, "[data-hud-cost]").className).toContain("min-w-[7ch]");
+		expect(q(view.container, '[data-hud-spare="tps"]')).not.toBeNull();
+		expect(q(view.container, '[data-hud-spare="tools-count"]')).not.toBeNull();
+		expect(q(view.container, '[data-hud-spare="tools-duration"]')).not.toBeNull();
+	});
+
+	it("toggles once on key repeat, including after rebinding", () => {
+		const toggles = vi.fn();
+		function Harness() {
+			const commands = useRef<PageCommands>({ "usage.toggle": toggles });
+			useKeyDispatch(commands);
+			return null;
+		}
+		render(<Harness />);
+		const chord = currentKeymap().bindings.get("usage.toggle")![0]!;
+		const event = {
+			key: chord.key,
+			code: `Key${chord.key.toUpperCase()}`,
+			metaKey: chord.meta,
+			ctrlKey: chord.ctrl,
+			altKey: chord.alt,
+			shiftKey: chord.shift,
+		};
+		fireEvent.keyDown(window, event);
+		fireEvent.keyDown(window, { ...event, repeat: true });
+		expect(toggles).toHaveBeenCalledTimes(1);
+		saveKeySettings(JSON.stringify({ bindings: { "usage.toggle": "F8" } }));
+		try {
+			fireEvent.keyDown(window, { key: "F8", code: "F8" });
+			fireEvent.keyDown(window, { key: "F8", code: "F8", repeat: true });
+			expect(toggles).toHaveBeenCalledTimes(2);
+		} finally {
+			saveKeySettings(null);
+		}
 	});
 
 	it("ring popover switches speed, tools, tokens, cost and context panels", async () => {
@@ -1190,16 +1650,24 @@ describe("serene compact footer, slash-command bypass, and recessed tray", () =>
 		expect(container.querySelector("[data-language-picker]")).not.toBeNull();
 	});
 
-	it("hides the compact context ring below 75% and tones it amber/red at 75/90, without moving Stop", () => {
+	it("shows the strip when expanded and today's compact meter when collapsed, hiding it below 75% and toning amber/red at 75/90 without moving Stop", () => {
 		const { container, rerender } = render(
 			dockEl({ compact: true, contextUsage: { tokens: 100_000, contextWindow: 200_000, percent: 50 }, running: true }),
 		);
+		expect(container.querySelector("[data-hud-variant='strip']")).not.toBeNull();
+		expect(container.querySelector("[data-context-usage-meter]")).toBeNull();
+		expect(container.querySelector("[data-composer-stop]")).not.toBeNull();
+
+		fireEvent.click(q(container, "[data-hud-collapse]"));
+		expect(q(container, "[data-hud-variant='ring']").className).toContain("@max-[480px]:hidden");
 		expect(container.querySelector("[data-context-usage-meter]")).toBeNull();
 		expect(container.querySelector("[data-composer-stop]")).not.toBeNull();
 
 		rerender(dockEl({ compact: true, contextUsage: { tokens: 150_000, contextWindow: 200_000, percent: 75 }, running: true }));
 		const ring75 = q(container, "[data-context-usage-meter]")!;
 		expect(ring75.className).toContain("text-yellow");
+		expect(ring75.className).toContain("@[480px]:hidden");
+		expect(q(ring75, "span:last-child").className).toContain("@[320px]:inline");
 		expect(container.querySelector("[data-composer-stop]")).not.toBeNull();
 
 		rerender(dockEl({ compact: true, contextUsage: { tokens: 180_000, contextWindow: 200_000, percent: 90 }, running: true }));

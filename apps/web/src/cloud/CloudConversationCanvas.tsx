@@ -87,12 +87,15 @@ import {
 	HUD_POPOVER_LEAVE_CLOSE_DELAY_MS,
 	HUD_SIDE_LEAVE_CLOSE_DELAY_MS,
 	HUD_UPWARD_TRAVEL_GRACE_MS,
+	LiveCompactContextUsageMeter,
 	UnkeptPicture,
 } from "../nodes/workspace/ComposerDock";
 import { ComposerLanguagePicker } from "../nodes/workspace/ComposerLanguagePicker";
+import { ContextTelemetryTrigger, type HudStripPopover } from "../nodes/workspace/hud/HudBezel";
 import { inferMaker, MakerLogo, ServiceTierIcon } from "../nodes/workspace/hud/modelIcons";
 import { SERVICE_TIERS, TIER_META } from "../nodes/workspace/hud/types";
 import { JumpToBottomChip } from "../nodes/workspace/JumpToBottomChip";
+import { useUsageStripState } from "../nodes/workspace/hud/UsageStripContext";
 import { MessageContextChips } from "../nodes/workspace/MessageContextChips";
 import { cleanModelLabel, ModelPickerPopover } from "../nodes/workspace/ModelPickerPopover";
 import { findModelMetadata, type HarnessModelProvider, isThinkingLevel, loadModelPreferences } from "../nodes/workspace/modelPreferences";
@@ -102,6 +105,7 @@ import { parseSurfaceContextPrefix } from "../nodes/workspace/surfaceContext";
 import { ThinkingEffortPicker } from "../nodes/workspace/ThinkingEffortPicker";
 import { useDraftLanguage, useHoverTimers } from "../nodes/workspace/threadCanvasHooks";
 import { useLoadMoreScrollAnchor, useStickyScroll } from "../nodes/workspace/useStickyScroll";
+import { cloudUsageTelemetry } from "./usage";
 import { CloudDeleteConfirmDialog } from "./CloudDeleteConfirmDialog";
 import { CloudStatusDot, cloudStatusLabel } from "./CloudStatusDot";
 import {
@@ -510,6 +514,7 @@ export function CloudConversationCanvas({
 	const [memory] = useState(createMemoryMessageDrafts);
 	const drafts = useMessageDrafts() ?? memory;
 	const textareaRef = useRef<HTMLTextAreaElement>(null);
+	const composerWrapRef = useRef<HTMLDivElement>(null);
 	const {
 		field,
 		text: draft,
@@ -543,6 +548,7 @@ export function CloudConversationCanvas({
 	const [processingByKey, setProcessingByKey] = useState<Record<string, number>>({});
 	const [dragActive, setDragActive] = useState(false);
 	const [modelPickerOpen, setModelPickerOpen] = useState(false);
+	const [usagePopover, setUsagePopover] = useState<HudStripPopover>(null);
 	const [modelOpenedByHover, setModelOpenedByHover] = useState(false);
 	const [modelTriggerEl, setModelTriggerEl] = useState<HTMLDivElement | null>(null);
 	const [cloudQuota, setCloudQuota] = useState<MagpieQuotaReport | undefined>(undefined);
@@ -628,6 +634,7 @@ export function CloudConversationCanvas({
 		(byHover: boolean) => {
 			modelHover.cancelClose();
 			modelHover.cancelOpen();
+			setUsagePopover(null);
 			setModelOpenedByHover(byHover);
 			openedByHoverAtRef.current = byHover ? performance.now() : 0;
 			setModelPickerOpen(true);
@@ -717,12 +724,28 @@ export function CloudConversationCanvas({
 			prevComposerKeyRef.current = activeComposerKey;
 			setDragActive(false);
 			closeModelPicker();
+			setUsagePopover(null);
 			setRenaming(false);
 			setConfirmDelete(false);
 			setConfirmSeal(false);
 			setConfirmExternalTool(null);
 		}
 	}, [activeComposerKey, closeModelPicker]);
+
+	useEffect(() => {
+		const el = composerWrapRef.current;
+		if (!el || typeof ResizeObserver === "undefined") return;
+		let narrow: boolean | null = null;
+		const update = (w: number) => {
+			const next = w > 0 && w < 480;
+			if (narrow !== null && narrow !== next) setUsagePopover(null);
+			narrow = next;
+		};
+		update(el.getBoundingClientRect().width);
+		const ro = new ResizeObserver((entries) => update(entries[0]?.contentRect.width ?? el.getBoundingClientRect().width));
+		ro.observe(el);
+		return () => ro.disconnect();
+	}, []);
 
 	// Keep transcript scrolled near bottom as new messages/stream arrive.
 	const lastMessage = ctrl.messages[ctrl.messages.length - 1];
@@ -768,6 +791,12 @@ export function CloudConversationCanvas({
 		[activeModelId, activeModelMeta?.contextWindow, activeModelMeta?.modelName],
 	);
 	const activeMaker = inferMaker(activeProvider, activeModelId);
+	const usageStrip = useUsageStripState();
+	const cloudTelemetry = useMemo(() => cloudUsageTelemetry(detail?.usage), [detail?.usage]);
+
+	useEffect(() => {
+		setUsagePopover(null);
+	}, [usageStrip.open]);
 
 	const activeContextWindow = activeModelMeta?.contextWindow ?? detail?.contextUsage?.contextWindow;
 	const activeMaxTokens = activeModelMeta?.maxTokens;
@@ -1527,7 +1556,7 @@ export function CloudConversationCanvas({
 			{/* Bottom Composer dock (Graphite Flat Compact `.surface-composer`) */}
 			{(!isReadOnly || Boolean(detail) || Boolean(ctrl.actionError || imageError)) && (
 				<div className="shrink-0 px-5 pt-2 pb-4" data-cloud-composer-dock="">
-				<div className="@container mx-auto w-full max-w-chat space-y-2">
+				<div ref={composerWrapRef} className="@container mx-auto w-full max-w-chat space-y-2">
 					{showStorageNotice && (
 						<div data-cloud-storage-notice={storageFull ? "full" : "warning"}>
 							<Callout tone={storageFull ? "red" : "yellow"}>
@@ -1633,6 +1662,23 @@ export function CloudConversationCanvas({
 							<ComposerFrame
 								dragActive={dragActive}
 								compact
+								header={
+									usageStrip.open ? (
+										<ContextTelemetryTrigger
+											variant="strip"
+											className="@max-[480px]:hidden"
+											telemetry={cloudTelemetry}
+											contextUsage={detail?.contextUsage}
+											running={running}
+											disabled={ctrl.sending || detailLoading || detailFailed}
+											activePopover={usagePopover}
+											onActivePopoverChange={setUsagePopover}
+											suppressHover={modelPickerOpen}
+											onToggleUsage={usageStrip.toggle}
+											contentInset={10}
+										/>
+									) : undefined
+								}
 								frameProps={{
 									...({ "data-cloud-composer": "" } as Record<string, string>),
 									onDragOver: (event: DragEvent<HTMLDivElement>) => {
@@ -1762,7 +1808,7 @@ export function CloudConversationCanvas({
 												)}
 											>
 												<MakerLogo maker={activeMaker} size={14} />
-												<span className="truncate">{activeCleanModel.title}</span>
+												<span className="min-w-0 truncate">{activeCleanModel.title}</span>
 												<ChevronDown {...uiIcon(14)} className="shrink-0 text-subtle" />
 											</Pressable>
 											<ModelPickerPopover
@@ -1794,7 +1840,7 @@ export function CloudConversationCanvas({
 											onChange={handleThinkingChange}
 											includeMax
 											className={cn(
-												"min-w-0 max-w-full shrink",
+												"min-w-0 max-w-full shrink-0",
 												"@max-[630px]:px-1 @max-[630px]:[&>span.truncate]:hidden",
 												running && "[&>span.truncate]:hidden",
 											)}
@@ -1813,7 +1859,7 @@ export function CloudConversationCanvas({
 															data-cloud-service-tier=""
 															data-tier-value={activeServiceTier}
 															className={cn(
-																"min-w-0 max-w-full shrink gap-1.5 data-popup-open:bg-hover data-popup-open:text-ink @max-[630px]:px-1.5 @max-[630px]:[&>span]:hidden",
+																"min-w-0 max-w-full shrink-0 gap-1.5 data-popup-open:bg-hover data-popup-open:text-ink @max-[630px]:px-1.5 @max-[630px]:[&>span]:hidden @max-[420px]:hidden",
 																activeServiceTier === "standard" ? "text-muted" : "font-medium text-ink",
 															)}
 														/>
@@ -1868,7 +1914,7 @@ export function CloudConversationCanvas({
 														aria-label={activeToolsCount > 0 ? `Tools (${activeToolsCount} active)` : "Tools"}
 														data-cloud-tools-trigger=""
 														className={cn(
-															"min-w-0 max-w-full shrink gap-1.5 data-popup-open:bg-hover data-popup-open:text-ink @max-[630px]:px-1.5",
+															"min-w-0 max-w-full shrink-0 gap-1.5 data-popup-open:bg-hover data-popup-open:text-ink @max-[630px]:px-1.5 @max-[420px]:[&>svg:last-child]:hidden",
 															activeToolsCount > 0 ? "font-medium text-ink" : "text-muted",
 														)}
 													/>
@@ -2001,6 +2047,42 @@ export function CloudConversationCanvas({
 												>
 													<Square {...uiIcon(14)} fill="currentColor" className="shrink-0" />
 												</ComposerSubmitButton>
+											</>
+										)}
+
+										{usageStrip.open && (
+											<ContextTelemetryTrigger
+												variant="ring"
+												className="@[480px]:hidden"
+												telemetry={cloudTelemetry}
+												contextUsage={detail?.contextUsage}
+														running={running}
+												disabled={ctrl.sending || detailLoading || detailFailed}
+												activePopover={usagePopover}
+												onActivePopoverChange={setUsagePopover}
+												suppressHover={modelPickerOpen}
+											/>
+										)}
+
+										{!usageStrip.open && (
+											<>
+												<ContextTelemetryTrigger
+													variant="ring"
+													className="@max-[480px]:hidden"
+													telemetry={cloudTelemetry}
+													contextUsage={detail?.contextUsage}
+																	running={running}
+													disabled={ctrl.sending || detailLoading || detailFailed}
+													activePopover={usagePopover}
+													onActivePopoverChange={setUsagePopover}
+													suppressHover={modelPickerOpen}
+													onToggleUsage={usageStrip.toggle}
+												/>
+												<LiveCompactContextUsageMeter
+													className="@[480px]:hidden"
+													fallbackUsage={detail?.contextUsage}
+													disabled={ctrl.sending || detailLoading || detailFailed}
+												/>
 											</>
 										)}
 

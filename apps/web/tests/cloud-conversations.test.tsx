@@ -4501,6 +4501,167 @@ describe("Wave B3 unified Cloud composer", () => {
 		expect(document.querySelector("[data-cloud-delivery-trigger]")).not.toBeNull();
 	});
 
+	it("shows only context, tokens and cost in the Cloud usage strip and reaches those panels from both states", async () => {
+		const detail = makeConversation({
+			id: "cc_usage",
+			usage: {
+				models: {
+					"magpie/claude-sonnet-5-5": {
+						input: 52_400,
+						output: 8_320,
+						cacheRead: 418_000,
+						cacheWrite: 24_000,
+						totalTokens: 502_720,
+						cost: { input: 0.06, output: 0.09, cacheRead: 0.22, cacheWrite: 0.05, total: 0.42 },
+					},
+				},
+				tools: {},
+			},
+			contextUsage: { tokens: 96_400, contextWindow: 1_000_000, percent: 10 },
+		});
+		const ctrl = makeController({
+			activeDetail: detail,
+			selectedId: "cc_usage",
+			activeSummary: detail,
+		});
+		const { container } = render(<CloudConversationCanvas ctrl={ctrl} />);
+		const composer = container.querySelector("[data-cloud-composer]")!;
+		expect(composer.querySelector("[data-hud-variant='strip']")).not.toBeNull();
+		expect(composer.querySelector("[data-hud-variant='strip']")?.className).toContain("@max-[480px]:hidden");
+		expect(composer.querySelector("[data-hud-variant='ring']")?.className).toContain("@[480px]:hidden");
+		expect(composer.querySelector("[data-hud-ctx-pct]")?.textContent).toBe("10%");
+		expect(composer.querySelector("[data-hud-total-tokens]")?.textContent).toBe("502.7k");
+		expect(composer.querySelector("[data-hud-cost]")?.textContent).toBe("$0.42");
+		expect(composer.querySelector("[data-hud-tokens-trigger]")?.getAttribute("aria-label")).toContain("conversation token breakdown");
+		expect(composer.querySelector("[data-hud-tokens-trigger]")?.getAttribute("aria-label")).toContain("502.7k");
+		for (const absent of [
+			"[data-hud-tps]",
+			"[data-hud-ttft]",
+			"[data-hud-wf-trigger]",
+			"[data-hud-tools-trigger]",
+		])
+			expect(composer.querySelector(absent), absent).toBeNull();
+		expect(composer.querySelector("[data-hud-telemetry-trigger]")).not.toBeNull();
+		expect(composer.querySelector("[data-hud-tokens-trigger]")).not.toBeNull();
+		expect(composer.querySelector("[data-hud-cost-trigger]")).not.toBeNull();
+
+		fireEvent.click(composer.querySelector("[data-hud-telemetry-trigger]")!);
+		await waitFor(() => expect(document.querySelector("[data-hud-telemetry-popover]")).not.toBeNull());
+		expect(document.querySelector("[data-hud-context-breakdown]")?.textContent).toContain("Active context");
+		fireEvent.click(composer.querySelector("[data-hud-telemetry-trigger]")!);
+		await waitFor(() => expect(document.querySelector("[data-hud-telemetry-popover]")).toBeNull());
+
+		fireEvent.click(composer.querySelector("[data-hud-tokens-trigger]")!);
+		await waitFor(() => expect(document.querySelector("[data-hud-token-popover]")).not.toBeNull());
+		expect(document.querySelector("[data-hud-token-breakdown]")?.textContent).toContain("Cached Read");
+		expect(document.querySelector("[data-hud-token-breakdown]")?.textContent).toContain("Conversation total");
+		fireEvent.click(composer.querySelector("[data-hud-tokens-trigger]")!);
+		await waitFor(() => expect(document.querySelector("[data-hud-token-popover]")).toBeNull());
+
+		fireEvent.click(composer.querySelector("[data-hud-cost-trigger]")!);
+		await waitFor(() => expect(document.querySelector("[data-hud-cost-popover]")).not.toBeNull());
+		const costPanel = document.querySelector("[data-hud-cost-breakdown]")!;
+		expect(costPanel.textContent).toContain("Conversation total");
+		expect(costPanel.textContent).toContain("Cached Write");
+		expect(costPanel.textContent).toContain("$0.42");
+		expect(costPanel.textContent).not.toContain("Cache Savings");
+		fireEvent.click(composer.querySelector("[data-hud-cost-trigger]")!);
+		await waitFor(() => expect(document.querySelector("[data-hud-cost-popover]")).toBeNull());
+
+		fireEvent.click(composer.querySelector("[data-hud-collapse]")!);
+		expect(composer.querySelector("[data-hud-context-ring]")).not.toBeNull();
+		expect(composer.querySelector("[data-hud-variant='strip']")).toBeNull();
+		fireEvent.click(composer.querySelector("[data-hud-telemetry-trigger]")!);
+		await waitFor(() => expect(document.querySelector("[data-hud-ring-switcher]")).not.toBeNull());
+		expect(document.querySelector("[data-hud-ring-panel='waterfall']")).toBeNull();
+		expect(document.querySelector("[data-hud-ring-panel='tools']")).toBeNull();
+		expect(document.querySelector("[data-hud-ring-panel='tokens']")).not.toBeNull();
+		expect(document.querySelector("[data-hud-ring-panel='cost']")).not.toBeNull();
+		expect(document.querySelector("[data-hud-ring-panel='context']")).not.toBeNull();
+
+		fireEvent.click(document.querySelector("[data-hud-ring-panel='cost']")!);
+		await waitFor(() => expect(document.querySelector("[data-hud-cost-popover]")).not.toBeNull());
+		expect(document.querySelector("[data-hud-cost-breakdown]")?.textContent).toContain("$0.42");
+		const showStrip = document.querySelector<HTMLButtonElement>("[data-hud-show-strip]")!;
+		expect(showStrip).not.toBeNull();
+		fireEvent.click(showStrip);
+		expect(composer.querySelector("[data-hud-variant='strip']")).not.toBeNull();
+	});
+
+	it("sums real UsageDoc model buckets across a model switch and leaves cost out when it was not reported", async () => {
+		const detail = makeConversation({
+			id: "cc_real_usage",
+			usage: {
+				models: {
+					"magpie/claude-sonnet-5-5": {
+						input: 2_000,
+						output: 800,
+						cacheRead: 150,
+						cacheWrite: 50,
+						totalTokens: 3_000,
+						cost: { input: 0.01, output: 0.02, cacheRead: 0.003, cacheWrite: 0.002, total: 0.035 },
+					},
+					"openai/gpt-6.2-astra": {
+						input: 600,
+						output: 300,
+						cacheRead: 100,
+						cacheWrite: 0,
+						totalTokens: 1_000,
+						cost: { input: 0.005, output: 0.01, cacheRead: 0.001, cacheWrite: 0, total: 0.016 },
+					},
+				},
+				tools: {},
+			},
+			contextUsage: { tokens: 1_000, contextWindow: 10_000, percent: 10 },
+		});
+		const ctrl = makeController({ activeDetail: detail, selectedId: "cc_real_usage", activeSummary: detail });
+		const view = render(<CloudConversationCanvas ctrl={ctrl} />);
+		const composer = view.container.querySelector("[data-cloud-composer]")!;
+		expect(composer.querySelector("[data-hud-total-tokens]")?.textContent).toBe("4.0k");
+		expect(composer.querySelector("[data-hud-cost]")?.textContent).toBe("$0.051");
+		fireEvent.click(composer.querySelector("[data-hud-cost-trigger]")!);
+		await waitFor(() => expect(document.querySelector("[data-hud-cost-popover]")).not.toBeNull());
+		const costText = document.querySelector("[data-hud-cost-breakdown]")?.textContent ?? "";
+		expect(costText).toContain("Conversation total");
+		expect(costText).toContain("$0.051");
+		expect(costText).toContain("Cached Read");
+		view.unmount();
+
+		const noCostDetail = makeConversation({
+			id: "cc_no_cost",
+			usage: { models: { "magpie/claude-sonnet-5-5": { input: 10, output: 5, totalTokens: 15 } }, tools: {} },
+			contextUsage: { tokens: 100, contextWindow: 1_000, percent: 10 },
+		});
+		const noCostCtrl = makeController({ activeDetail: noCostDetail, selectedId: "cc_no_cost", activeSummary: noCostDetail });
+		const noCostView = render(<CloudConversationCanvas ctrl={noCostCtrl} />);
+		const noCostComposer = noCostView.container.querySelector("[data-cloud-composer]")!;
+		expect(noCostComposer.querySelector("[data-hud-total-tokens]")?.textContent).toBe("15");
+		expect(noCostComposer.querySelector("[data-hud-cost-trigger]")).toBeNull();
+	});
+
+	it("leaves cost and tokens out of the Cloud usage strip when the server sends only context", () => {
+		const detail = makeConversation({
+			id: "cc_ctx_only",
+			contextUsage: { tokens: 50_000, contextWindow: 200_000, percent: 25 },
+		});
+		const ctrl = makeController({
+			activeDetail: detail,
+			selectedId: "cc_ctx_only",
+			activeSummary: detail,
+		});
+		const { container } = render(<CloudConversationCanvas ctrl={ctrl} />);
+		const composer = container.querySelector("[data-cloud-composer]")!;
+		expect(composer.querySelector("[data-hud-context-map]")).not.toBeNull();
+		expect(composer.querySelector("[data-hud-ctx-pct]")?.textContent).toBe("25%");
+		for (const absent of [
+			"[data-hud-tokens-trigger]",
+			"[data-hud-cost-trigger]",
+			"[data-hud-wf-trigger]",
+			"[data-hud-tools-trigger]",
+		])
+			expect(composer.querySelector(absent), absent).toBeNull();
+	});
+
 	it("forwards draft service tier and response language on createAndSend", async () => {
 		const createAndSend = vi.fn(async () => makeConversation({ id: "cc_created" }));
 		const ctrl = makeController({

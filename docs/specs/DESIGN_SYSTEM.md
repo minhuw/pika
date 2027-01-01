@@ -35,7 +35,7 @@ The scales are closed. A size outside them is a mistake, not a variant.
 - Headings are 24, 18 and 15 in documents and the large conversation, and 18, 15 and 13 in the docked one. Code in a conversation is 13, and 12 in the docked one. Inline code is a borderless 4px (`rounded-xs`) soft pill, `1px 5px` with `line-height: 1` so rows never grow.
 - Secondary actions inside panes use a borderless soft fill (`bg-soft hover:bg-soft-hover text-ink`), reserving `outline` for controls that sit on soft-tinted grounds. Disabled primary and destructive actions drop to a quiet soft fill (`bg-soft text-faint`) so a disabled CTA is never louder than enabled secondary controls.
 - `Send` and `Stop` are round in every composer. Chips and inline code take the 4px (`rounded-xs`) corner. Other buttons are not round.
-- The large conversation reads at 680 px (`--container-chat`) at every window size; documents read at their own measure. Telemetry has no strip above the prompt: the standalone context ring in the composer controls opens the popover (switchable speed, tools, tokens, cost and context panels, with Compact inside); the docked ring compacts directly.
+- The large conversation reads at 680 px (`--container-chat`) at every window size; documents read at their own measure. Telemetry takes one form by the width of its composer, not the window: from 480 px a strip at the top of the composer, its parts opening their panels on hover or click and left out when they have no data (TTFT, then tool time, drop as room runs out; context and cost stay longest); below 480 px no strip, and the context ring with its percentage stands in the controls before Send while usage is shown, opening the same panels (below 320 px only the ring, the percentage in its name and tooltip). `usage.toggle` or the strip's collapse button folds the large form to today's ring in the controls and the small form to today's compact meter (nothing below 75 %); the ring popover's button brings the large strip back.
 - Icons are line icons of one set. No emoji and no Unicode signs as icons.
 - Numbers that change have digits of equal width.
 
@@ -159,7 +159,7 @@ Web pages keep one row down to 800. They first leave out who is here, then cut t
 | State of the thread | Bar, or the head of the docked agent, and the sign in its sidebar row | Inspector |
 | Folder and branch | Bar; in a draft, the quiet target rail above the composer | Composer |
 | Model, effort and mode | Controls of the composer | Inspector |
-| Use of the context | Standalone: ring in the composer controls opens the details popover (speed, tools, tokens, cost, context + Compact). Docked: ring in the controls compacts directly | A strip above the prompt, inspector |
+| Use of the context | Strip above the prompt from 480 px wide, or the ring in the controls below that; collapsed to the ring in large composers or today's compact meter below 480 px | Inspector |
 | Changed files | Inspector in `Agent`, sidebar in `Code` and `Writing` | Composer |
 | Subagents, councils, rooms, processes | Inspector | Sidebar |
 | Running work of a Bot | Three places, each with its own question: the sidebar (where to go), `In progress` in Bot Home (what this Bot has open), the line above the composer (why this chat is silent) | Bar, beyond `Working` |

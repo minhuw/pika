@@ -57,6 +57,7 @@ export function useWorkspaceCommands(params: {
 	majorMode: MajorMode;
 	railOpen: boolean;
 	highlightsOpen: boolean;
+	usageStripOpen: boolean;
 	companionOpen: boolean;
 	busy: boolean;
 	ready: NodeView | undefined;
@@ -98,6 +99,7 @@ export function useWorkspaceCommands(params: {
 		majorMode,
 		railOpen,
 		highlightsOpen,
+		usageStripOpen,
 		companionOpen,
 		busy,
 		ready,
@@ -500,6 +502,7 @@ export function useWorkspaceCommands(params: {
 	page["doc.comment"] = () => (domain === "documents" ? (documentKeysRef.current.comment?.() ?? false) : false);
 	page["mode.documents"] = () => (documentsEnabled ? handleSelectDomain("documents") : false);
 	page["highlights.toggle"] = () => shell.setLayout({ highlightsOpen: !highlightsOpen });
+	page["usage.toggle"] = () => shell.setLayout({ usageStripOpen: !usageStripOpen });
 	page["companion.toggle"] = () => {
 		if (domain === "documents" && documentKeysRef.current.showAgent?.()) return;
 		if (isPhoneViewport()) shell.setPhoneSheet(shell.getState().phoneSheet === "agent" ? null : "agent");
