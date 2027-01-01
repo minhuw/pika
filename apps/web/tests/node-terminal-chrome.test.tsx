@@ -59,7 +59,7 @@ describe("the terminal view's chrome", () => {
 		if (!extra.exited) await waitFor(() => expect(q("[data-terminal-attaching]")).toBeNull());
 		const resize = (cols: number, rows: number, owned: boolean) =>
 			act(() => listeners.forEach((fn) => fn({ type: "term.resized", terminalId: "t1", cols, rows, owned })));
-		return { notices, handle, onKill, q, resize };
+		return { notices, handle, onKill, q, resize, request: vi.mocked(channel.request) };
 	}
 
 	it("has no toolbar: the whole box is the terminal, with no buttons while nothing needs one", async () => {
@@ -105,6 +105,52 @@ describe("the terminal view's chrome", () => {
 		act(() => handle.current!.find());
 		fireEvent.click(screen.getByRole("button", { name: "Close" }));
 		expect(q("[data-terminal-search]")).toBeNull();
+	});
+	it("forwards identical arrow bytes from the wheel and keyboard, claiming the size only for the key", async () => {
+		// jsdom leaves percentage sizes unresolved. Give the inner terminal surface a layout so it accepts wheel input.
+		const computed = window.getComputedStyle.bind(window);
+		vi.spyOn(window, "getComputedStyle").mockImplementation((element, pseudo) => {
+			const style = computed(element, pseudo);
+			if (element.parentElement?.hasAttribute("data-terminal-host")) {
+				style.width = "800px";
+				style.height = "480px";
+			}
+			return style;
+		});
+		const open = vi.spyOn(Terminal.prototype, "open");
+		const { q, resize, notices } = await mount({ cols: 100, rows: 30 });
+		const term = open.mock.contexts[0] as Terminal;
+		await new Promise<void>((done) => term.write("\x1b[?1049h\x1b[?1007h", done));
+		const host = q("[data-terminal-host]")!;
+		await resize(80, 24, false);
+		notices.length = 0;
+		fireEvent.wheel(host, { deltaY: -1, deltaMode: 1 });
+		const wheel = notices.splice(0);
+		await resize(80, 24, false);
+		notices.length = 0;
+		fireEvent.keyDown(host, { key: "ArrowUp", code: "ArrowUp" });
+		expect(wheel).toMatchObject([{ type: "term.input", data: "\x1b[A" }]);
+		expect(notices).toMatchObject([
+			{ type: "term.resize", cols: 100, rows: 30, claim: true },
+			{ type: "term.input", data: "\x1b[A" },
+		]);
+	});
+	it("pastes a quoted upload path once using the current bracketed paste mode", async () => {
+		const open = vi.spyOn(Terminal.prototype, "open");
+		const { q, request, notices } = await mount();
+		const term = open.mock.contexts[0] as Terminal;
+		const paste = vi.spyOn(term, "paste");
+		const path = "/u/a b.png",
+			text = "'/u/a b.png' ";
+		for (const bracketed of [true, false]) {
+			await new Promise<void>((done) => term.write(bracketed ? "\x1b[?2004h" : "\x1b[?2004l", done));
+			notices.length = 0;
+			paste.mockClear();
+			request.mockResolvedValueOnce({ upload: "u1", path }).mockResolvedValueOnce({ path });
+			fireEvent.change(q("[data-upload-input]")!, { target: { files: [new File([], "a b.png")] } });
+			await waitFor(() => expect(paste.mock.calls).toEqual([[text]]));
+			expect(notices.filter((n) => n.type === "term.input")).toMatchObject([{ data: bracketed ? "\x1b[200~" + text + "\x1b[201~" : text }]);
+		}
 	});
 	it("offers Fit here only to a window that does not own the size, and only while its fit differs", async () => {
 		const { q, resize, notices } = await mount({ cols: 100, rows: 30 });

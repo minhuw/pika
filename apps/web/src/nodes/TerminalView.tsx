@@ -223,8 +223,6 @@ export function TerminalView({
 		setSearch((current) => current ?? { query: "" });
 		requestAnimationFrame(() => searchInput.current?.select());
 	};
-	/** Input as if typed: it claims the size like typing does (NODE.md, "Resize"). */
-	const sendInput = useRef<(data: string) => void>(() => {});
 	const [upload, setUpload] = useState<{ progress: UploadProgress; abort: AbortController } | null>(null);
 	const [uploadError, setUploadError] = useState<string | null>(null);
 	const uploading = useRef<AbortController | null>(null);
@@ -376,16 +374,6 @@ export function TerminalView({
 				.catch(() => {});
 		};
 
-		const send = (data: string) => {
-			if (claimsSize(data)) owner.input();
-			for (const chunk of splitInput(data)) {
-				const envelope = inputWriter.enqueue(chunk);
-				writeEnvelope(envelope);
-			}
-			publish();
-		};
-		sendInput.current = send;
-
 		const attach = () => {
 			const token = ++attachToken;
 			stream.begin();
@@ -441,7 +429,11 @@ export function TerminalView({
 				const path = osc7Path(uri);
 				if (path) reportedCwd.current = path;
 			});
-			const onData = t.onData(send);
+			const onPtyData = t.onPtyData((input) => {
+				if (claimsSize(input)) owner.input();
+				for (const chunk of splitInput(input.data)) writeEnvelope(inputWriter.enqueue(chunk));
+				publish();
+			});
 			const onProposal = t.onProposal(scheduleMeasure);
 			const tracker = new RendererTracker(setRenderer, available);
 			rendererRef.current = tracker;
@@ -491,7 +483,7 @@ export function TerminalView({
 
 			cleanupTerm = () => {
 				element.removeEventListener("focusin", onFocusIn);
-				onData.dispose();
+				onPtyData.dispose();
 				onResults.dispose();
 				onPwd.dispose();
 				onProposal.dispose();
@@ -621,7 +613,6 @@ export function TerminalView({
 			observer.disconnect();
 			measureRef.current = () => {};
 			offEvents();
-			sendInput.current = () => {};
 			// An upload in flight is deleted on the node: there is no pane left to paste its paths into.
 			uploading.current?.abort();
 			channel.request("term.detach", { terminalId }).catch(() => {});
@@ -744,10 +735,10 @@ export function TerminalView({
 			});
 			const term = termRef.current;
 			if (abort.signal.aborted || !term || !openedRef.current || latest.current.terminal.exited) return;
-			sendInput.current(
+			term.paste(
 				pasteText(
 					done.map((item) => item.path),
-					{ bracketed: term.hasBracketedPaste(), pi: false },
+					{ pi: false },
 				),
 			);
 			term.focus();

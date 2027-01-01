@@ -212,19 +212,15 @@ describe("pasteText", () => {
 			expect(shellQuote(raw)).toBe(out);
 	});
 
-	it("frames the paste only when the pane turned bracketed paste on", () => {
+	it("quotes shell paths and leaves pi paths on separate lines", () => {
 		const paths = ["/u/a b.png", "/u/c.txt"];
-		for (const [list, opts, out] of [
-			[paths, { bracketed: true, pi: false }, "\x1b[200~'/u/a b.png' /u/c.txt \x1b[201~"],
-			[paths, { bracketed: false, pi: false }, "'/u/a b.png' /u/c.txt "],
-			[paths, { bracketed: true, pi: true }, "\x1b[200~/u/a b.png\n/u/c.txt \x1b[201~"],
-			[[], { bracketed: true, pi: true }, ""],
-		] as const)
-			expect(pasteText([...list], opts)).toBe(out);
+		expect(pasteText(paths, { pi: false })).toBe("'/u/a b.png' /u/c.txt ");
+		expect(pasteText(paths, { pi: true })).toBe("/u/a b.png\n/u/c.txt ");
+		expect(pasteText([], { pi: true })).toBe("");
 	});
 
 	it("refuses a path that could end the paste early", () => {
-		expect(() => pasteText(["/u/x\x1b[201~; rm -rf ~"], { bracketed: true, pi: true })).toThrow(/control/);
+		expect(() => pasteText(["/u/x\x1b[201~; rm -rf ~"], { pi: true })).toThrow(/control/);
 	});
 });
 

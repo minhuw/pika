@@ -81,11 +81,17 @@ describe("input frames", () => {
 		for (const chunk of chunks) expect(new TextEncoder().encode(chunk).length).toBeLessThanOrEqual(4);
 		expect(chunks).toContain("😀");
 	});
-	it("claims the size for typing and pasting, not for focus or mouse reports", () => {
-		for (const typed of ["a", "ls\r", "\x1b", "\x1b[A", "\x1bOA", "\x1b[200~paste\x1b[201~", "\x1b[I typed"])
-			expect(claimsSize(typed), JSON.stringify(typed)).toBe(true);
-		for (const report of ["", "\x1b[I", "\x1b[O", "\x1b[O\x1b[I", "\x1b[<35;10;4M", "\x1b[<0;120;40m", "\x1b[32;10;4M", "\x1b[M#!!"])
-			expect(claimsSize(report), JSON.stringify(report)).toBe(false);
+	it("claims the size only for nonempty keyboard input and pastes", () => {
+		for (const data of ["a", "ls\r", "\x1b", "\x1b[A", "\x1bOA", "\x1b[I", "\x1b[I typed"]) {
+			expect(claimsSize({ data, source: "keyboard" })).toBe(true);
+		}
+		expect(claimsSize({ data: "\x1b[200~paste\x1b[201~", source: "paste" })).toBe(true);
+		expect(claimsSize({ data: "", source: "keyboard" })).toBe(false);
+		expect(claimsSize({ data: "", source: "paste" })).toBe(false);
+		expect(claimsSize({ data: "\x1b[2;3R", source: "reply" })).toBe(false);
+		for (const data of ["\x1b[A", "\x1bOA", "\x1b[<35;10;4M", "\x1b[<0;120;40m", "\x1b[32;10;4M", "\x1b[M#!!"]) {
+			expect(claimsSize({ data, source: "mouse" })).toBe(false);
+		}
 	});
 	it("matches the focus reports a real Ghostty terminal sends", async () => {
 		const ghostty = await ensureGhostty();
@@ -94,11 +100,18 @@ describe("input frames", () => {
 			sent: string[] = [];
 		document.body.append(host);
 		term.open(host);
-		term.onData((data) => sent.push(data));
+		const claims: boolean[] = [];
+		term.onPtyData((input) => {
+			sent.push(input.data);
+			claims.push(claimsSize(input));
+		});
 		await new Promise<void>((resolve) => term.write("\x1b[?1004h", resolve));
 		term.textarea!.dispatchEvent(new FocusEvent("focusin", { bubbles: true }));
 		term.textarea!.dispatchEvent(new FocusEvent("focusout", { bubbles: true }));
-		expect([sent, sent.some(claimsSize)]).toEqual([["\x1b[I", "\x1b[O"], false]);
+		expect([sent, claims]).toEqual([
+			["\x1b[I", "\x1b[O"],
+			[false, false],
+		]);
 		term.dispose();
 		host.remove();
 	});

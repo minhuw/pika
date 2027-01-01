@@ -1,5 +1,3 @@
-const BRACKET_START = "\x1b[200~";
-const BRACKET_END = "\x1b[201~";
 const CONTROLS = /[\x00-\x1f\x7f-\x9f]/;
 /** Characters no POSIX shell, fish included, treats specially. */
 const SHELL_SAFE = /^[A-Za-z0-9_@%+=:,./-]+$/;
@@ -11,24 +9,19 @@ export function shellQuote(path: string): string {
 }
 
 export interface PasteTarget {
-	/** The PTY has bracketed paste mode on (DECSET 2004), as the output stream set it in this window's terminal. */
-	bracketed: boolean;
 	/** pi reads the paste: paths go in as they are, one per line, as its own clipboard file paste inserts them. */
 	pi: boolean;
 }
 
 /**
- * The text that puts `paths` on the pane's input line. pi gets the bare paths (it quotes nothing and reads a path with
- * spaces as one); a shell gets each path as one shell word. Either way a space follows, so the next word can be typed
- * at once. With bracketed paste on, the text is framed as a paste, so a shell inserts it rather than running it and
- * pi takes it as one paste. A path with control characters is refused: framed, it could end the paste early.
+ * Pika decides how to quote uploaded paths and rejects control characters. VT.js supplies
+ * the framing for the program's current paste mode through Terminal.paste().
  */
 export function pasteText(paths: readonly string[], target: PasteTarget): string {
 	if (paths.length === 0) return "";
 	const bad = paths.find((path) => CONTROLS.test(path));
 	if (bad !== undefined) throw new Error(`A path holds control characters: ${JSON.stringify(bad)}`);
-	const text = `${target.pi ? paths.join("\n") : paths.map(shellQuote).join(" ")} `;
-	return target.bracketed ? `${BRACKET_START}${text}${BRACKET_END}` : text;
+	return `${target.pi ? paths.join("\n") : paths.map(shellQuote).join(" ")} `;
 }
 
 const IMAGE_EXTENSIONS: Record<string, string> = {
