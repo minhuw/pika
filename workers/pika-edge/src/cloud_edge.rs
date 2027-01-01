@@ -151,6 +151,13 @@ pub fn match_edge_cloud_release_route(rel_path: &str) -> Option<&str> {
     Some(conv_id)
 }
 
+/// Returns whether a non-2xx seal answer is a definite refusal that clears the barrier; `503 isolate_busy` counts, every other 5xx stays ambiguous.
+pub fn is_seal_definite_refusal(status: u16, code: &str) -> bool {
+    (400..500).contains(&status)
+        || (status == 507 && code == "storage_full")
+        || (status == 503 && code == "isolate_busy")
+}
+
 /// Edge-level Cloud Conversation action used for exhaustive [`CloudLifecycleState`] checks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CloudConvEdgeAction {
@@ -2864,7 +2871,7 @@ pub(crate) mod wasm {
                         "sealAttemptId": barrier_token,
                         "sealExpiresAtMs": barrier_expires,
                     })),
-                    Some(Duration::from_secs(25)),
+                    Some(Duration::from_secs(150)),
                     64 * 1024,
                 )
                 .await
@@ -2879,9 +2886,8 @@ pub(crate) mod wasm {
                 if !(200..300).contains(&st) {
                     let upstream =
                         parse_conv_do_upstream_error(st, &bytes, "cloud_conv_seal_failed");
-                    // `507 storage_full` and other 4xx are definite refusals: clear the barrier.
-                    let definite_refusal = (400..500).contains(&st)
-                        || (st == 507 && upstream.code == "storage_full");
+                    // `507 storage_full`, `503 isolate_busy`, and other 4xx are definite refusals: clear the barrier.
+                    let definite_refusal = crate::cloud_edge::is_seal_definite_refusal(st, &upstream.code);
                     if definite_refusal {
                         let _ = abort_barrier(
                             stub,
@@ -6169,5 +6175,21 @@ pub(crate) mod wasm {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod seal_refusal_tests {
+    use super::is_seal_definite_refusal;
+
+    #[test]
+    fn seal_definite_refusals_include_isolate_busy_but_not_other_5xx() {
+        assert!(is_seal_definite_refusal(409, "seal_history_too_large"));
+        assert!(is_seal_definite_refusal(409, "seal_attempt_expired"));
+        assert!(is_seal_definite_refusal(503, "isolate_busy"));
+        assert!(is_seal_definite_refusal(507, "storage_full"));
+        assert!(!is_seal_definite_refusal(503, "cloud_conv_seal_failed"));
+        assert!(!is_seal_definite_refusal(500, "internal_error"));
+        assert!(!is_seal_definite_refusal(507, "other"));
     }
 }

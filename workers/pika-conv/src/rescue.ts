@@ -3,7 +3,7 @@ import type { SqliteDatabase } from "@earendil-works/chord/sqlite";
 import { type EntryRecord, type InboxItem, ROOT_CONVERSATION_ID } from "@earendil-works/pi-durable";
 import { CURRENT_SQLITE_SCHEMA_VERSION } from "@earendil-works/pi-durable/storage/sqlite";
 import { utf8ByteLength } from "./auth.ts";
-import { type HistoryReader, HistoryUnavailableError } from "./history.ts";
+import { type HistoryReader, HistoryUnavailableError, SealAttemptExpiredError } from "./history.ts";
 import { stripCompactionSummaryWrapper } from "./projector.ts";
 import { IncrementalSha256 } from "./sha256.ts";
 import {
@@ -485,6 +485,8 @@ export async function computeCanonicalExportManifest(
 		forceIncomplete?: boolean;
 		forceIncompleteReason?: string;
 		pageBudgetBytes?: number;
+		/** Checked before each page of rows and each segment read (seal deadline). */
+		expired?: () => boolean;
 		/** Optional test hook invoked between atomic snapshot capture and Pass 1 entry scan. */
 		onAfterAtomicSnapshotForTest?: () => Promise<void> | void;
 	},
@@ -562,12 +564,14 @@ export async function computeCanonicalExportManifest(
 		);
 		if (entriesTbl) {
 			for (;;) {
+				if (opts?.expired?.()) throw new SealAttemptExpiredError();
 				const { entries } = await history.page({
 					after: sealedEntryId,
 					through: effectiveMaxEntryId,
 					limit: 64,
 					maxBytes: pageBudgetBytes,
 				});
+				if (opts?.expired?.()) throw new SealAttemptExpiredError();
 				if (entries.length === 0) break;
 				for (const entry of entries) {
 					const encoded = textEncoder.encode(encodeCanonicalExportEntryLine(entry));

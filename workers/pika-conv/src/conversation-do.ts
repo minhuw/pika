@@ -91,6 +91,8 @@ import {
 	HistoryReader,
 	HistoryUnavailableError,
 	historyPrefix,
+	SEAL_MAX_HISTORY_SEGMENTS,
+	SealAttemptExpiredError,
 } from "./history.ts";
 import {
 	ControlPlaneConfigUnavailableError,
@@ -5942,6 +5944,21 @@ export class ConversationDO extends DurableObject<Env> {
 		if (this.#storageFullDetected) {
 			return errorResponse(507, "storage_full", "Cannot seal conversation after SQLITE_FULL / storage quota failure was detected");
 		}
+		if (meta.history_evicted_to > 0) {
+			const cold = await this.#ensureDb().get<{ n: number }>(
+				`SELECT COUNT(*) AS n FROM host_history_segments WHERE last_id <= ?`,
+				meta.history_evicted_to,
+			);
+			const coldSegments = Number(cold?.n ?? 0);
+			if (coldSegments > SEAL_MAX_HISTORY_SEGMENTS) {
+				return errorResponse(
+					409,
+					"seal_history_too_large",
+					`Seal would read ${coldSegments} cold history segments (limit ${SEAL_MAX_HISTORY_SEGMENTS}); pause the Bot if the chat has one, leave drain mode, export the chat and verify its SHA-256, then delete it unsealed at once`,
+					{ coldSegments, limit: SEAL_MAX_HISTORY_SEGMENTS },
+				);
+			}
+		}
 
 		// Guard heavy seal reads (reconciliation, inbox delta rescue, manifest scan) with the
 		// shared isolate read semaphore (Astra P2-03).
@@ -6037,15 +6054,20 @@ export class ConversationDO extends DurableObject<Env> {
 
 				// 3. O(1)-memory streaming manifest computation (P0-02)
 				const history = this.#historyReaderFor(meta);
+				const expired = sealExpiresAtMs !== null ? () => this.#now() > sealExpiresAtMs : undefined;
 				let manifestResult;
 				try {
 					manifestResult = await computeCanonicalExportManifest(db, history, {
 						forceIncomplete: this.#storageFullDetected,
 						forceIncompleteReason: this.#storageFullDetected ? "storage_full_detected" : undefined,
+						expired,
 					});
 				} catch (err) {
 					if (err instanceof HistoryUnavailableError) {
 						return errorResponse(409, "history_unavailable", err.message);
+					}
+					if (err instanceof SealAttemptExpiredError) {
+						return errorResponse(409, "seal_attempt_expired", "Seal attempt expired while reading old history");
 					}
 					throw err;
 				}
@@ -6152,6 +6174,16 @@ export class ConversationDO extends DurableObject<Env> {
 		}
 		if (!body.sessionId || !Number.isSafeInteger(body.archiveEpoch) || body.archiveEpoch < 1) {
 			return errorResponse(400, "bad_request", "Valid sessionId and archiveEpoch are required");
+		}
+
+		// A repair queued behind a seal would time out at the Edge and be counted as a failure; answer
+		// in progress instead so the time spent waiting for the seal does not count against the repair.
+		if (this.#sealPendingCount > 0 || this.#sealInFlight) {
+			return errorResponse(
+				409,
+				"archive_repair_in_progress",
+				"Archive repair is waiting for a seal to finish; retry after it completes",
+			);
 		}
 
 		return this.#runLifecycle(async () => {

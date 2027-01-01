@@ -3,6 +3,7 @@ import type { SqliteReader } from "./rescue.ts";
 
 export const SEGMENT_TARGET_BYTES = 1024 * 1024;
 export const HISTORY_GET_TIMEOUT_MS = 5_000;
+export const SEAL_MAX_HISTORY_SEGMENTS = 1_000;
 
 export interface HistoryBucket {
 	put(key: string, value: Uint8Array, options: { sha256: string }): Promise<{ size: number } | null>;
@@ -47,6 +48,14 @@ export class HistoryUnavailableError extends Error {
 		super(message);
 		this.name = "HistoryUnavailableError";
 		this.transient = opts?.transient ?? false;
+	}
+}
+
+/** The seal attempt passed its deadline while reading old history. */
+export class SealAttemptExpiredError extends Error {
+	constructor() {
+		super("seal_attempt_expired");
+		this.name = "SealAttemptExpiredError";
 	}
 }
 

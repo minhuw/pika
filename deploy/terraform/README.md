@@ -236,6 +236,7 @@ Before destroying `workers/pika-conv`, `PIKA_CLOUD_JOBS`, or the `ConversationDO
    - `POST /api/v1/cloud/conversations/:id/seal`
    - `GET /api/v1/cloud/conversations/:id/export` — verify `X-Pika-Export-Incomplete` is absent and the downloaded NDJSON SHA-256 matches `X-Pika-Export-Sha256` and `X-Pika-Export-Sealed-Entry-Id`
    - `DELETE /api/v1/cloud/conversations/:id?expectedSealedEntryId=<id>&expectedSealedSha256=<hex>`
+   **If seal answers `409 seal_history_too_large`** (more than 1,000 cold history segments): pause the Bot if the chat has one (`POST /api/v1/bots/:id/pause`), leave emergency drain mode (`pika_cloud_emergency_drain = false`, apply with `./scripts/tf-edge.sh apply`, then run `./scripts/deploy-edge.sh` so the running Worker gets the change), then export the chat and verify its SHA-256 as above, and delete it unsealed at once with `DELETE /api/v1/cloud/conversations/:id` (no `expectedSealedEntryId`/`expectedSealedSha256`).
 4. **Disable & tear down:** Confirm `GET /api/v1/cloud/conversations?owner=all&order=id&includeSealed=true` returns an empty list, set `enable_cloud_conv = false`, apply Terraform (with `confirm_disable_cloud_conv=true` in CI), deploy `pika-edge`, and delete `workers/pika-conv` + its DO namespace.
 
 ## Documents (`enable_documents`)

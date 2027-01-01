@@ -268,7 +268,7 @@ pub const CLOUD_REPAIR_PENDING_RETRY_MS: i64 = 5_000;
 pub const CLOUD_REPAIR_MAX_FAILURES: usize = 8;
 
 /// Expiry carried by a seal attempt and enforced by an upgraded `ConversationDO`.
-pub const CLOUD_SEAL_ATTEMPT_TTL_MS: i64 = 30_000;
+pub const CLOUD_SEAL_ATTEMPT_TTL_MS: i64 = 160_000;
 /// Retry interval while a seal barrier stays unclear/in progress.
 pub const CLOUD_SEAL_RECONCILE_RETRY_MS: i64 = 60_000;
 /// Older `pika-conv` ignores the expiry; clear an idle old-conv barrier only after this bound.
