@@ -172,6 +172,7 @@ function defaultConvTemplateVars(overrides: Record<string, string | number | boo
 		conv_compatibility_date: "2026-10-01",
 		pika_base_path: "/",
 		conv_max_db_bytes: 805306368,
+		r2_bucket_name: "pika-objects",
 		enable_tail_worker: false,
 		tail_worker_name: "pika-tail",
 		enable_documents: false,
@@ -498,7 +499,8 @@ resource "terraform_data" "flag_guard" {
 		expect(rendered).toContain('[[durable_objects.bindings]]\nname = "CONVERSATION_DO"\nclass_name = "ConversationDO"');
 		expect(rendered).toContain('[[migrations]]\ntag = "v1"\nnew_sqlite_classes = ["ConversationDO"]');
 		expect(rendered).toContain('[[services]]\nbinding = "PIKA_EDGE"\nservice = "pika"');
-		expect(rendered).toContain("[limits]\ncpu_ms = 300000");
+		expect(rendered).toContain('[[r2_buckets]]\nbinding = "PIKA_HISTORY"\nbucket_name = "pika-objects"');
+		expect(rendered).toContain("[limits]\ncpu_ms = 300000\nsubrequests = 100000");
 		expect(rendered).toContain('PIKA_BASE_PATH = "/"');
 		expect(rendered).toContain("PIKA_CONV_MAX_DB_BYTES = 805306368");
 
@@ -1204,6 +1206,210 @@ printf '{"type":"module"}\n' > build/package.json
 		expect(edgeVerMismatch.stderr).toContain("edgeVersion mismatch");
 
 		expect(readWranglerCalls(fixture.wranglerLog)).toEqual([]);
+	});
+});
+
+describe("Old conversation history R2 binding and subrequest limit", () => {
+	it("binds PIKA_HISTORY to the objects bucket and allows 100,000 subrequests in workers/pika-conv/wrangler.toml", () => {
+		const convToml = readFileSync(path.join(repoRoot, "workers", "pika-conv", "wrangler.toml"), "utf8");
+		expect(convToml).toContain('[[r2_buckets]]\nbinding = "PIKA_HISTORY"\nbucket_name = "pika-objects"');
+		expect(convToml).toMatch(/\[limits\][^[]*cpu_ms = 300000[^[]*subrequests = 100000/);
+	});
+
+	it("declares PIKA_HISTORY as an optional R2 bucket in the ConversationDO Env", () => {
+		const types = readFileSync(path.join(repoRoot, "workers", "pika-conv", "src", "types.ts"), "utf8");
+		expect(types).toMatch(/interface Env \{[\s\S]*?PIKA_HISTORY\?: R2Bucket;/);
+	});
+
+	it("passes the objects bucket name into the pika-conv Terraform template", () => {
+		const outputsTf = readFileSync(path.join(tfDir, "outputs.tf"), "utf8");
+		const convBlock = outputsTf.slice(outputsTf.indexOf('output "conv_wrangler_toml"'), outputsTf.indexOf('output "docs_wrangler_toml"'));
+		expect(convBlock).toContain("r2_bucket_name          = cloudflare_r2_bucket.objects.name");
+		expect(convBlock).toContain('templatefile("${path.module}/templates/conv-wrangler.toml.tftpl"');
+	});
+
+	it("renders the PIKA_HISTORY binding and 100,000 subrequest limit in conv-wrangler.toml.tftpl", () => {
+		const tpl = readFileSync(path.join(tfDir, "templates", "conv-wrangler.toml.tftpl"), "utf8");
+		const rendered = renderTerraformTemplate(tpl, defaultConvTemplateVars());
+		expect(rendered).toContain('[[r2_buckets]]\nbinding = "PIKA_HISTORY"\nbucket_name = "pika-objects"');
+		expect(rendered).toContain("[limits]\ncpu_ms = 300000\nsubrequests = 100000");
+	});
+
+	it("renders a custom objects bucket name for PIKA_HISTORY", () => {
+		const tpl = readFileSync(path.join(tfDir, "templates", "conv-wrangler.toml.tftpl"), "utf8");
+		const rendered = renderTerraformTemplate(tpl, defaultConvTemplateVars({ r2_bucket_name: "custom-chat-objects" }));
+		expect(rendered).toContain('binding = "PIKA_HISTORY"\nbucket_name = "custom-chat-objects"');
+		expect(rendered).not.toContain('binding = "PIKA_HISTORY"\nbucket_name = "pika-objects"');
+	});
+
+	it("keeps the binding in the documents-enabled rendering without extra blank lines", () => {
+		const tpl = readFileSync(path.join(tfDir, "templates", "conv-wrangler.toml.tftpl"), "utf8");
+		const rendered = renderTerraformTemplate(tpl, defaultConvTemplateVars({ enable_documents: true }));
+		expect(rendered).toContain('[[services]]\nbinding = "PIKA_DOCS"\nservice = "pika-docs"');
+		expect(rendered).toContain('[[r2_buckets]]\nbinding = "PIKA_HISTORY"\nbucket_name = "pika-objects"');
+		expect(rendered).toContain("subrequests = 100000");
+		expect(rendered).not.toContain("\n\n\n");
+	});
+
+	it("deploy-edge.sh requires PIKA_HISTORY in the Terraform-rendered conv wrangler.toml", () => {
+		const script = readFileSync(deployEdgeScript, "utf8");
+		expect(script).toContain("grep -q 'PIKA_HISTORY'");
+		expect(script).toContain("ConversationDO/PIKA_EDGE/PIKA_HISTORY bindings");
+	});
+
+	it("stops a deployment whose rendered conv wrangler.toml lacks the PIKA_HISTORY binding", async () => {
+		const edgeTpl = readFileSync(path.join(tfDir, "templates", "wrangler.toml.tftpl"), "utf8");
+		const convTpl = readFileSync(path.join(tfDir, "templates", "conv-wrangler.toml.tftpl"), "utf8");
+		const renderedConv = renderTerraformTemplate(convTpl, defaultConvTemplateVars()).replace(
+			'[[r2_buckets]]\nbinding = "PIKA_HISTORY"\nbucket_name = "pika-objects"\n',
+			"",
+		);
+		expect(renderedConv).not.toContain("PIKA_HISTORY");
+		const fixture = createDeployFixture({
+			wrangler_toml: renderTerraformTemplate(
+				edgeTpl,
+				defaultEdgeTemplateVars({
+					enable_cloud_conv: true,
+					cloud_queue_name: "pika-cloud-jobs",
+					cloud_dlq_name: "pika-cloud-jobs-dlq",
+				}),
+			),
+			conv_wrangler_toml: renderedConv,
+			enable_cloud_conv: "true",
+			worker_name: "pika",
+			conv_worker_name: "pika-conv",
+			cloud_queue_name: "pika-cloud-jobs",
+			cloud_dlq_name: "pika-cloud-jobs-dlq",
+			r2_bucket_name: "pika-objects",
+			custom_domain_hostname: null,
+			workers_dev: "true",
+		});
+		const res = await spawnAsync(
+			deployEdgeScript,
+			[
+				"--no-op",
+				"--dry-run",
+				"--skip-web-build",
+				"--skip-verify",
+				"--tf-bin",
+				fixture.mockTfBin,
+				"--tf-dir",
+				fixture.tfDir,
+				"--edge-dir",
+				fixture.edgeDir,
+				"--tail-dir",
+				fixture.tailDir,
+				"--conv-dir",
+				fixture.convDir,
+				"--web-dist-dir",
+				fixture.webDistDir,
+			],
+			{
+				env: {
+					...cleanProcessEnv,
+					CI: "1",
+					PATH: `${fixture.binDir}:${process.env.PATH ?? ""}`,
+					WRANGLER_BIN: fixture.mockWranglerBin,
+					CLOUDFLARE_ACCOUNT_ID: "0123456789abcdef0123456789abcdef",
+					CLOUDFLARE_API_TOKEN: "cf-test-token",
+				},
+			},
+		);
+		expect(res.status, res.stdout + res.stderr).not.toBe(0);
+		expect(res.stderr).toContain("PIKA_HISTORY");
+		expect(readWranglerCalls(fixture.wranglerLog)).toEqual([]);
+	});
+
+	it("deploys a conv wrangler.toml that carries both the PIKA_HISTORY binding and the subrequest limit", async () => {
+		const edgeTpl = readFileSync(path.join(tfDir, "templates", "wrangler.toml.tftpl"), "utf8");
+		const convTpl = readFileSync(path.join(tfDir, "templates", "conv-wrangler.toml.tftpl"), "utf8");
+		const { baseUrl } = await startMockServer((req, res) => {
+			if (req.url?.endsWith("/settings")) {
+				res.writeHead(200, { "content-type": "application/json" });
+				res.end(
+					JSON.stringify({
+						success: true,
+						errors: [],
+						result: { bindings: [{ type: "plain_text", name: "PIKA_BASE_PATH", text: "/" }] },
+					}),
+				);
+				return;
+			}
+			if (req.url?.includes("/workers/scripts/")) {
+				res.writeHead(200, { "content-type": "application/javascript" });
+				res.end("// existing worker script\n");
+				return;
+			}
+			res.writeHead(404).end();
+		});
+		const fixture = createDeployFixture({
+			wrangler_toml: renderTerraformTemplate(
+				edgeTpl,
+				defaultEdgeTemplateVars({
+					enable_cloud_conv: true,
+					cloud_queue_name: "pika-cloud-jobs",
+					cloud_dlq_name: "pika-cloud-jobs-dlq",
+				}),
+			),
+			conv_wrangler_toml: renderTerraformTemplate(convTpl, defaultConvTemplateVars()),
+			enable_cloud_conv: "true",
+			worker_name: "pika",
+			conv_worker_name: "pika-conv",
+			cloud_queue_name: "pika-cloud-jobs",
+			cloud_dlq_name: "pika-cloud-jobs-dlq",
+			r2_bucket_name: "pika-objects",
+			custom_domain_hostname: null,
+			workers_dev: "true",
+		});
+		const res = await spawnAsync(
+			deployEdgeScript,
+			[
+				"--no-op",
+				"--skip-web-build",
+				"--skip-verify",
+				"--tf-bin",
+				fixture.mockTfBin,
+				"--tf-dir",
+				fixture.tfDir,
+				"--edge-dir",
+				fixture.edgeDir,
+				"--tail-dir",
+				fixture.tailDir,
+				"--conv-dir",
+				fixture.convDir,
+				"--web-dist-dir",
+				fixture.webDistDir,
+			],
+			{
+				env: {
+					...cleanProcessEnv,
+					CI: "1",
+					PATH: `${fixture.binDir}:${process.env.PATH ?? ""}`,
+					WRANGLER_BIN: fixture.mockWranglerBin,
+					CLOUDFLARE_ACCOUNT_ID: "0123456789abcdef0123456789abcdef",
+					CLOUDFLARE_API_TOKEN: "cf-test-token",
+					CLOUDFLARE_API_BASE_URL: baseUrl,
+				},
+			},
+		);
+		expect(res.status, res.stdout + res.stderr).toBe(0);
+		const convDeploy = readWranglerCalls(fixture.wranglerLog).find((c) => c.worker === "pika-conv" && c.args[0] === "deploy");
+		expect(convDeploy?.configContent).toContain('[[r2_buckets]]\nbinding = "PIKA_HISTORY"\nbucket_name = "pika-objects"');
+		expect(convDeploy?.configContent).toContain("subrequests = 100000");
+	});
+
+	it("leaves the PIKA_HISTORY binding out of the edge wrangler.toml", () => {
+		const edgeTpl = readFileSync(path.join(tfDir, "templates", "wrangler.toml.tftpl"), "utf8");
+		const rendered = renderTerraformTemplate(
+			edgeTpl,
+			defaultEdgeTemplateVars({
+				enable_cloud_conv: true,
+				cloud_queue_name: "pika-cloud-jobs",
+				cloud_dlq_name: "pika-cloud-jobs-dlq",
+			}),
+		);
+		expect(rendered).toContain('binding = "PIKA_OBJECTS"');
+		expect(rendered).not.toContain("PIKA_HISTORY");
 	});
 });
 

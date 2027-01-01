@@ -30,6 +30,11 @@ new_sqlite_classes = ["ConversationDO"]
 binding = "PIKA_EDGE"
 service = "pika"
 
+# Old chat history copied out of Durable Object SQLite. Same private objects bucket as PIKA_OBJECTS.
+[[r2_buckets]]
+binding = "PIKA_HISTORY"
+bucket_name = "pika-objects"
+
 # Optional document tools (deploy workers/pika-docs first; also needs the PIKA_DOCS_SECRET secret below):
 # [[services]]
 # binding = "PIKA_DOCS"
@@ -37,6 +42,7 @@ service = "pika"
 
 [limits]
 cpu_ms = 300000
+subrequests = 100000
 
 [vars]
 PIKA_BASE_PATH = ""

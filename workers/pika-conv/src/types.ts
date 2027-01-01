@@ -112,6 +112,8 @@ export type InternalReceiptOutcome = "admitted" | "discarded_stale_epoch";
 export interface Env {
 	CONVERSATION_DO: DurableObjectNamespace;
 	PIKA_EDGE: Fetcher;
+	/** Private chat history segments, in the same R2 bucket as PIKA_OBJECTS. */
+	PIKA_HISTORY?: R2Bucket;
 	PIKA_BASE_PATH?: string;
 	PIKA_CONV_MAX_DB_BYTES?: string;
 	PIKA_CLOUD_CONV_SECRET?: string;
