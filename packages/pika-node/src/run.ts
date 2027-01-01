@@ -68,6 +68,8 @@ export async function runDaemon(
 		await daemon.shutdown();
 		return undefined;
 	}
+	// Only the process that holds the socket settles turns the last one cut off.
+	daemon.failCutOffCloudTurns();
 	// A losing contender must never settle the active daemon's proposals.
 	daemon.review.recover();
 	// Sweep leftover LSP staging directories after socket bind succeeds.

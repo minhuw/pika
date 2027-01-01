@@ -486,10 +486,27 @@ fn handle_cloud_control_ws_frame<M: Meta>(
             .get("handedOff")
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        let summary = val
-            .get("summary")
+        let event_type = val
+            .get("eventType")
             .and_then(Value::as_str)
-            .map(|s| truncate_utf8_bytes(s, 32 * 1024));
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && s.len() <= 64)
+            .map(str::to_owned);
+        let agent_id = val
+            .get("agentId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && s.len() <= 256)
+            .map(str::to_owned);
+        let reason = val
+            .get("reason")
+            .and_then(Value::as_str)
+            .map(|s| truncate_utf8_bytes(s, 512 * 4));
+        let summary = reason.or_else(|| {
+            val.get("summary")
+                .and_then(Value::as_str)
+                .map(|s| truncate_utf8_bytes(s, 32 * 1024))
+        });
         let conversation_id = val
             .get("conversationId")
             .and_then(Value::as_str)
@@ -517,6 +534,8 @@ fn handle_cloud_control_ws_frame<M: Meta>(
             human_hinted,
             handed_off,
             summary,
+            event_type,
+            agent_id,
             usage,
         };
         // 2PC: if the conversation is under a tentative release/seal barrier, `ingest_*` returns a

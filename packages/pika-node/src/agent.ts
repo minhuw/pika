@@ -4499,6 +4499,16 @@ export class AgentManager {
 		return { humanHinted, ...(admissionId ? { admissionId } : {}), ...(botEpoch !== undefined ? { botEpoch } : {}), ...(opId ? { opId } : {}) };
 	}
 
+	/** Snapshot of the agent's finished-turn counters, read with a Cloud turn's usage before its summary. */
+	peekTurnOutcome(agentId: string): { completedTurn: number; failedTurn?: FailedTurn } | undefined {
+		const session = this.#sessions.get(agentId);
+		if (!session) return undefined;
+		return {
+			completedTurn: session.record.completedTurn ?? 0,
+			...(session.record.failedTurn ? { failedTurn: session.record.failedTurn } : {}),
+		};
+	}
+
 	/** Atomically clears a Cloud turn marker and notifies the daemon's per-opId `turn_failed` emitter once. */
 	#failCloudTurn(session: ManagedSession, reason?: string): boolean {
 		if (!session.cloudTurnActive) return false;

@@ -92,6 +92,7 @@ import {
 	type AgentControllerRow,
 	type BotEpochAckFrame,
 	type CloudAgentOp,
+	type CloudAgentOpRow,
 	type CloudAgentResponseFrame,
 	type CloudAgentSessionBinding,
 	type CloudAuthorityContext,
@@ -155,6 +156,9 @@ const TRANSPORT_LIMIT = 4 * MiB;
 const MAX_TERMINALS = 128;
 const FORCE_EXIT_MS = 5_000;
 const MAX_CWD_POLL_MS = 15_000;
+/** A dispatched turn older than this is an old leftover and must not wake the Bot for a paid turn. */
+const CUT_OFF_TURN_MAX_AGE_MS = 24 * 60 * 60_000;
+const RESTART_FAILURE_REASON = "The machine restarted.";
 
 interface Item {
 	message: NodeMessage;
@@ -2255,6 +2259,52 @@ export class Daemon {
 		return this.#flushPendingCloudTransitions();
 	}
 
+	/**
+	 * A daemon that was killed leaves its in-flight turns `dispatched` in `node.sqlite`. Called by
+	 * the process that claimed the daemon socket, every such op is settled as `unknown`. The Bot
+	 * gets one `turn_failed` with `The machine restarted.` only when the turn is the controller's
+	 * present generation, the controller is still the Bot, and the op is younger than a day: old
+	 * leftovers must not wake Bots for paid turns. A database that cannot be opened is logged and
+	 * the daemon still starts; the turns stay dispatched until the next start.
+	 */
+	failCutOffCloudTurns(): void {
+		if (!existsSync(this.paths.db)) return;
+		let db: DatabaseSync | undefined;
+		try {
+			db = openNodeDb(this.paths.db);
+			const database = db;
+			const ops = database
+				.prepare("SELECT * FROM cloud_agent_ops WHERE status = 'dispatched' ORDER BY created_at ASC, rowid ASC")
+				.all() as unknown as CloudAgentOpRow[];
+			if (ops.length === 0) return;
+			const now = Date.now();
+			const pairingGen = this.#currentCloudPairingGen();
+			runInTransaction(database, () => {
+				for (const op of ops) {
+					settleCloudAgentOp(database, op.op_id, { outcome: "unknown" });
+					if (!op.session_id || !op.agent_id || op.controller_generation === null) continue;
+					const controller = readAgentController(database, op.session_id, op.agent_id);
+					if (!controller) continue;
+					if (controller.controller_generation !== op.controller_generation) continue;
+					if (!controller.controller_actor.startsWith("actor:bot:")) continue;
+					if (now - op.created_at >= CUT_OFF_TURN_MAX_AGE_MS) continue;
+					appendSourceTransition(database, op.session_id, op.controller_generation, pairingGen, {
+						type: "turn_failed",
+						agentId: op.agent_id,
+						reason: RESTART_FAILURE_REASON,
+						...(op.bot_epoch !== null && op.bot_epoch !== undefined ? { botEpoch: op.bot_epoch } : {}),
+						opId: op.op_id,
+					});
+				}
+			});
+		} catch (error) {
+			const msg = error instanceof Error ? error.message : String(error);
+			this.#log(`failed to settle cut-off cloud turns in ${this.paths.db}: ${msg}`);
+		} finally {
+			db?.close();
+		}
+	}
+
 	#currentCloudPairingGen(): number {
 		try {
 			return Math.max(this.#cloudPairingGen, currentPairingGen(this.config()));
@@ -2527,11 +2577,12 @@ export class Daemon {
 					});
 					db.prepare(
 						`UPDATE cloud_agent_ops SET status = 'settled', response_json = ?
-						 WHERE status = 'queued' AND session_id = ? AND controller_generation = ?`,
+						 WHERE status IN ('queued', 'dispatched') AND session_id = ? AND controller_generation = ?`,
 					).run(JSON.stringify({ outcome: "cancelled" }), row.session_id, row.controller_generation);
 					const eventSeq = appendSourceTransition(db, row.session_id, nextGeneration, pairingGen, {
 						type: "handed_off",
 						handedOff: true,
+						agentId: row.agent_id,
 						controllerActor: "actor:human:owner",
 					});
 					transitionRow = readSourceTransition(db, row.session_id, nextGeneration, eventSeq);
@@ -2828,7 +2879,7 @@ export class Daemon {
 						});
 						db.prepare(
 							`UPDATE cloud_agent_ops SET status = 'settled', response_json = ?
-							 WHERE status = 'queued' AND session_id = ? AND controller_generation = ?`,
+							 WHERE status IN ('queued', 'dispatched') AND session_id = ? AND controller_generation = ?`,
 						).run(JSON.stringify({ outcome: "cancelled" }), row.session_id, row.controller_generation);
 						// Persist the Take over receipt in the same TX so retries deduplicate exactly.
 						db.prepare(
@@ -2841,6 +2892,7 @@ export class Daemon {
 						const eventSeq = appendSourceTransition(db, row.session_id, nextGeneration, pairingGen, {
 							type: "handed_off",
 							handedOff: true,
+							agentId: row.agent_id,
 							controllerActor: "actor:human:owner",
 							...(authority.admissionId ? { admissionId: authority.admissionId } : {}),
 							opId,
@@ -3778,6 +3830,11 @@ export class Daemon {
 		const turnUuid = `${binding.sessionId}:${binding.controllerGeneration}:${preview.opId ?? preview.admissionId ?? "turn"}`;
 		const usageBefore = preview.opId ? this.#cloudUsageBefore.get(preview.opId) : undefined;
 		const usageAfter = this.agents.readBranchAssistantUsage(agentId) ?? this.agents.telemetryUsageSnapshot(agentId);
+		// Take the finished-turn counters with the usage, before awaiting the summary: a turn that
+		// starts right afterwards could change them.
+		const turnOutcome = this.agents.peekTurnOutcome(agentId);
+		const failedTurn =
+			turnOutcome?.failedTurn && turnOutcome.failedTurn.turn === turnOutcome.completedTurn ? turnOutcome.failedTurn : undefined;
 		const usage =
 			cloudUsageDelta(usageBefore, usageAfter, turnUuid) ??
 			(usageBefore ? undefined : cloudTurnUsageFromTelemetry(this.agents.list().agents.find((a) => a.agentId === agentId)?.telemetry, turnUuid));
@@ -3785,6 +3842,7 @@ export class Daemon {
 		if (!turn) return;
 		if (turn.opId) this.#cloudUsageBefore.delete(turn.opId);
 		const summary = boundedSummary(await this.agents.readLatestAssistantTextAsync(agentId).catch(() => undefined));
+		const failureReason = failedTurn ? boundedSummary(failedTurn.reason, 512) : undefined;
 		const pairingGen = this.#currentCloudPairingGen();
 		const effectiveBotEpoch = turn.botEpoch ?? binding.botEpoch;
 		const effectiveAdmissionId = turn.admissionId ?? (turn.humanHinted ? undefined : binding.issuingAdmissionId);
@@ -3799,27 +3857,28 @@ export class Daemon {
 					const existing = readCloudAgentOp(db, turn.opId);
 					if (!existing || existing.status === "settled") return;
 					settleCloudAgentOp(db, turn.opId, {
-						outcome: "ok",
+						outcome: failedTurn ? "error" : "ok",
 						humanHinted: turn.humanHinted,
 						...(effectiveAdmissionId ? { admissionId: effectiveAdmissionId } : {}),
 						...(effectiveBotEpoch !== undefined ? { botEpoch: effectiveBotEpoch } : {}),
-						...(summary ? { summary } : {}),
+						...(failedTurn ? (failureReason ? { reason: failureReason } : {}) : summary ? { summary } : {}),
 					});
 				} else {
 					const settled = settleLatestDispatchedOp(db, binding.sessionId, binding.controllerGeneration, {
-						outcome: "ok",
+						outcome: failedTurn ? "error" : "ok",
 						humanHinted: turn.humanHinted,
-						...(summary ? { summary } : {}),
+						...(failedTurn ? (failureReason ? { reason: failureReason } : {}) : summary ? { summary } : {}),
 					});
 					if (!settled) return;
 				}
 				const eventSeq = appendSourceTransition(db, binding.sessionId, binding.controllerGeneration, pairingGen, {
-					type: "turn_settled",
-					humanHinted: turn.humanHinted,
+					type: failedTurn ? "turn_failed" : "turn_settled",
+					agentId: binding.agentId,
+					...(failedTurn ? {} : { humanHinted: turn.humanHinted }),
 					...(effectiveAdmissionId ? { admissionId: effectiveAdmissionId } : {}),
 					...(effectiveBotEpoch !== undefined ? { botEpoch: effectiveBotEpoch } : {}),
 					...(turn.opId ? { opId: turn.opId } : {}),
-					...(summary ? { summary } : {}),
+					...(failedTurn ? (failureReason ? { reason: failureReason } : {}) : summary ? { summary } : {}),
 					...(usage ? { usage } : {}),
 				});
 				transitionRow = readSourceTransition(db, binding.sessionId, binding.controllerGeneration, eventSeq);
@@ -3839,6 +3898,7 @@ export class Daemon {
 		const binding = this.agents.getCloudBinding(agentId);
 		if (!binding) return;
 		const pairingGen = this.#currentCloudPairingGen();
+		const failureReason = boundedSummary(reason, 512);
 		let transitionRow: SourceTransitionRow | undefined;
 		const db = openNodeDb(this.paths.db);
 		try {
@@ -3855,14 +3915,14 @@ export class Daemon {
 					if (!existing || existing.status === "settled") return;
 					settleCloudAgentOp(db, opId, {
 						outcome: "unknown",
-						...(reason ? { reason: reason.slice(0, 512) } : {}),
+						...(failureReason ? { reason: failureReason } : {}),
 					});
 					settledOpId = opId;
 					if (existing.bot_epoch !== null && existing.bot_epoch !== undefined) settledBotEpoch = existing.bot_epoch;
 				} else {
 					const settled = settleLatestDispatchedOp(db, binding.sessionId, binding.controllerGeneration, {
 						outcome: "unknown",
-						...(reason ? { reason: reason.slice(0, 512) } : {}),
+						...(failureReason ? { reason: failureReason } : {}),
 					});
 					if (!settled) return;
 					settledOpId = settled.op_id;
@@ -3870,7 +3930,9 @@ export class Daemon {
 				}
 				const eventSeq = appendSourceTransition(db, binding.sessionId, binding.controllerGeneration, pairingGen, {
 					type: "turn_failed",
+					agentId: binding.agentId,
 					...(settledBotEpoch !== undefined ? { botEpoch: settledBotEpoch } : {}),
+					...(failureReason ? { reason: failureReason } : {}),
 					opId: settledOpId,
 				});
 				transitionRow = readSourceTransition(db, binding.sessionId, binding.controllerGeneration, eventSeq);

@@ -664,6 +664,8 @@ export interface CloudAgentEventFrame {
 	handedOff?: boolean;
 	humanHinted?: boolean;
 	summary?: string;
+	reason?: string;
+	agentId?: string;
 	admissionId?: string;
 	opId?: string;
 	/** Structured turn usage parsed by `parse_cloud_agent_event_usage` (`ws_hub/lifecycle.rs`). */
@@ -901,6 +903,8 @@ export function buildCloudAgentEventFrameFromTransition(
 	const handedOff = payload.handedOff === true || eventType === "handed_off";
 	const humanHinted = typeof payload.humanHinted === "boolean" ? payload.humanHinted : undefined;
 	const summary = typeof payload.summary === "string" && payload.summary.length > 0 ? payload.summary : undefined;
+	const reason = typeof payload.reason === "string" && payload.reason.length > 0 ? payload.reason.slice(0, 512) : undefined;
+	const agentId = typeof payload.agentId === "string" && payload.agentId.length > 0 ? payload.agentId : undefined;
 	const admissionId =
 		typeof payload.admissionId === "string" && payload.admissionId.length > 0 ? payload.admissionId : undefined;
 	const opId = typeof payload.opId === "string" && payload.opId.length > 0 ? payload.opId : undefined;
@@ -918,6 +922,8 @@ export function buildCloudAgentEventFrameFromTransition(
 		...(handedOff ? { handedOff: true } : {}),
 		...(humanHinted !== undefined ? { humanHinted } : {}),
 		...(summary ? { summary } : {}),
+		...(reason ? { reason } : {}),
+		...(agentId ? { agentId } : {}),
 		...(admissionId ? { admissionId } : {}),
 		...(opId ? { opId } : {}),
 		...(usage ? { usage } : {}),

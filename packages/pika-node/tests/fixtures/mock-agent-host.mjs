@@ -245,6 +245,33 @@ function handlePrompt(text, reqId) {
 		armIdleHibernate();
 		return;
 	}
+	if (text.startsWith("TURN_ERROR_USAGE ")) {
+		// A turn that spent tokens and then ended on a provider error: "TURN_ERROR_USAGE <tokens> <usd> <error>".
+		const [, tokensRaw, costRaw, ...rest] = text.split(" ");
+		const tokens = Math.max(0, Math.floor(Number(tokensRaw) || 0));
+		const costUsd = Math.max(0, Number(costRaw) || 0);
+		appendEntry({ type: "message", message: { role: "user", content: text } });
+		appendEntry({
+			type: "message",
+			message: {
+				role: "assistant",
+				content: [{ type: "text", text: "reply:failed" }],
+				usage: {
+					input: tokens,
+					output: 0,
+					cacheRead: 0,
+					cacheWrite: 0,
+					totalTokens: tokens,
+					cost: { input: costUsd, output: 0, cacheRead: 0, cacheWrite: 0, total: costUsd },
+				},
+			},
+		});
+		send({ type: "status", runState: "running", leafId });
+		send({ type: "status", runState: "idle", leafId, turnEnd: { stopReason: "error", errorMessage: rest.join(" ") } });
+		reply({ leafId });
+		armIdleHibernate();
+		return;
+	}
 	if (text.startsWith("TURN ")) {
 		// A whole turn as the real worker tells it: "TURN stop", "TURN aborted", "TURN error <the provider's words>".
 		const [, stopReason, errorMessage] = /^TURN (\S+) ?(.*)$/.exec(text);

@@ -7,7 +7,7 @@
 import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer, type Server as HttpServer } from "node:http";
-import type { AddressInfo } from "node:net";
+import { createServer as createNetServer, type AddressInfo } from "node:net";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { WebSocketServer, type WebSocket } from "ws";
@@ -25,18 +25,21 @@ import {
 	buildCloudAgentEventFrameFromTransition,
 	computeCloudOpId,
 	computeCloudPayloadDigest,
+	insertCloudAgentOp,
 	listUnackedSourceTransitions,
 	parseCloudAgentEventUsage,
 	readAgentController,
 	readCloudAgentOp,
+	upsertAgentController,
 	type CloudAgentRequestFrame,
 	type CloudAuthorityContext,
 	type ConcreteNodeBounds,
 } from "../src/cloud-agent.ts";
-import { cloudTurnUsageFromTelemetry, cloudUsageDelta } from "../src/daemon.ts";
+import { Daemon, cloudTurnUsageFromTelemetry, cloudUsageDelta } from "../src/daemon.ts";
 import { Link } from "../src/link.ts";
-import { openNodeDb } from "../src/node-db.ts";
-import { BUILD_NUMBER, type Paths } from "../src/paths.ts";
+import { openNodeDb, runInTransaction } from "../src/node-db.ts";
+import { BUILD_NUMBER, ensureDirs, type Paths } from "../src/paths.ts";
+import { runDaemon } from "../src/run.ts";
 import { loadConfig, loadIdentity, saveConfig } from "../src/store.ts";
 import { createDaemonTestEnv, tempHome, tempWorkspace, until } from "./support.ts";
 
@@ -1358,8 +1361,10 @@ describe("RFC-015 drift — turn_failed emission & cloud_agent.event usage seria
 			controllerGen: 1,
 			eventType: "turn_failed",
 			botEpoch: 1,
+			agentId: agent.agentId,
 			opId,
 		});
+		expect(failedFrame.reason).toMatch(/^agent host exited \(code=/);
 		const db = openNodeDb(ctx.home.db);
 		try {
 			const op = readCloudAgentOp(db, opId);
@@ -1645,5 +1650,374 @@ describe("Astra 6.3 root-layer Node fixes — startup timeout turn_failed & conc
 		} finally {
 			db.close();
 		}
+	});
+});
+
+describe("Bot Board commit 14 — a failed Agent is told as failed", () => {
+	it("a turn cut off by a restart is told once", async () => {
+		const ctx = await makePhase3Env({ mode: "propose-only" });
+		const now = Date.now();
+		const db = openNodeDb(ctx.home.db);
+		try {
+			runInTransaction(db, () => {
+				upsertAgentController(db, {
+					sessionId: "sess-restart",
+					agentId: "agent-restart",
+					pairingGen: PAIRING_GEN,
+					controllerActor: "actor:bot:bot_1",
+					botId: "bot_1",
+					conversationId: "conv-p3",
+					controllerGeneration: 1,
+					botEpoch: 1,
+					trustClass: "owner_trusted",
+					projectId: "proj-1",
+					execFloor: "propose-only",
+					allowedTools: ["read"],
+					allowedMemoryScopes: [],
+					maxTurns: null,
+				});
+				insertCloudAgentOp(db, {
+					opId: "op-restart-1",
+					pairingGen: PAIRING_GEN,
+					op: "agent.send",
+					runEpoch: 1,
+					taskId: "task-restart-1",
+					payloadDigest: "digest-restart",
+					expiresAt: now + 60_000,
+					botEpoch: 1,
+					status: "dispatched",
+					agentId: "agent-restart",
+					sessionId: "sess-restart",
+					controllerGeneration: 1,
+					immutableCommandJson: JSON.stringify({ message: "CUT_OFF" }),
+				});
+			});
+		} finally {
+			db.close();
+		}
+
+		// A killed daemon leaves the op `dispatched`; the next start must settle it and tell the Bot.
+		const restarted = ctx.env.restart();
+		restarted.failCutOffCloudTurns();
+		const events: Record<string, unknown>[] = [];
+		restarted.setCloudTransport((frame) => {
+			events.push(frame);
+			return true;
+		});
+		restarted.setCloudControlReady(true, true);
+		await until(
+			() => events.some((e) => e.type === "cloud_agent.event" && e.eventType === "turn_failed"),
+			5_000,
+			"turn_failed after restart",
+		);
+		const failed = events.filter((e) => e.type === "cloud_agent.event" && e.eventType === "turn_failed");
+		expect(failed).toHaveLength(1);
+		expect(failed[0]).toMatchObject({
+			sessionId: "sess-restart",
+			controllerGen: 1,
+			eventType: "turn_failed",
+			agentId: "agent-restart",
+			reason: "The machine restarted.",
+			opId: "op-restart-1",
+		});
+		const check = openNodeDb(ctx.home.db);
+		try {
+			const op = readCloudAgentOp(check, "op-restart-1");
+			expect(op?.status).toBe("settled");
+			expect(JSON.parse(op?.response_json ?? "{}")).toMatchObject({ outcome: "unknown" });
+		} finally {
+			check.close();
+		}
+
+		// A second start finds nothing dispatched and adds no second event.
+		const again = ctx.env.restart();
+		again.failCutOffCloudTurns();
+		const againEvents: Record<string, unknown>[] = [];
+		again.setCloudTransport((frame) => {
+			againEvents.push(frame);
+			return true;
+		});
+		again.setCloudControlReady(true, true);
+		// The unacked first event is resent with the same eventSeq; no second one is made.
+		for (const frame of againEvents.filter((e) => e.type === "cloud_agent.event" && e.eventType === "turn_failed")) {
+			expect(frame.eventSeq).toBe(1);
+		}
+		const check2 = openNodeDb(ctx.home.db);
+		try {
+			const rows = check2
+				.prepare("SELECT payload_json FROM source_transitions WHERE payload_json LIKE '%turn_failed%'")
+				.all() as Array<{ payload_json: string }>;
+			expect(rows).toHaveLength(1);
+		} finally {
+			check2.close();
+		}
+	});
+
+	it("old and taken over turns are settled without an event", async () => {
+		const ctx = await makePhase3Env({ mode: "propose-only" });
+		const now = Date.now();
+		const db = openNodeDb(ctx.home.db);
+		const seedController = (
+			sessionId: string,
+			agentId: string,
+			bot: boolean,
+			generation: number,
+		) => {
+			upsertAgentController(db, {
+				sessionId,
+				agentId,
+				pairingGen: PAIRING_GEN,
+				controllerActor: bot ? "actor:bot:bot_1" : "actor:human:owner",
+				botId: bot ? "bot_1" : null,
+				conversationId: bot ? "conv-p3" : null,
+				controllerGeneration: generation,
+				botEpoch: bot ? 1 : null,
+				trustClass: "owner_trusted",
+				projectId: "proj-1",
+				execFloor: "propose-only",
+				allowedTools: ["read"],
+				allowedMemoryScopes: [],
+				maxTurns: null,
+			});
+		};
+		const seedDispatched = (
+			opId: string,
+			sessionId: string,
+			agentId: string,
+			generation: number,
+			createdAt?: number,
+		) => {
+			insertCloudAgentOp(db, {
+				opId,
+				pairingGen: PAIRING_GEN,
+				op: "agent.send",
+				runEpoch: 1,
+				taskId: `task-${opId}`,
+				payloadDigest: `digest-${opId}`,
+				expiresAt: now + 60_000,
+				botEpoch: 1,
+				status: "dispatched",
+				agentId,
+				sessionId,
+				controllerGeneration: generation,
+				immutableCommandJson: JSON.stringify({ message: "CUT_OFF" }),
+			});
+			if (createdAt !== undefined) {
+				db.prepare("UPDATE cloud_agent_ops SET created_at = ? WHERE op_id = ?").run(createdAt, opId);
+			}
+		};
+		try {
+			runInTransaction(db, () => {
+				// Old generation: the controller already moved on.
+				seedController("sess-old-gen", "agent-old-gen", true, 2);
+				seedDispatched("op-old-gen", "sess-old-gen", "agent-old-gen", 1);
+				// Taken over: the controller is the owner now.
+				seedController("sess-taken", "agent-taken", false, 2);
+				seedDispatched("op-taken", "sess-taken", "agent-taken", 2);
+				// Older than one day: an old leftover must not wake the Bot for a paid turn.
+				seedController("sess-ancient", "agent-ancient", true, 1);
+				seedDispatched("op-ancient", "sess-ancient", "agent-ancient", 1, now - 2 * 86_400_000);
+				// No controller at all.
+				seedDispatched("op-orphan", "sess-orphan", "agent-orphan", 1);
+			});
+		} finally {
+			db.close();
+		}
+
+		const restarted = ctx.env.restart();
+		restarted.failCutOffCloudTurns();
+		const events: Record<string, unknown>[] = [];
+		restarted.setCloudTransport((frame) => {
+			events.push(frame);
+			return true;
+		});
+		restarted.setCloudControlReady(true, true);
+		expect(events.filter((e) => e.type === "cloud_agent.event")).toHaveLength(0);
+		const check = openNodeDb(ctx.home.db);
+		try {
+			for (const opId of ["op-old-gen", "op-taken", "op-ancient", "op-orphan"]) {
+				const op = readCloudAgentOp(check, opId);
+				expect(op?.status).toBe("settled");
+				expect(JSON.parse(op?.response_json ?? "{}")).toMatchObject({ outcome: "unknown" });
+			}
+			const rows = check
+				.prepare("SELECT payload_json FROM source_transitions WHERE payload_json LIKE '%turn_failed%'")
+				.all() as Array<{ payload_json: string }>;
+			expect(rows).toHaveLength(0);
+		} finally {
+			check.close();
+		}
+	});
+
+	it("a take over settles a dispatched turn without an event", async () => {
+		const ctx = await makePhase3Env({ mode: "propose-only" });
+		const { agent } = await ctx.client.request<{ agent: AgentInfo }>("agent.spawn", {
+			profile: { kind: "coding", cwd: ctx.ws.dir },
+		});
+		expect((await cloudAssign(ctx, agent, { botId: "bot_1" })).ok).toBe(true);
+		const sendReq = makeCloudRequest({
+			op: "agent.send",
+			authority: authorityFor({
+				admissionId: "adm-takeover-1",
+				actor: { kind: "bot", id: "bot_1" },
+				controller: { actor: { kind: "bot", id: "bot_1" }, conversationId: "conv-p3", controllerGeneration: 1, botEpoch: 1 },
+			}),
+			params: { sessionId: agent.sessionId, agentId: agent.agentId, message: "STAY_RUNNING" },
+			taskId: "task-takeover-1",
+		});
+		expect((await ctx.env.daemon.handleCloudAgentRequest(sendReq)).ok).toBe(true);
+		const opId = sendReq.opId as string;
+		await until(() => readPromptLog(ctx.promptLog).some((e) => e.message === "STAY_RUNNING"), 10_000, "turn dispatched");
+		const takeOver = await ctx.client.request<AgentTakeOverResult>("agent.take_over", { agentId: agent.agentId });
+		expect(takeOver.controllerGeneration).toBe(2);
+		const db = openNodeDb(ctx.home.db);
+		try {
+			const op = readCloudAgentOp(db, opId);
+			expect(op?.status).toBe("settled");
+		} finally {
+			db.close();
+		}
+		await new Promise((r) => setTimeout(r, 200));
+		expect(
+			ctx.events.filter((e) => e.type === "cloud_agent.event" && e.eventType === "turn_failed" && e.opId === opId),
+		).toHaveLength(0);
+	});
+
+	it("a turn that ends on a provider error reaches the Bot as failed, with its reason, and its cost is counted once", async () => {
+		const ctx = await makePhase3Env({ mode: "propose-only" });
+		const { agent } = await ctx.client.request<{ agent: AgentInfo }>("agent.spawn", {
+			profile: { kind: "coding", cwd: ctx.ws.dir },
+		});
+		expect((await cloudAssign(ctx, agent, { botId: "bot_1" })).ok).toBe(true);
+		const req = makeCloudRequest({
+			op: "agent.send",
+			authority: authorityFor({
+				admissionId: "adm-provider-error-1",
+				actor: { kind: "bot", id: "bot_1" },
+				controller: { actor: { kind: "bot", id: "bot_1" }, conversationId: "conv-p3", controllerGeneration: 1, botEpoch: 1 },
+			}),
+			params: { sessionId: agent.sessionId, agentId: agent.agentId, message: "TURN_ERROR_USAGE 320 0.004 401 invalid api key" },
+			taskId: "task-provider-error-1",
+		});
+		expect((await ctx.env.daemon.handleCloudAgentRequest(req)).ok).toBe(true);
+		const opId = req.opId as string;
+		await until(
+			() => ctx.events.some((e) => e.type === "cloud_agent.event" && e.eventType === "turn_failed" && e.opId === opId),
+			10_000,
+			"turn_failed for a provider error",
+		);
+		await new Promise((r) => setTimeout(r, 200));
+		const terminal = ctx.events.filter(
+			(e) =>
+				e.type === "cloud_agent.event" &&
+				e.opId === opId &&
+				(e.eventType === "turn_failed" || e.eventType === "turn_settled"),
+		);
+		expect(terminal).toHaveLength(1);
+		expect(terminal[0]).toMatchObject({
+			eventType: "turn_failed",
+			agentId: agent.agentId,
+			reason: "The model provider refused the request: the key is not valid.",
+			usage: { tokens: 320, usdMicros: 4000 },
+		});
+		const db = openNodeDb(ctx.home.db);
+		try {
+			const op = readCloudAgentOp(db, opId);
+			expect(op?.status).toBe("settled");
+			expect(JSON.parse(op?.response_json ?? "{}")).toMatchObject({
+				outcome: "error",
+				reason: "The model provider refused the request: the key is not valid.",
+			});
+		} finally {
+			db.close();
+		}
+	});
+
+	it("a process that loses the socket leaves a dispatched op alone", async () => {
+		const home = tempHome();
+		const ws = tempWorkspace();
+		cleanups.push(home.cleanup, ws.cleanup);
+		ensureDirs(home);
+		saveConfig(home, { version: 1, roots: [ws.dir] });
+		const now = Date.now();
+		const db = openNodeDb(home.db);
+		try {
+			runInTransaction(db, () => {
+				upsertAgentController(db, {
+					sessionId: "sess-loser",
+					agentId: "agent-loser",
+					pairingGen: PAIRING_GEN,
+					controllerActor: "actor:bot:bot_1",
+					botId: "bot_1",
+					conversationId: "conv-p3",
+					controllerGeneration: 1,
+					botEpoch: 1,
+					trustClass: "owner_trusted",
+					projectId: "proj-1",
+					execFloor: "propose-only",
+					allowedTools: ["read"],
+					allowedMemoryScopes: [],
+					maxTurns: null,
+				});
+				insertCloudAgentOp(db, {
+					opId: "op-loser",
+					pairingGen: PAIRING_GEN,
+					op: "agent.send",
+					runEpoch: 1,
+					taskId: "task-loser",
+					payloadDigest: "digest-loser",
+					expiresAt: now + 60_000,
+					botEpoch: 1,
+					status: "dispatched",
+					agentId: "agent-loser",
+					sessionId: "sess-loser",
+					controllerGeneration: 1,
+					immutableCommandJson: JSON.stringify({ message: "RUNNING" }),
+				});
+			});
+		} finally {
+			db.close();
+		}
+		const server = createNetServer();
+		await new Promise<void>((resolve, reject) => {
+			server.once("error", reject);
+			server.listen(home.socket, resolve);
+		});
+		cleanups.push(() => {
+			server.close();
+		});
+		const running = await runDaemon(home, {
+			daemonOptions: { agentOptions: { workerPath: join(process.cwd(), "tests", "fixtures", "mock-agent-host.mjs") } },
+		});
+		expect(running).toBeUndefined();
+		const check = openNodeDb(home.db);
+		try {
+			const op = readCloudAgentOp(check, "op-loser");
+			expect(op?.status).toBe("dispatched");
+			const rows = check
+				.prepare("SELECT payload_json FROM source_transitions WHERE payload_json LIKE '%turn_failed%'")
+				.all() as Array<{ payload_json: string }>;
+			expect(rows).toHaveLength(0);
+		} finally {
+			check.close();
+		}
+	});
+
+	it("a database that cannot be opened is logged and the daemon still starts", async () => {
+		const home = tempHome();
+		const ws = tempWorkspace();
+		cleanups.push(home.cleanup, ws.cleanup);
+		ensureDirs(home);
+		saveConfig(home, { version: 1, roots: [ws.dir] });
+		writeFileSync(home.db, "not a sqlite database");
+		const logs: string[] = [];
+		const daemon = new Daemon({
+			paths: home,
+			account: { home: ws.dir, user: "tester", shell: "/bin/sh" },
+			log: (line) => logs.push(line),
+		});
+		cleanups.push(() => void daemon.shutdown());
+		daemon.failCutOffCloudTurns();
+		expect(logs.some((line) => line.includes("failed to settle cut-off cloud turns"))).toBe(true);
 	});
 });

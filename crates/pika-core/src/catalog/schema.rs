@@ -63,6 +63,9 @@ pub const SETTING_MIGRATION_CLOUD_SEAL_BARRIER_EXPIRY: &str =
 /// Set once `waits`, `cloud_agent_inbox`, and `bot_schedule_claims` have `last_attempt_at`.
 pub const SETTING_MIGRATION_DELIVERY_LAST_ATTEMPT_AT: &str =
     "migration:delivery_last_attempt_at";
+/// Set once `cloud_agent_inbox` has `event_type` and `agent_id`.
+pub const SETTING_MIGRATION_CLOUD_AGENT_INBOX_EVENT_COLS: &str =
+    "migration:cloud_agent_inbox_event_cols";
 /// Set once `owner_tokens.scope` exists (`NULL` is a full token, `'phone'` a phone token).
 pub const SETTING_OWNER_TOKENS_SCOPE_ADDED: &str = "migration:owner_tokens_scope";
 /// Set once `relay_cloud_deliveries.conv_id` exists.
@@ -220,6 +223,31 @@ pub fn init_schema(tx: &mut dyn MetaTx) -> Result<()> {
              WHERE status = 'dispatched';",
         )?;
         set_u64_setting(tx, SETTING_MIGRATION_DELIVERY_LAST_ATTEMPT_AT, 1)?;
+    }
+
+    // Ensure `event_type` and `agent_id` exist on `cloud_agent_inbox` for existing 0.12.0 DBs.
+    if get_u64_setting(tx, SETTING_MIGRATION_CLOUD_AGENT_INBOX_EVENT_COLS)?.is_none() {
+        let table_ddl: String = tx
+            .query_scalar(
+                "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'cloud_agent_inbox'",
+                &[],
+            )?
+            .unwrap_or_default();
+        for (column, ddl) in [
+            (
+                "event_type",
+                "ALTER TABLE cloud_agent_inbox ADD COLUMN event_type TEXT;",
+            ),
+            (
+                "agent_id",
+                "ALTER TABLE cloud_agent_inbox ADD COLUMN agent_id TEXT;",
+            ),
+        ] {
+            if !table_ddl.is_empty() && !ddl_has_column(&table_ddl, column) {
+                tx.execute_batch(ddl)?;
+            }
+        }
+        set_u64_setting(tx, SETTING_MIGRATION_CLOUD_AGENT_INBOX_EVENT_COLS, 1)?;
     }
 
     // Ensure `attention_items` v2 columns & monotonic `attention_seq` exist on both fresh and

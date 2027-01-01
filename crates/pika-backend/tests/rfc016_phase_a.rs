@@ -4640,6 +4640,8 @@ fn dropped_abort_release_barrier_self_heals_via_repair_alarm_and_resumes_callbac
                     human_hinted: false,
                     handed_off: false,
                     summary: Some("resumed callback".into()),
+                    event_type: None,
+                    agent_id: None,
                     usage: None,
                 },
                 clock.now_ms(),

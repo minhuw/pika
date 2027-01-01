@@ -193,6 +193,8 @@ mod tests {
             human_hinted: false,
             handed_off: false,
             summary: Some("what the agent did".into()),
+            event_type: None,
+            agent_id: None,
             usage: None,
         }
     }

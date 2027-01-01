@@ -3789,6 +3789,8 @@ sql_table_row! {
         pub created_at: i64,
         pub updated_at: i64,
         pub last_attempt_at: Option<i64>,
+        pub event_type: Option<String>,
+        pub agent_id: Option<String>,
     }
 }
 
@@ -4011,6 +4013,8 @@ pub struct IngestCloudAgentEventParams {
     pub human_hinted: bool,
     pub handed_off: bool,
     pub summary: Option<String>,
+    pub event_type: Option<String>,
+    pub agent_id: Option<String>,
     pub usage: Option<CloudAgentEventUsageInput>,
 }
 
@@ -4316,6 +4320,18 @@ pub fn ingest_cloud_agent_event_tx(
         created_at: now_ms,
         updated_at: now_ms,
         last_attempt_at: None,
+        event_type: params
+            .event_type
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
+        agent_id: params
+            .agent_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
     };
     row.insert(tx)?;
 

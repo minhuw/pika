@@ -993,7 +993,10 @@ async fn ws_cloud_agent_event_three_sinks_ack_watermark_stale_epoch_and_wake_adm
     assert_eq!(admit_body["handedOff"], false);
     assert_eq!(admit_body["botEpoch"], 2);
     assert_eq!(admit_body["hops"], 2);
-    assert_eq!(admit_body["content"], "Fixed lint after owner hint");
+    assert_eq!(
+        admit_body["content"],
+        format!("agent:{node_id} finished after a hint of the owner.\nFixed lint after owner hint")
+    );
     assert!(admit_body["toolEffects"].is_object());
 
     // Transient retry keeps wake pending; Delivered settles wake cleanly.
@@ -1532,7 +1535,10 @@ async fn late_cloud_agent_spawn_res_commits_binding_wakes_conv_and_blocks_cross_
     };
     assert_eq!(wake_conv_id, conv_id);
     assert_eq!(wake_body["kind"], "agent_event");
-    assert_eq!(wake_body["content"], "Late spawn turn completed");
+    assert_eq!(
+        wake_body["content"],
+        format!("agent:{node_good} finished.\nLate spawn turn completed")
+    );
 
     // 4. End-to-end WS path: late `cloud_agent.res` arriving on `on_ws_message` also commits!
     let spawn_req_2 = parse_cloud_agent_dispatch_request_from_conv_body(
@@ -2040,4 +2046,93 @@ async fn owner_assign_never_picks_an_archived_home_chat() {
     let new_home = create_and_activate_conv(&h, home_req);
     assert_ne!(new_home, old_home);
     assert_eq!(assigned_conv(&h), new_home);
+}
+
+#[tokio::test]
+async fn a_failed_turn_is_told_with_agent_and_reason() {
+    let mut h = setup_harness();
+    let (node_id, node_tok) = h.create_node("fail-node", true, None).await;
+    let (cid, _) = connect_v1_node(&mut h, &node_tok, 2).await;
+    let bot_id = create_bot(&mut h, "Fail Bot", "proposer", vec!["proj_1"]).await;
+    let conv_id = create_and_activate_conv(
+        &h,
+        CloudConvCreateRpcReq {
+            uid: "default".to_owned(),
+            project_id: Some("proj_1".to_owned()),
+            owner_kind: Some(CloudOwnerKind::BotPersistent),
+            bot_id: Some(bot_id.clone()),
+            trust_class: Some(CloudTrustClass::OwnerTrusted),
+            ..Default::default()
+        },
+    );
+    let bot_epoch = h
+        .meta
+        .read(|r| catalog::get_bot_by_id(r, &bot_id))
+        .unwrap()
+        .unwrap()
+        .bot_epoch;
+    h.meta
+        .tx(|tx| {
+            catalog::record_cloud_agent_turn_binding_tx(
+                tx,
+                &catalog::CloudAgentTurnBindingRow {
+                    node_id: node_id.clone(),
+                    session_id: "sess_fail".to_owned(),
+                    controller_gen: 1,
+                    issuing_admission_id: "adm_fail_src".to_owned(),
+                    conversation_id: conv_id.clone(),
+                    bot_id: Some(bot_id.clone()),
+                    bot_epoch: Some(bot_epoch),
+                    trigger_kind: "owner_chat".to_owned(),
+                    trust_class: "owner_trusted".to_owned(),
+                    project_id: Some("proj_1".to_owned()),
+                    target_doc_id: None,
+                    target_room: None,
+                    parent_hops: 0,
+                    allowed_memory_scopes_json: "[]".to_owned(),
+                    created_at: h.clock.now_ms(),
+                    updated_at: h.clock.now_ms(),
+                },
+            )
+        })
+        .unwrap();
+    let acks = h.send_ws(
+        &cid,
+        json!({
+            "type": "cloud_agent.event",
+            "sessionId": "sess_fail",
+            "controllerGen": 1,
+            "eventSeq": 1,
+            "eventType": "turn_failed",
+            "agentId": "agent_fail_1",
+            "reason": "Model quota exceeded",
+            "botEpoch": bot_epoch,
+        }),
+    );
+    assert_eq!(acks.len(), 1);
+    assert_eq!(acks[0]["type"], "cloud_agent.event_ack");
+    let row = h
+        .meta
+        .read(|r| catalog::get_cloud_agent_inbox_row(r, &node_id, "sess_fail", 1, 1))
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.summary.as_deref(), Some("Model quota exceeded"));
+    assert_eq!(row.event_type.as_deref(), Some("turn_failed"));
+    assert_eq!(row.agent_id.as_deref(), Some("agent_fail_1"));
+    let pending = h
+        .meta
+        .read(|r| catalog::list_pending_cloud_agent_wakes(r, h.clock.now_ms(), 10))
+        .unwrap();
+    assert_eq!(pending.len(), 1);
+    let prep = h
+        .meta
+        .read(|r| prepare_cloud_agent_wake_admit_body(r, &pending[0]))
+        .unwrap();
+    let CloudAgentWakePrep::Ready { body, .. } = prep else {
+        panic!("expected Ready wake prep");
+    };
+    assert_eq!(
+        body["content"],
+        format!("agent:{node_id}/agent_fail_1 failed.\nModel quota exceeded")
+    );
 }

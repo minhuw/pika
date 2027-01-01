@@ -1423,6 +1423,8 @@ fn cloud_agent_turn_bindings_and_three_sink_inbox_invariants() {
                 human_hinted: true,
                 handed_off: false,
                 summary: Some("seq 2 done".into()),
+                event_type: None,
+                agent_id: None,
                 usage: Some(CloudAgentEventUsageInput {
                     turn_uuid: "turn_2".into(),
                     usd_micros: 1500,
@@ -1460,6 +1462,8 @@ fn cloud_agent_turn_bindings_and_three_sink_inbox_invariants() {
                 human_hinted: true,
                 handed_off: false,
                 summary: Some("seq 2 done".into()),
+                event_type: None,
+                agent_id: None,
                 usage: Some(CloudAgentEventUsageInput {
                     turn_uuid: "turn_2".into(),
                     usd_micros: 1500,
@@ -1492,6 +1496,8 @@ fn cloud_agent_turn_bindings_and_three_sink_inbox_invariants() {
                 human_hinted: false,
                 handed_off: false,
                 summary: Some("stale seq 1".into()),
+                event_type: None,
+                agent_id: None,
                 usage: Some(CloudAgentEventUsageInput {
                     turn_uuid: "turn_1".into(),
                     usd_micros: 500,
@@ -1615,6 +1621,8 @@ fn cloud_agent_event_fallback_promotes_pending_binding_and_blocks_cross_node_spo
                 human_hinted: false,
                 handed_off: false,
                 summary: Some("spoofed".into()),
+                event_type: None,
+                agent_id: None,
                 usage: None,
             },
             2_000,
@@ -1641,6 +1649,8 @@ fn cloud_agent_event_fallback_promotes_pending_binding_and_blocks_cross_node_spo
                 human_hinted: false,
                 handed_off: false,
                 summary: Some("done via op fallback".into()),
+                event_type: None,
+                agent_id: None,
                 usage: None,
             },
             2_100,
@@ -1676,6 +1686,8 @@ fn cloud_agent_event_fallback_promotes_pending_binding_and_blocks_cross_node_spo
                 human_hinted: false,
                 handed_off: false,
                 summary: Some("done via admission fallback".into()),
+                event_type: None,
+                agent_id: None,
                 usage: None,
             },
             2_200,
@@ -2111,6 +2123,62 @@ fn migration_adds_last_attempt_at_to_delivery_queues_on_012_schema() {
         )?;
         assert!(indexes.iter().any(|n| n == "idx_bot_schedule_claims_dispatched_last_attempt"));
         assert!(!indexes.iter().any(|n| n == "idx_bot_schedule_claims_dispatched"));
+        init_schema(tx)?;
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
+fn migration_adds_event_type_and_agent_id_to_cloud_agent_inbox_on_012_schema() {
+    let meta = RusqliteMeta::in_memory().unwrap();
+    meta.tx(|tx| {
+        // Released 0.12.0 `cloud_agent_inbox`, before `event_type` and `agent_id`.
+        tx.execute_batch(
+            "CREATE TABLE cloud_agent_inbox (\n\
+                 node_id TEXT NOT NULL,\n\
+                 session_id TEXT NOT NULL,\n\
+                 controller_gen INTEGER NOT NULL,\n\
+                 event_seq INTEGER NOT NULL,\n\
+                 conversation_id TEXT,\n\
+                 bot_id TEXT,\n\
+                 bot_epoch INTEGER,\n\
+                 human_hinted INTEGER NOT NULL DEFAULT 0 CHECK (human_hinted IN (0, 1)),\n\
+                 handed_off INTEGER NOT NULL DEFAULT 0 CHECK (handed_off IN (0, 1)),\n\
+                 summary TEXT,\n\
+                 payload_json TEXT NOT NULL DEFAULT '{}',\n\
+                 catalog_status TEXT NOT NULL DEFAULT 'applied' CHECK (catalog_status IN ('applied', 'skipped')),\n\
+                 wake_status TEXT NOT NULL CHECK (wake_status IN ('pending', 'wake_in_flight', 'delivered', 'skipped', 'dead_letter')),\n\
+                 occurrence_id TEXT,\n\
+                 usage_recorded INTEGER NOT NULL DEFAULT 0 CHECK (usage_recorded IN (0, 1)),\n\
+                 created_at INTEGER NOT NULL,\n\
+                 updated_at INTEGER NOT NULL,\n\
+                 PRIMARY KEY (node_id, session_id, controller_gen, event_seq)\n\
+             ) WITHOUT ROWID;\n\
+             INSERT INTO cloud_agent_inbox (node_id, session_id, controller_gen, event_seq, summary, wake_status, created_at, updated_at) \
+             VALUES ('node_old', 'sess_old', 1, 1, 'old summary', 'delivered', 10, 10);",
+        )?;
+        init_schema(tx)?;
+        let ddl: String = tx
+            .query_scalar(
+                "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'cloud_agent_inbox'",
+                &[],
+            )?
+            .unwrap_or_default();
+        assert!(ddl.contains("event_type"), "cloud_agent_inbox must gain event_type: {ddl}");
+        assert!(ddl.contains("agent_id"), "cloud_agent_inbox must gain agent_id: {ddl}");
+        assert_eq!(
+            get_u64_setting(
+                tx,
+                crate::catalog::schema::SETTING_MIGRATION_CLOUD_AGENT_INBOX_EVENT_COLS
+            )?,
+            Some(1)
+        );
+        let old = get_cloud_agent_inbox_row(tx, "node_old", "sess_old", 1, 1)?
+            .expect("old row survives");
+        assert_eq!(old.summary.as_deref(), Some("old summary"));
+        assert_eq!(old.event_type, None);
+        assert_eq!(old.agent_id, None);
         init_schema(tx)?;
         Ok(())
     })

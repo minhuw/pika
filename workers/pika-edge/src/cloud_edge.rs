@@ -1075,6 +1075,40 @@ pub fn resolve_cloud_agent_wake_trigger_kind(
     }
 }
 
+/// Text of a waking `cloud_agent_inbox` result: who ran, what became of the turn, and the
+/// summary (a failure's reason) on the next line.
+pub fn agent_result_text(row: &CloudAgentInboxRow) -> String {
+    let who = match row
+        .agent_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(agent_id) => format!("agent:{}/{}", row.node_id, agent_id),
+        None => format!("agent:{}", row.node_id),
+    };
+    let outcome = if row.event_type.as_deref() == Some("turn_failed") {
+        "failed."
+    } else if row.handed_off {
+        "was handed off to the owner."
+    } else if row.human_hinted {
+        "finished after a hint of the owner."
+    } else {
+        "finished."
+    };
+    let mut text = format!("{who} {outcome}");
+    if let Some(summary) = row
+        .summary
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        text.push('\n');
+        text.push_str(summary);
+    }
+    text
+}
+
 /// Builds the `ConversationDO POST /__internal/admit` body for a waking `cloud_agent_inbox` row
 /// (`RFC-015` §4.4, `InternalAdmissionInbox.tla`).
 pub fn build_cloud_agent_wake_admit_body(
@@ -1092,18 +1126,7 @@ pub fn build_cloud_agent_wake_admit_body(
     let occ_hash = sha256_hex(occurrence_id.as_bytes());
     let admission_id = format!("adm_ev_{}", &occ_hash[..16]);
     let trigger_kind = resolve_cloud_agent_wake_trigger_kind(binding, conv);
-    let content = row
-        .summary
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(if row.handed_off {
-            "Local agent was handed off to the human owner."
-        } else if row.human_hinted {
-            "Local agent turn completed after an owner hint."
-        } else {
-            "Local agent turn completed."
-        });
+    let content = agent_result_text(row);
     let hops = binding.map_or(0, |b| b.parent_hops.max(0));
 
     let mut body = json!({

@@ -1203,6 +1203,8 @@ CREATE TABLE IF NOT EXISTS cloud_agent_inbox (
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL,
     last_attempt_at INTEGER,
+    event_type TEXT,
+    agent_id TEXT,
     PRIMARY KEY (node_id, session_id, controller_gen, event_seq)
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS idx_cloud_agent_inbox_wake_pending
