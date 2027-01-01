@@ -1,6 +1,7 @@
 /** An open document in a narrow pane beside a chatroom: its bar and its canvas, without a sidebar and without a docked agent. */
 import { FileQuestion } from "lucide-react";
-import { useMemo, useRef } from "react";
+import { useContext, useMemo, useRef } from "react";
+import { DocumentPlacesContext } from "../components/DocumentEmbed";
 import { uiIcon } from "../components/icons";
 import { PaneActions, PaneFrame, type RoomDocumentPaneProps } from "../components/RoomDocumentPane";
 import { useApi } from "../lib/api";
@@ -15,6 +16,8 @@ const nothing = () => {};
 
 export function DocumentBeside({ id, beside, onClose, onOpenFull }: RoomDocumentPaneProps) {
 	const facts = useDocumentFacts(id);
+	// A link opens beside the room as well, as a document in a message does.
+	const places = useContext(DocumentPlacesContext);
 	const ownKeys = useRef<DocumentKeys>({});
 	// There is no docked agent here: to read a document in a room must not dock one elsewhere.
 	const agents = useMemo<DocumentAgents>(() => ({ ...beside.agents, select: nothing, track: nothing }), [beside.agents]);
@@ -29,6 +32,7 @@ export function DocumentBeside({ id, beside, onClose, onOpenFull }: RoomDocument
 			keysRef={beside.keysRef ?? ownKeys}
 			docked={false}
 			onClose={onClose}
+			{...(places ? { onOpenDocument: (next: string) => next !== id && places.open(next) } : {})}
 			besideActions={(close) => <PaneActions onClose={close} onOpenFull={onOpenFull} />}
 		>
 			{({ title, actions, canvas }) => (

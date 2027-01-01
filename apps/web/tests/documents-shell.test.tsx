@@ -1900,15 +1900,18 @@ describe("Comment drafts and receivers", () => {
 		const backend = memory();
 		const keysRef: RefObject<DocumentKeys> = { current: {} };
 		const asked: (SurfaceContextChip | null)[] = [];
-		const rendered = renderWithApi(
-			<Harness backend={backend} keysRef={keysRef} asked={asked} start="doc" targets={[oldTarget]} />,
-			(async () => new Response("{}")) as typeof fetch,
-		);
+		let setTargets!: (targets: readonly DocumentAgentTarget[]) => void;
+		function Updating() {
+			const [targets, set] = useState<readonly DocumentAgentTarget[]>([oldTarget]);
+			setTargets = set;
+			return <Harness backend={backend} keysRef={keysRef} asked={asked} start="doc" targets={targets} />;
+		}
+		renderWithApi(<Updating />, (async () => new Response("{}")) as typeof fetch);
 		await comment("first line", "Send after update.");
 		expect(q<HTMLButtonElement>("[data-send-comments]")!.disabled).toBe(true);
 		expect((await el("[data-update-node-documents='n-old']")).textContent).toContain("Update pika-node on old-box to use documents");
 
-		rendered.rerender(<Harness backend={backend} keysRef={keysRef} asked={asked} start="doc" targets={[updatedTarget]} />);
+		act(() => setTargets([updatedTarget]));
 		await click("[data-comment-receiver]");
 		await click("[data-comment-receiver-option='n-old:nova']");
 		await waitFor(() => expect(q<HTMLButtonElement>("[data-send-comments]")!.disabled).toBe(false));

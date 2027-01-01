@@ -4,6 +4,7 @@ import { ChevronLeft } from "lucide-react";
 import { type MutableRefObject, type ReactNode, useState } from "react";
 import { uiIcon } from "../components/icons";
 import { Button } from "../components/ui/button";
+import { SegmentedControl } from "../components/ui/segmented-control";
 import { usePhoneViewport } from "../lib/phone";
 import { WorkspaceTopStrip } from "../nodes/chrome/Chrome";
 import type { SidebarColumnState } from "../nodes/chrome/SidebarColumn";
@@ -12,7 +13,10 @@ import { WorkspaceFrame } from "../pages/workspace/WorkspaceCanvas";
 import { useCompanionOpen, useWorkspaceShellSelector } from "../pages/workspace/WorkspaceContext";
 import { DocumentAccessHint, NodeUpdateHint } from "./DocumentAccessHint";
 import { DocumentsList } from "./DocumentsList";
+import { FolderTree } from "./FolderTree";
+import { GraphView } from "./GraphView";
 import type { DocumentAgents, DocumentKeys, DocumentMachines, MissingDocumentAccess, NodeUpdateRequired } from "./host";
+import { type DocumentFilter, useFolders } from "./library";
 import { type DocumentRegions, OpenDocument } from "./OpenDocument";
 import { MODE_LOADERS, type ModeLoaders } from "./registry";
 
@@ -89,6 +93,11 @@ export function DocumentsWorkspace({
 	const layout = useWorkspaceShellSelector((state) => state.layout);
 	const phone = usePhoneViewport();
 
+	/** Kept while a document is open: going back shows the same. */
+	const [view, setView] = useState<"list" | "graph">("list");
+	const [filter, setFilter] = useState<DocumentFilter>({});
+	// A server that knows folders knows links, too.
+	const folders = useFolders(client);
 	const [lastOpen, setLastOpen] = useState(documentId);
 	if (documentId && documentId !== lastOpen) setLastOpen(documentId);
 
@@ -158,14 +167,55 @@ export function DocumentsWorkspace({
 	};
 
 	if (!documentId) {
+		const isGraph = view === "graph" && folders !== undefined && !trash;
 		return frame({
 			title: <h1 className="truncate text-ui font-medium text-ink">Documents</h1>,
-			canvas: (
+			// A library without folders has nothing to lead through.
+			...(folders && !trash && (folders.length > 0 || filter.folder !== undefined)
+				? {
+						sidebar: (
+							<FolderTree
+								client={client}
+								folders={folders}
+								folder={filter.folder}
+								onFolder={(folder) => {
+									const { folder: _, ...rest } = filter;
+									setFilter(folder === undefined ? rest : { ...rest, folder });
+									// There the sidebar lies over the documents.
+									if (phone) column.onOpenChange(false);
+								}}
+							/>
+						),
+					}
+				: {}),
+			...(folders && !trash
+				? {
+						actions: (
+							<SegmentedControl
+								label="View of the documents"
+								size="sm"
+								variant="quiet"
+								value={view}
+								onChange={setView}
+								options={[
+									["list", "List"],
+									["graph", "Graph"],
+								]}
+								data-documents-view={view}
+							/>
+						),
+					}
+				: {}),
+			canvas: isGraph ? (
+				<GraphView client={client} filter={filter} onFilter={setFilter} onOpen={onOpenDocument} />
+			) : (
 				<DocumentsList
 					key={trash ? "trash" : "list"}
 					client={client}
 					loaders={loaders}
 					onOpen={onOpenDocument}
+					filter={filter}
+					onFilter={setFilter}
 					{...(lastOpen ? { cameFrom: lastOpen } : {})}
 					{...(trash ? { startInTrash: true } : {})}
 					{...(onLeaveTrash ? { onLeaveTrash } : {})}
@@ -183,6 +233,11 @@ export function DocumentsWorkspace({
 			keysRef={keysRef}
 			docked={dock !== undefined}
 			onClose={() => onOpenDocument(undefined)}
+			onOpenDocument={onOpenDocument}
+			onShowTag={(tag) => {
+				setFilter({ tag });
+				onOpenDocument(undefined);
+			}}
 		>
 			{frame}
 		</OpenDocument>

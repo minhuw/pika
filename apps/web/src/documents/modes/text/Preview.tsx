@@ -5,12 +5,15 @@ import { useEffect, useRef } from "react";
 import type { ModeProps } from "../../mode";
 import { RichBinding } from "./binding";
 import { codePlugin } from "./decorations";
+import { holdWikilink, pressLink, writeResolved } from "./links";
 import { nodeViews } from "./nodeViews";
 import { viewStore } from "./state";
 
-export function Preview({ session }: ModeProps) {
+export function Preview({ session, shell }: ModeProps) {
 	const scroller = useRef<HTMLDivElement>(null);
 	const place = useRef<HTMLDivElement>(null);
+	const shellRef = useRef(shell);
+	shellRef.current = shell;
 	useEffect(() => {
 		if (!place.current) return;
 		const store = viewStore(session);
@@ -23,16 +26,25 @@ export function Preview({ session }: ModeProps) {
 			dispatchTransaction: (tr) => binding.dispatch(view, tr),
 			// A click shows the same place in the source.
 			handleClick(_view, pos, event) {
-				const link = event.target instanceof Element ? event.target.closest("a[href]")?.getAttribute("href") : null;
+				const at = event.target instanceof Element ? event.target : null;
+				if (shellRef.current.links && at?.closest("a[data-document], [data-wikilink]")) return true;
+				const link = at?.closest("a[href]")?.getAttribute("href");
 				if (link && /^(?:https?|mailto):/i.test(link)) window.open(link, "_blank", "noopener,noreferrer");
 				else store.getState().goTo?.(binding.rich.toSource(pos, 1));
 				return true;
 			},
 		});
-		view.dom.addEventListener(
-			"click",
-			(event) => event.target instanceof Element && event.target.closest("a[href]") && event.preventDefault(),
-		);
+		const press = (event: MouseEvent) =>
+			pressLink(view, event, shellRef.current.links, (pos, node) => {
+				const find = holdWikilink(session.doc, binding.toSource(pos, 1));
+				const dom = view.nodeDOM(pos) as Element;
+				shellRef.current.links?.follow(node.attrs.target, dom.getBoundingClientRect(), (found) => {
+					const held = find();
+					if (held && !view.isDestroyed && !shellRef.current.readOnly) writeResolved(session, held, found);
+				});
+			});
+		view.dom.addEventListener("click", press);
+		view.dom.addEventListener("auxclick", press);
 		const detach = binding.attach(view);
 		let top = store.getState().top;
 		const follow = () => {

@@ -46,7 +46,7 @@ Infrastructure primitives below the 7 user-facing nouns (never top-level domain 
 | --- | --- | --- |
 | **`Node`** | `node:<nodeId>` | Physical machine running `pika-node` (`$PIKA_NODE_HOME`). |
 | **`Repo`** | `repo:<normalized-url>` | Canonical cross-machine Git identity produced by one shared normalizer in `@pika/protocol`. |
-| **`Folder`** | `local:<nodeId>:<sha256_16(canonicalRootPath)>` | Non-Git local root identity on a specific `Node`. |
+| **`Folder`** | `local:<nodeId>:<sha256_16(canonicalRootPath)>` | Non-Git local root identity on a specific `Node`. Not the document folder of a Cloud `Document`, which is only a path in the owner's library ([DOCUMENTS.md](./DOCUMENTS.md) §4). |
 | **`Directory`** | Canonical POSIX absolute path on a `Node` | Concrete local checkout or folder path. |
 | **`Worktree`** | `<git-common-dir>/pika/worktrees/<purpose>/<id>` | Isolated Git working copy subordinate to an `Agent` or local review copy. |
 
@@ -112,6 +112,7 @@ Infrastructure primitives below the 7 user-facing nouns (never top-level domain 
 | `Room` logical membership (`Human`, `Bot`, `Agent`), history, & cloud delivery outbox (decoupled from physical checkout keys) | `PikaDO` (`relay_rooms`, `relay_room_members`, `relay_room_messages`, `relay_cloud_deliveries`) | Connected client/node caches |
 | Transcript archive & full-text trajectory search | R2 (`.pjl` / `.pdx` / `.pix`) + `PikaDO` derived archive index | Local Pi JSONL source on `pika-node` prior to ingest |
 | Cloud `Document` content, comments, proposals, versions, batch deliveries | `DocumentDO` (`workers/pika-docs`) + R2 `DOCUMENT_ASSETS` | `LibraryDO` owner summary index; browser `@pika/outbox` (`doc:...`) unsent drafts |
+| Cloud document folder; index of links, tags, & past titles of Cloud `Document`s | `LibraryDO` (`workers/pika-docs`): folder in a column of its own, never in the document's summary; links & tags as pushed by `DocumentDO` from live content, resolved by title when asked | Graph, backlinks, & folder views in clients (bounded, `truncated` / `backfillPending`) |
 | Local `Document` content & Git history | Local `Node` filesystem / Git checkout | Isolated review worktree under `<git-common-dir>/pika/worktrees/review/<id>` |
 | Local review drafts & unsent edits/remarks | Browser `@pika/outbox` (`doc:...` / `file:...`; [outbox/contract.md](./outbox/contract.md)) | None (client-only until committed or explicitly sent) |
 | Curated memory (`user`, `project:<id>`, `bot:<botId>`, `room:<room>`) | `PikaDO` `memory_notes` + `memory_revisions` | Session-start prompt injection; never mirrored to local `MEMORY.md` |

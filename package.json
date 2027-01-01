@@ -15,7 +15,7 @@
 		"test:gates": "vitest run tests/collection-manifest.test.ts tests/agent-modules-headless.test.ts tests/design-system-gate.test.ts tests/bump-version.test.ts",
 		"test:protocol": "pnpm --filter @pika/protocol test",
 		"test:outbox": "pnpm --filter @pika/outbox test",
-		"test:documents": "pnpm --filter @pika/documents --filter @pika/docs-script --filter @pika/docs-worker --filter @pika/docs-slides --filter @pika/docs-diagram --filter @pika/raster-worker test",
+		"test:documents": "pnpm --filter @pika/documents --filter @pika/docs-script --filter @pika/docs-worker --filter @pika/docs-slides --filter @pika/docs-diagram --filter @pika/docs-canvas --filter @pika/raster-worker test",
 		"test:agent-modules": "pnpm --filter @pika/agent-modules test",
 		"test:node": "pnpm --filter @pika/node test",
 		"test:web": "pnpm --filter @pika/web test",

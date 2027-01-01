@@ -1,10 +1,13 @@
-import { File, Hash, MessageSquare, MessagesSquare, Pin, Search } from "lucide-react";
+import type { DocumentSummary } from "@pika/documents";
+import { File, FileQuestion, Hash, MessageSquare, MessagesSquare, Pin, Search } from "lucide-react";
 import { useDeferredValue, useMemo, useRef, useState } from "react";
 import { uiIcon } from "../components/icons";
 import { cn } from "../components/ui";
 import { Combobox, ComboboxGroup, ComboboxGroupLabel, ComboboxInput, ComboboxItem, ComboboxList } from "../components/ui/combobox";
 import { Dialog, DialogContent } from "../components/ui/dialog";
 import { Tabs, TabsList, TabsTab } from "../components/ui/tabs";
+import { useTitleSearch } from "../documents/titleSearch";
+import { typeInfo } from "../documents/typeInfo";
 import { NodeRequestError } from "./channel";
 import { homePath } from "./client";
 import { sanitize, type TerminalInfo } from "./contract";
@@ -47,22 +50,32 @@ type Listing =
 	| { status: "ready"; root: string; paths: readonly string[]; truncated: boolean }
 	| { status: "failed"; root?: string; message: string };
 
-type QuickOpenScope = "all" | "threads" | "conversations" | "chatrooms" | "files";
+type QuickOpenScope = "all" | "threads" | "conversations" | "chatrooms" | "documents" | "files";
 
 type QuickOpenRow =
 	| { kind: "thread"; item: QuickOpenThreadItem }
 	| { kind: "conversation"; item: QuickOpenConversationItem }
 	| { kind: "chatroom"; item: QuickOpenChatroomItem }
 	| { kind: "open-chatrooms" }
+	| { kind: "document"; item: DocumentSummary }
 	| { kind: "file"; path: string; root: string };
 
+type RowGroup = Exclude<QuickOpenRow["kind"], "open-chatrooms">;
+
 const SHOWN = 50;
+/** Longer than an ordinary answer about documents takes, so that typing does not make the words below the input blink. */
+const SEARCHING_DELAY_MS = 500;
+
+/** `a and b`, or `a, b, and c`. */
+const listed = (words: readonly string[], joint: "and" | "or"): string =>
+	words.length === 2 ? words.join(` ${joint} `) : `${words.slice(0, -1).join(", ")}, ${joint} ${words.at(-1)}`;
 
 function quickOpenRowKey(row: QuickOpenRow): string {
 	if (row.kind === "thread") return `thread:${row.item.key}`;
 	if (row.kind === "conversation") return `conversation:${row.item.key}`;
 	if (row.kind === "chatroom") return `chatroom:${row.item.name}`;
 	if (row.kind === "open-chatrooms") return "action:open-chatrooms";
+	if (row.kind === "document") return `document:${row.item.id}`;
 	return `file:${row.path}`;
 }
 
@@ -70,6 +83,7 @@ function quickOpenRowLabel(row: QuickOpenRow): string {
 	if (row.kind === "file") return row.path;
 	if (row.kind === "chatroom") return `#${row.item.name}`;
 	if (row.kind === "open-chatrooms") return "Open Chatrooms";
+	if (row.kind === "document") return sanitize(row.item.title) || "Untitled";
 	return row.item.label;
 }
 
@@ -99,8 +113,8 @@ function rankByFields<T>(
 
 /**
  * Unified Quick Switcher: fuzzy-searches Agent threads, Conversations, and worktree files in a single
- * keyboard-first dialog. Backed by the shared SWR `FileListCache` so warm openings render at 0ms while
- * revalidating silently.
+ * keyboard-first dialog, and asks the server for Cloud documents, of which there can be thousands. Backed by the
+ * shared SWR `FileListCache` so warm openings render at 0ms while revalidating silently.
  */
 export function QuickOpen({
 	files,
@@ -112,11 +126,13 @@ export function QuickOpen({
 	threads = [],
 	conversations = [],
 	chatrooms = [],
+	searchDocuments,
 	onPick,
 	onPickThread,
 	onPickConversation,
 	onPickChatroom,
 	onOpenChatrooms,
+	onPickDocument,
 	onClose,
 }: {
 	files?: NodeFiles;
@@ -135,15 +151,19 @@ export function QuickOpen({
 	conversations?: readonly QuickOpenConversationItem[];
 	/** Relay chatrooms across workspaces, projects, and custom rooms. */
 	chatrooms?: readonly QuickOpenChatroomItem[];
+	/** Cloud documents by title, those changed last first. Keep it the same between renders: another one asks again. */
+	searchDocuments?: (query: string) => Promise<readonly DocumentSummary[]>;
 	onPick?: (path: string) => void;
 	onPickThread?: (key: string) => void;
 	onPickConversation?: (key: string) => void;
 	onPickChatroom?: (roomName: string) => void;
 	onOpenChatrooms?: () => void;
+	onPickDocument?: (id: string) => void;
 	onClose: () => void;
 }) {
 	const hasFiles = Boolean(files && onPick);
 	const hasChatrooms = Boolean(onPickChatroom || onOpenChatrooms);
+	const hasDocuments = Boolean(searchDocuments && onPickDocument);
 
 	// Listed once per opening: the pane's later status changes do not list again.
 	const [initialTarget] = useState(() => ({ place, terminal, roots }));
@@ -190,9 +210,10 @@ export function QuickOpen({
 			{ id: "conversations", label: "Conversations" },
 		];
 		if (hasChatrooms) tabs.push({ id: "chatrooms", label: "Chatrooms" });
+		if (hasDocuments) tabs.push({ id: "documents", label: "Documents" });
 		if (hasFiles) tabs.push({ id: "files", label: "Files" });
 		return tabs;
-	}, [hasChatrooms, hasFiles]);
+	}, [hasChatrooms, hasDocuments, hasFiles]);
 
 	const effectiveScope: QuickOpenScope = availableScopes.some((tab) => tab.id === scope) ? scope : "all";
 
@@ -242,6 +263,20 @@ export function QuickOpen({
 		return fuzzyScore(deferredQuery.trim(), "Open Chatrooms relay rooms direct messages") !== undefined;
 	}, [onOpenChatrooms, effectiveScope, hasQuery, deferredQuery]);
 
+	const asksDocuments = hasDocuments && (effectiveScope === "all" || effectiveScope === "documents");
+	const documents = useTitleSearch(searchDocuments, asksDocuments ? query.trim() : undefined);
+	const matchedDocuments = useMemo(
+		() => documents.items.slice(0, effectiveScope === "documents" ? SHOWN : hasQuery ? 8 : 4),
+		[documents.items, effectiveScope, hasQuery],
+	);
+	// The highlight is a position in the list. Once somebody has moved to a row that an answer would push down, what was above it stays,
+	// and the answer goes below: otherwise Enter opens another thing than the one they chose.
+	const [held, setHeld] = useState<readonly DocumentSummary[]>();
+	const lateDocuments = useMemo(
+		() => (held ? matchedDocuments.filter(({ id }) => !held.some((item) => item.id === id)) : []),
+		[held, matchedDocuments],
+	);
+
 	const matchedFiles = useMemo(() => {
 		if (listing.status !== "ready" || (effectiveScope !== "all" && effectiveScope !== "files")) return [];
 		const limit = effectiveScope === "files" ? SHOWN : hasQuery ? 25 : 15;
@@ -254,11 +289,23 @@ export function QuickOpen({
 		for (const item of matchedConversations) out.push({ kind: "conversation", item });
 		for (const item of matchedChatrooms) out.push({ kind: "chatroom", item });
 		if (includeOpenChatroomsRow) out.push({ kind: "open-chatrooms" });
+		for (const item of held ?? matchedDocuments) out.push({ kind: "document", item });
 		if (listing.status === "ready") {
 			for (const entry of matchedFiles) out.push({ kind: "file", path: entry.path, root: listing.root });
 		}
+		for (const item of lateDocuments) out.push({ kind: "document", item });
 		return out;
-	}, [matchedThreads, matchedConversations, matchedChatrooms, includeOpenChatroomsRow, matchedFiles, listing]);
+	}, [
+		matchedThreads,
+		matchedConversations,
+		matchedChatrooms,
+		includeOpenChatroomsRow,
+		held,
+		matchedDocuments,
+		lateDocuments,
+		matchedFiles,
+		listing,
+	]);
 
 	const pickRow = (row: QuickOpenRow | undefined) => {
 		if (!row) return;
@@ -278,11 +325,16 @@ export function QuickOpen({
 			onOpenChatrooms?.();
 			return;
 		}
+		if (row.kind === "document") {
+			onPickDocument?.(row.item.id);
+			return;
+		}
 		onPick?.(joinPath(row.root, row.path));
 	};
 
 	const selectScope = (nextScope: QuickOpenScope) => {
 		setScope(nextScope);
+		setHeld(undefined);
 		highlightedIndexRef.current = -1;
 		setHighlightedIndex(-1);
 	};
@@ -299,31 +351,40 @@ export function QuickOpen({
 	const filesSectionLoading = (effectiveScope === "all" || effectiveScope === "files") && listing.status === "loading" && showLoading;
 	const filesSectionFailed = (effectiveScope === "all" || effectiveScope === "files") && listing.status === "failed";
 
-	const placeholder = hasFiles
-		? hasChatrooms
-			? "Search agents, conversations, chatrooms, and files…"
-			: "Search agents, conversations, and files…"
-		: hasChatrooms
-			? "Search agents, conversations, and chatrooms…"
-			: "Search agents and conversations…";
+	const kinds = [
+		"agents",
+		"conversations",
+		...(hasChatrooms ? ["chatrooms"] : []),
+		...(hasDocuments ? ["documents"] : []),
+		...(hasFiles ? ["files"] : []),
+	];
+	const inputLabel = `Search ${listed(kinds, "and")}`;
 
-	const emptyMessage = (() => {
+	const settledMessage = (() => {
 		if (rows.length > 0) return null;
 		if (listing.status === "loading" && effectiveScope === "files") return null;
+		if (effectiveScope === "documents" && documents.error) return null;
 		if (hasQuery) return `No matches for “${deferredQuery.trim()}”.`;
 		if (effectiveScope === "threads") return "No agents yet.";
 		if (effectiveScope === "conversations") return "No conversations yet.";
 		if (effectiveScope === "chatrooms") return "No chatrooms yet.";
+		if (effectiveScope === "documents") return "No documents yet.";
 		if (effectiveScope === "files") return listing.status === "ready" ? "No files here." : "No connected worktree.";
-		return "No agents, conversations, or files yet.";
+		return `No ${listed(kinds, "or")} yet.`;
 	})();
+	// While documents are asked for, nobody knows yet that there are none: what was said before stays until the answer, or until it is slow.
+	const isUnsettled = rows.length === 0 && documents.isPending;
+	const isSlow = useDelayedPending(isUnsettled, { showDelayMs: SEARCHING_DELAY_MS });
+	const [settled, setSettled] = useState<{ scope: QuickOpenScope; message: string | null }>({ scope: "all", message: null });
+	if (!isUnsettled && (settled.scope !== effectiveScope || settled.message !== settledMessage)) {
+		setSettled({ scope: effectiveScope, message: settledMessage });
+	}
+	const emptyMessage = !isUnsettled ? settledMessage : isSlow ? "Searching…" : settled.scope === effectiveScope ? settled.message : null;
 
 	const groupedRows = useMemo(() => {
 		if (!showSectionHeaders) return null;
-		const groupOf = (kind: QuickOpenRow["kind"]): "thread" | "conversation" | "chatroom" | "file" =>
-			kind === "open-chatrooms" ? "chatroom" : kind;
-		const groups: Array<{ kind: "thread" | "conversation" | "chatroom" | "file"; entries: Array<{ row: QuickOpenRow; index: number }> }> =
-			[];
+		const groupOf = (kind: QuickOpenRow["kind"]): RowGroup => (kind === "open-chatrooms" ? "chatroom" : kind);
+		const groups: Array<{ kind: RowGroup; entries: Array<{ row: QuickOpenRow; index: number }> }> = [];
 		for (const [index, row] of rows.entries()) {
 			const groupKind = groupOf(row.kind);
 			const prev = groups[groups.length - 1];
@@ -336,10 +397,11 @@ export function QuickOpen({
 		return groups;
 	}, [rows, showSectionHeaders]);
 
-	const sectionLabels: Record<"thread" | "conversation" | "chatroom" | "file", string> = {
+	const sectionLabels: Record<RowGroup, string> = {
 		thread: "Agents",
 		conversation: "Conversations",
 		chatroom: "Chatrooms",
+		document: "Documents",
 		file: root ? `Files · ${homePath(sanitize(root), home)}` : "Files",
 	};
 
@@ -433,6 +495,27 @@ export function QuickOpen({
 			);
 		}
 
+		if (row.kind === "document") {
+			const Icon = typeInfo(row.item.type)?.icon ?? FileQuestion;
+			return (
+				<ComboboxItem
+					key={quickOpenRowKey(row)}
+					value={row}
+					index={index}
+					data-index={index}
+					data-kind={row.kind}
+					data-document-id={row.item.id}
+					className={itemClassName}
+				>
+					<span className="flex w-3.5 shrink-0 items-center justify-center text-muted">
+						<Icon {...uiIcon(14)} />
+					</span>
+					<span className="min-w-0 truncate font-medium">{quickOpenRowLabel(row)}</span>
+					{row.item.folder && <span className="min-w-0 truncate text-meta text-muted">{sanitize(row.item.folder)}</span>}
+				</ComboboxItem>
+			);
+		}
+
 		const slash = row.path.lastIndexOf("/");
 		const name = sanitize(row.path.slice(slash + 1));
 		const dir = slash > 0 ? sanitize(row.path.slice(0, slash)) : "";
@@ -472,11 +555,16 @@ export function QuickOpen({
 					filter={null}
 					value={null}
 					inputValue={query}
-					onInputValueChange={(next) => setQuery(next)}
+					onInputValueChange={(next) => {
+						setQuery(next);
+						setHeld(undefined);
+					}}
 					itemToStringLabel={quickOpenRowLabel}
 					itemToStringValue={quickOpenRowKey}
 					isItemEqualToValue={(a, b) => quickOpenRowKey(a) === quickOpenRowKey(b)}
-					onItemHighlighted={(_, details) => {
+					onItemHighlighted={(row, details) => {
+						const isChosen = details.reason !== "none" && (row?.kind === "document" || row?.kind === "file");
+						if (isChosen && documents.isPending) setHeld((known) => known ?? matchedDocuments);
 						highlightedIndexRef.current = details.index;
 						setHighlightedIndex(details.index);
 					}}
@@ -489,8 +577,8 @@ export function QuickOpen({
 						<ComboboxInput
 							ref={input}
 							className="h-full min-w-0 flex-1 rounded-none border-0 bg-transparent px-0 text-ui text-ink outline-none placeholder:text-subtle focus-visible:border-transparent"
-							placeholder={placeholder}
-							aria-label="Search agents, conversations, and files"
+							placeholder={`${inputLabel}…`}
+							aria-label={inputLabel}
 							onChange={(event) => {
 								const native = event.nativeEvent as Event & { inputType?: string };
 								if (!native.isTrusted && native.inputType === undefined) {
@@ -553,12 +641,17 @@ export function QuickOpen({
 						</p>
 					)}
 					{filesSectionFailed && listing.status === "failed" && <p className="shrink-0 px-3 py-2 text-talk text-red">{listing.message}</p>}
+					{asksDocuments && documents.error && (
+						<p className="shrink-0 px-3 py-2 text-talk text-red" role="alert">
+							Documents could not be searched: {documents.error}
+						</p>
+					)}
 					{emptyMessage && <p className="px-3 py-3 text-talk text-muted">{emptyMessage}</p>}
 
 					<ComboboxList key={effectiveScope} className="min-h-0 overflow-y-auto p-1.5" data-quick-open-results={rows.length}>
 						{groupedRows
 							? groupedRows.map((group, groupIdx) => (
-									<ComboboxGroup key={group.kind}>
+									<ComboboxGroup key={`${group.kind}:${groupIdx}`}>
 										<ComboboxGroupLabel
 											data-quick-open-section={group.kind}
 											className={cn("px-2.5 pb-1 text-meta font-medium text-subtle select-none", groupIdx > 0 ? "pt-2.5" : "pt-1")}

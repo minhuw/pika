@@ -1,11 +1,11 @@
 /** The rich view: ProseMirror on the Markdown source. */
-import { createTextAnchor, resolveAnchorRange, sourceOf } from "@pika/docs-text";
-import { RichDocument, schema, toMarkdown } from "@pika/docs-text/rich";
+import { createTextAnchor, parseDocumentHref, resolveAnchorRange, sourceOf } from "@pika/docs-text";
+import { insertDocumentLink, insertWikilink, RichDocument, resolveWikilink, schema, toMarkdown } from "@pika/docs-text/rich";
 import type { DocAnchor } from "@pika/documents";
 import { dropCursor } from "prosemirror-dropcursor";
 import { gapCursor } from "prosemirror-gapcursor";
 import { keymap } from "prosemirror-keymap";
-import { Slice } from "prosemirror-model";
+import { type Node as RichNode, Slice } from "prosemirror-model";
 import { EditorState, NodeSelection, Plugin, TextSelection, type Transaction } from "prosemirror-state";
 import { isInTable, tableEditing } from "prosemirror-tables";
 import { Decoration, DecorationSet, EditorView } from "prosemirror-view";
@@ -14,16 +14,18 @@ import { finishFields } from "../../../lib/useField";
 import type { ModeProps } from "../../mode";
 import { FROM_SOURCE, RichBinding } from "./binding";
 import { changeDecorations, type InlineChange, inlineProposals, planChanges } from "./changes";
-import { atClosedEnd, baseKeymap, enterInTable, KEYS } from "./commands";
+import { atClosedEnd, baseKeymap, enterInTable, KEYS, linkAround } from "./commands";
 import { cursorsKey, cursorsPlugin, readCursors, writeCursor } from "./cursors";
 import { besideOldWords, codePlugin, drawnWords, type MarkRange, marksKey, marksPlugin } from "./decorations";
 import { insertImages, isImage, pickImages, storeDataImages } from "./images";
+import { holdWikilink, pressLink, shownWords, typedLink } from "./links";
 import { nodeViews } from "./nodeViews";
 import { BlockHandle, BlockMenu, caretAnchor, LinkField, SlashMenu } from "./Overlays";
 import { cleanHtml } from "./paste";
 import { markdownRules } from "./rules";
-import { type SlashQuery, undoOf, undoStep, viewStore } from "./state";
+import { type LinkQuery, type SlashQuery, undoOf, undoStep, viewStore } from "./state";
 import { TableControl } from "./TableControl";
+import { WikilinkMenu } from "./WikilinkMenu";
 
 export function RichView({ session, shell }: ModeProps) {
 	const place = useRef<HTMLDivElement>(null);
@@ -49,6 +51,7 @@ export function RichView({ session, shell }: ModeProps) {
 		});
 		// The history holds only what is written after it was made, so it has to be there before the first edit.
 		undoOf(session);
+		const canLink = () => shellRef.current.links !== undefined && !shellRef.current.readOnly;
 		const places = {
 			toSource: (pos: number) => binding.toSource(pos, -1),
 			toPos: (offset: number) => binding.rich.toPos(offset, -1),
@@ -62,6 +65,37 @@ export function RichView({ session, shell }: ModeProps) {
 		const run = (step: "undo" | "redo") => () => {
 			undoStep(session, step);
 			return true;
+		};
+		/** Opens what the wikilink means, and writes it as a link by id where that can be edited. */
+		const follow = (pos: number, node: RichNode) => {
+			const find = holdWikilink(doc, binding.toSource(pos, 1));
+			// The press has selected it. Nothing may float there beside the titles to choose from.
+			if (view.state.selection instanceof NodeSelection)
+				view.dispatch(view.state.tr.setSelection(TextSelection.create(view.state.doc, pos + node.nodeSize)));
+			shellRef.current.links?.follow(node.attrs.target, rectOfNode(view, pos), (found) => {
+				if (view.isDestroyed || shellRef.current.readOnly) return;
+				binding.settle();
+				const held = find();
+				const tr = held && binding.current ? resolveWikilink(view.state.tr, binding.rich.toPos(held.at, 1), found) : undefined;
+				if (tr) view.dispatch(tr);
+			});
+		};
+		/** For the keyboard: the link that is selected, or that the caret is in. */
+		const openLink = (state: EditorState): boolean => {
+			const { links } = shellRef.current;
+			const { selection } = state;
+			if (!links) return false;
+			if (selection instanceof NodeSelection && selection.node.type === schema.nodes.wikilink) {
+				follow(selection.from, selection.node);
+				return true;
+			}
+			const document = parseDocumentHref(linkAround(state)?.href ?? "");
+			if (document) links.open(document.id);
+			return document !== null;
+		};
+		const pressOnLink = (shown: EditorView, event: globalThis.MouseEvent) => {
+			binding.settle();
+			return pressLink(shown, event, shellRef.current.links, follow);
 		};
 		const writeOnBelow = (state: EditorState) =>
 			atClosedEnd(state) && (state.selection instanceof NodeSelection || view.endOfTextblock("down")) && binding.writeOn();
@@ -85,6 +119,7 @@ export function RichView({ session, shell }: ModeProps) {
 							return true;
 						},
 					}),
+					keymap({ "Mod-Enter": openLink }),
 					keymap({ ArrowDown: writeOnBelow, Enter: writeOnAfterTable }),
 					keymap({ Enter: enterInTable }),
 					keymap(KEYS),
@@ -145,6 +180,7 @@ export function RichView({ session, shell }: ModeProps) {
 								addFiles(files, view.posAtCoords({ left: event.clientX, top: event.clientY })?.pos);
 								return true;
 							},
+							handleDOMEvents: { click: pressOnLink, auxclick: pressOnLink },
 							handleClick(_view, _pos, event) {
 								const link = event.target instanceof Element ? event.target.closest("a[href]") : null;
 								const href = link?.getAttribute("href") ?? "";
@@ -164,7 +200,8 @@ export function RichView({ session, shell }: ModeProps) {
 				binding.dispatch(view, tr);
 				// What was selected is being replaced: nothing floats beside the input method. `onSettled` reports it again.
 				if (binding.composing) return shellRef.current.setSelection(null);
-				store.setState({ editorState: view.state, slash: slashAfter(tr, view, store.getState().slash) });
+				const { slash, link } = store.getState();
+				store.setState({ editorState: view.state, slash: slashAfter(tr, view, slash), link: linkAfter(tr, view, link, canLink()) });
 				if (!view.state.selection.eq(selection) || (tr.docChanged && !tr.getMeta(FROM_SOURCE))) select();
 			},
 		});
@@ -205,7 +242,8 @@ export function RichView({ session, shell }: ModeProps) {
 			const to = binding.toSource(selection.to, -1);
 			if (to <= from) return shellRef.current.setSelection(null);
 			const anchor = createTextAnchor(doc, from, to);
-			const quote = view.state.doc.textBetween(selection.from, selection.to, "\n", " ") || anchor.quote;
+			const words = view.state.doc.textBetween(selection.from, selection.to, "\n", shownWords);
+			const quote = words.trim() ? words : anchor.quote;
 			shellRef.current.setSelection({ anchor, quote, label: anchor.label, rect: () => rectOf(anchor) });
 		};
 		const goTo = (offset: number) => {
@@ -246,6 +284,7 @@ export function RichView({ session, shell }: ModeProps) {
 			store.setState({
 				editorState: view.state,
 				slash: slashAfter(view.state.tr.setSelection(view.state.selection), view, store.getState().slash),
+				link: linkAfter(view.state.tr.setSelection(view.state.selection), view, store.getState().link, canLink()),
 			});
 			select();
 			showCursors();
@@ -312,6 +351,7 @@ export function RichView({ session, shell }: ModeProps) {
 					goTo: undefined,
 					addImage: undefined,
 					slash: undefined,
+					link: undefined,
 					linkOpen: false,
 					blockMenu: undefined,
 					tableMenu: false,
@@ -455,6 +495,7 @@ export function RichView({ session, shell }: ModeProps) {
 			<BlockMenu session={session} />
 			{!shell.readOnly && <TableControl session={session} scroller={scroller} />}
 			<SlashMenu session={session} shell={shell} onImage={() => viewStore(session).getState().addImage?.()} />
+			<WikilinkMenu session={session} shell={shell} />
 			<LinkField session={session} shell={shell} />
 		</div>
 	);
@@ -468,6 +509,39 @@ function slashAfter(tr: Transaction, view: EditorView, open: SlashQuery | undefi
 	const match = /(?:^|\s)\/([\p{L}\d]*)$/u.exec($from.parent.textBetween(0, $from.parentOffset, undefined, " "));
 	if (!match || (!open && match[1] !== "") || (!open && !tr.docChanged)) return undefined;
 	return { from: $from.pos - match[1].length - 1, to: $from.pos, query: match[1] };
+}
+
+/** The `[[` before the caret, and what is typed behind it. */
+function typedLinkAt({ selection }: EditorState): { from: number; query: string } | undefined {
+	const { $from, empty } = selection;
+	if (!empty || !$from.parent.isTextblock || $from.parent.type.spec.code || schema.marks.code.isInSet($from.marks())) return undefined;
+	const query = typedLink($from.parent.textBetween(0, $from.parentOffset, undefined, "\n"));
+	return query === undefined ? undefined : { from: $from.pos - query.length - 2, query };
+}
+
+/** `[[` opens the menu of documents, which follows what is typed behind it and closes when the caret leaves that. */
+function linkAfter(tr: Transaction, view: EditorView, open: LinkQuery | undefined, canLink: boolean): LinkQuery | undefined {
+	if (!tr.docChanged && !tr.selectionSet) return open;
+	const typed = canLink ? typedLinkAt(view.state) : undefined;
+	// Only letters typed here open it. An open one also follows its brackets when others write.
+	if (!typed || (!open && (typed.query !== "" || !tr.docChanged || tr.getMeta(FROM_SOURCE)))) return undefined;
+	const put = (insert: (tr: Transaction, from: number, to: number) => Transaction | undefined) => {
+		// Unfinished letters of an input method are at rest without the focus.
+		if (view.composing) view.dom.blur();
+		// Others can have written since the menu was drawn.
+		const now = typedLinkAt(view.state);
+		const { head } = view.state.selection;
+		const next = now && insert(view.state.tr, now.from, head);
+		if (next) view.dispatch(next.setSelection(TextSelection.near(next.doc.resolve(next.mapping.map(head)))).scrollIntoView());
+		view.focus();
+	};
+	return {
+		query: typed.query,
+		keys: view.dom,
+		rect: () => caretAnchor(view, typedLinkAt(view.state)?.from ?? view.state.selection.head).getBoundingClientRect(),
+		insert: (target) => put((tr, start, end) => insertDocumentLink(tr, start, end, target)),
+		insertTitle: (link) => put((tr, start, end) => insertWikilink(tr, start, end, link)),
+	};
 }
 
 /** Marks the code block the caret is in: a formula or diagram shows its source only then. */
@@ -493,6 +567,11 @@ function topOf(view: EditorView, pos: number): number | undefined {
 	const rect = dom.getBoundingClientRect();
 	return nodeAfter ? rect.top : rect.bottom;
 }
+
+const rectOfNode = (view: EditorView, pos: number): DOMRect => {
+	const dom = view.nodeDOM(pos);
+	return dom instanceof Element ? dom.getBoundingClientRect() : caretAnchor(view, pos).getBoundingClientRect();
+};
 
 function rectOfRange(view: EditorView, { from, to }: { from: number; to: number }): DOMRect | null {
 	const node = view.nodeDOM(from);

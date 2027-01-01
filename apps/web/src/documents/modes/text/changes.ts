@@ -193,6 +193,7 @@ function leafText({ type, attrs }: Node): string {
 	if (type.name === "hard_break") return "\n";
 	if (type.name === "image") return attrs.alt;
 	if (type.name === "math_inline") return attrs.tex;
+	if (type.name === "wikilink") return attrs.raw;
 	return type.name === "raw_inline" || type.name === "raw_block" ? attrs.source : "";
 }
 

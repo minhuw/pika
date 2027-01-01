@@ -1,5 +1,5 @@
 /** What sidebar, toolbar, and canvas of one open document share. */
-import { parsedOf, sourceOf } from "@pika/docs-text";
+import { type DocumentTarget, parsedOf, sourceOf, type Wikilink } from "@pika/docs-text";
 import { anchorsOf, type DocumentSession, renewAnchors } from "@pika/documents";
 import type { EditorState } from "prosemirror-state";
 import type { EditorView } from "prosemirror-view";
@@ -27,6 +27,7 @@ export interface TextViewState {
 	/** Asks for image files and inserts them at the caret. */
 	addImage: (() => void) | undefined;
 	slash: SlashQuery | undefined;
+	link: LinkQuery | undefined;
 	/** Writes a composition of the open view that has ended. False while one runs. */
 	finish: (() => boolean) | undefined;
 }
@@ -36,6 +37,18 @@ export interface SlashQuery {
 	from: number;
 	to: number;
 	query: string;
+}
+
+/** `[[query` being typed in the open view. */
+export interface LinkQuery {
+	query: string;
+	/** Takes the keys while the menu is open. */
+	keys: HTMLElement;
+	/** Where the brackets stand on the screen. */
+	rect(): DOMRect;
+	/** Both put a link in the place of what was typed: to a document, or to a title. */
+	insert(target: DocumentTarget): void;
+	insertTitle(link: Wikilink): void;
 }
 
 const VIEW_KEY = "pika-text-view";
@@ -58,6 +71,7 @@ export function viewStore(session: DocumentSession): StoreApi<TextViewState> {
 			tableMenu: false,
 			addImage: undefined,
 			slash: undefined,
+			link: undefined,
 			finish: undefined,
 		}));
 		stores.set(session, store);

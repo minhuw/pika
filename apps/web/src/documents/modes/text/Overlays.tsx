@@ -1,9 +1,10 @@
 /** What floats over the rich view: the slash menu, the link field, the handle that moves a block, and the menu of a line. */
+import { parseDocumentHref } from "@pika/docs-text";
 import { Check, GripVertical, Plus } from "lucide-react";
 import { NodeSelection, Selection, TextSelection } from "prosemirror-state";
 import { isInTable } from "prosemirror-tables";
 import type { EditorView } from "prosemirror-view";
-import { type RefObject, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { type RefObject, useEffect, useRef, useState } from "react";
 import { uiIcon } from "../../../components/icons";
 import { Button, cn, Pressable } from "../../../components/ui";
 import {
@@ -19,8 +20,10 @@ import { Input } from "../../../components/ui/input";
 import { Popover, PopoverContent } from "../../../components/ui/popover";
 import { tip } from "../../../nodes/chrome/Tooltips";
 import { useComposition } from "../../hooks";
+import type { DocumentLinking } from "../../library";
 import type { ModeProps } from "../../mode";
 import { focusAfterChoice } from "../../returnFocus";
+import { CaretMenu } from "./CaretMenu";
 import { focusText, insertBlock, linkAround, setLink } from "./commands";
 import { BLOCK_ITEMS, findItems, type InsertItem, STYLE_ITEMS, styleOf } from "./insertItems";
 import { MENU_KEYS } from "./shortcuts";
@@ -45,16 +48,9 @@ const selectionAnchor = (view: EditorView) => ({
 export function SlashMenu({ session, onImage }: ModeProps & { onImage: () => void }) {
 	const slash = useView(session, (state) => state.slash);
 	const view = useView(session, (state) => state.editor);
-	const [index, setIndex] = useState(0);
-	const query = slash?.query;
-	useEffect(() => {
-		void query;
-		setIndex(0);
-	}, [query]);
 	const items = slash ? findItems(slash.query) : [];
-	const listRef = useRef<HTMLDivElement>(null);
-	const choose = (item: InsertItem | undefined) => {
-		if (!item || !view || !slash) return;
+	if (!slash || !view || items.length === 0) return null;
+	const choose = (item: InsertItem) => {
 		// Unfinished letters of an input method are not in `slash`. Without the focus they are at rest, and go with the rest.
 		if (view.composing) view.dom.blur();
 		view.dispatch(view.state.tr.delete(slash.from, Math.max(slash.to, view.state.selection.head)));
@@ -64,65 +60,29 @@ export function SlashMenu({ session, onImage }: ModeProps & { onImage: () => voi
 		else item.run(view.state, view.dispatch, view);
 		viewStore(session).getState().finish?.();
 	};
-	const latest = useRef({ items, index, choose });
-	latest.current = { items, index, choose };
-	const open = slash !== undefined && items.length > 0;
-	useEffect(() => {
-		if (!open || !view) return;
-		const onKey = (event: KeyboardEvent) => {
-			if (event.isComposing || event.keyCode === 229) return;
-			const now = latest.current;
-			const step = event.key === "ArrowDown" ? 1 : event.key === "ArrowUp" ? -1 : 0;
-			if (step) setIndex((now.index + step + now.items.length) % now.items.length);
-			else if (event.key === "Enter" || event.key === "Tab") now.choose(now.items[now.index]);
-			else if (event.key === "Escape") viewStore(session).setState({ slash: undefined });
-			else return;
-			event.preventDefault();
-			event.stopPropagation();
-		};
-		view.dom.addEventListener("keydown", onKey, true);
-		return () => view.dom.removeEventListener("keydown", onKey, true);
-	}, [open, view, session]);
-	useLayoutEffect(() => {
-		listRef.current?.children[index]?.scrollIntoView({ block: "nearest" });
-	}, [index]);
-	if (!open || !view) return null;
-	const at = view.coordsAtPos(Math.min(slash.from, view.state.doc.content.size));
-	const above = at.bottom + 300 > window.innerHeight;
 	return (
-		<div
-			ref={listRef}
-			role="listbox"
-			aria-label="Insert"
-			data-slash-menu=""
-			className="surface-popover fixed z-50 max-h-[284px] w-[232px] overflow-y-auto p-1"
-			style={{
-				left: Math.min(at.left, window.innerWidth - 244),
-				...(above ? { bottom: window.innerHeight - at.top + 4 } : { top: at.bottom + 4 }),
-			}}
-		>
-			{items.map((item, i) => (
-				<div
-					key={item.id}
-					role="option"
-					tabIndex={-1}
-					aria-selected={i === index}
-					onMouseDown={(event) => {
-						event.preventDefault();
-						choose(item);
-					}}
-					onMouseMove={() => i !== index && setIndex(i)}
-					className={cn("flex h-7 cursor-default items-center gap-2 rounded-xs px-2 text-ui text-ink", i === index && "bg-menu-hi")}
-				>
+		<CaretMenu
+			label="Insert"
+			name="slash"
+			keys={view.dom}
+			rect={() => caretAnchor(view, slash.from).getBoundingClientRect()}
+			query={slash.query}
+			items={items}
+			keyOf={(item) => item.id}
+			width={232}
+			row={(item) => (
+				<>
 					<item.icon {...uiIcon(14)} className="shrink-0 text-muted" />
 					{item.label}
-				</div>
-			))}
-		</div>
+				</>
+			)}
+			onChoose={choose}
+			onClose={() => viewStore(session).setState({ slash: undefined })}
+		/>
 	);
 }
 
-export function LinkField({ session }: ModeProps) {
+export function LinkField({ session, shell }: ModeProps) {
 	const open = useView(session, (state) => state.linkOpen);
 	const view = useView(session, (state) => state.editor);
 	const close = () => {
@@ -133,7 +93,7 @@ export function LinkField({ session }: ModeProps) {
 	return (
 		<Popover open onOpenChange={(next) => !next && close()}>
 			<PopoverContent anchor={selectionAnchor(view)} finalFocus={focusText(view)} className="p-2">
-				<LinkForm session={session} view={view} close={close} />
+				<LinkForm session={session} view={view} links={shell.links} close={close} />
 			</PopoverContent>
 		</Popover>
 	);
@@ -147,7 +107,17 @@ export function linkAddress(value: string): string | null {
 	return /^[\w-]+(?:\.[\w-]+)+(?:[/?#:]|$)/.test(text) && !/^\w+:/.test(text) ? `https://${text}` : text;
 }
 
-function LinkForm({ session, view, close }: { session: ModeProps["session"]; view: EditorView; close: () => void }) {
+function LinkForm({
+	session,
+	view,
+	links,
+	close,
+}: {
+	session: ModeProps["session"];
+	view: EditorView;
+	links: DocumentLinking | undefined;
+	close: () => void;
+}) {
 	// Somebody else can change the link while the field is open: an address nobody has typed here follows it.
 	const present = useView(session, ({ editorState }) => linkAround(editorState ?? view.state)?.href);
 	const [began] = useState(present);
@@ -159,6 +129,7 @@ function LinkForm({ session, view, close }: { session: ModeProps["session"]; vie
 	const composition = useComposition(() => setTyped((now) => (now === untyped.current ? undefined : now)));
 	const address = linkAddress(value);
 	const changed = typed !== undefined && present !== began;
+	const document = links && parseDocumentHref(present ?? "");
 	const apply = (href: string | null) => {
 		setLink(href)(view.state, view.dispatch);
 		close();
@@ -194,6 +165,11 @@ function LinkForm({ session, view, close }: { session: ModeProps["session"]; vie
 				<>
 					{/^https?:/i.test(present) && (
 						<Button type="button" size="sm" variant="ghost" onClick={() => window.open(present, "_blank", "noopener,noreferrer")}>
+							Open
+						</Button>
+					)}
+					{document && (
+						<Button type="button" size="sm" variant="ghost" onClick={() => links.open(document.id)}>
 							Open
 						</Button>
 					)}

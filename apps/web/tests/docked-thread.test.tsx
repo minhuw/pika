@@ -316,7 +316,7 @@ describe("A docked conversation", () => {
 		expect(q("[data-run-directive='1']")!.textContent).toContain("#1");
 	});
 
-	it("renders document_output, document_picture, and document_script with friendly verbs and DocumentChip instead of raw doc IDs", () => {
+	it("renders document_output, document_links, document_picture, and document_script with friendly verbs and DocumentChip instead of raw doc IDs", () => {
 		const docId = "doc_cXfL1iNUSPXVh1234";
 		const makeDocBlock = (
 			calls: Array<{ id: string; name: string; args: Record<string, unknown>; result?: { text: string; isError?: boolean } }>,
@@ -357,6 +357,7 @@ describe("A docked conversation", () => {
 
 		const doneBlock = makeDocBlock([
 			{ id: "c-out", name: "document_output", args: { documentId: docId }, result: { text: "It compiled (tectonic)." } },
+			{ id: "c-lnk", name: "document_links", args: { documentId: docId }, result: { text: "No links and no tags." } },
 			{
 				id: "c-pic",
 				name: "document_picture",
@@ -379,9 +380,11 @@ describe("A docked conversation", () => {
 			</DocumentLinksContext.Provider>,
 		);
 		expect(q("[data-tool-name='document_output']")!.textContent).toBe("Checked output ofUntitled");
+		expect(q("[data-tool-name='document_links']")!.textContent).toBe("Read links ofUntitled");
 		expect(q("[data-tool-name='document_picture']")!.textContent).toBe("ViewedUntitled");
 		expect(q("[data-tool-name='document_script']")!.textContent).toBe("UpdatedUntitled");
 		expect(all("[data-document-chip]").map((el) => [el.dataset.documentChip, el.textContent])).toEqual([
+			[docId, "Untitled"],
 			[docId, "Untitled"],
 			[docId, "Untitled"],
 			[docId, "Untitled"],
@@ -392,16 +395,19 @@ describe("A docked conversation", () => {
 		// Without DocumentLinksContext: falls back to "a document", never raw docId.
 		rerender(<DockedWorklog block={doneBlock} expanded />);
 		expect(q("[data-tool-name='document_output']")!.textContent).toBe("Checked output ofa document");
+		expect(q("[data-tool-name='document_links']")!.textContent).toBe("Read links ofa document");
 		expect(q("[data-tool-name='document_picture']")!.textContent).toBe("Vieweda document");
 		expect(q("[data-tool-name='document_script']")!.textContent).toBe("Updateda document");
 		expect(document.body.textContent).not.toContain(docId);
 
-		// Running & failed verb tenses for all three tools.
+		// Running & failed verb tenses for all of these tools.
 		const liveAndFailedBlock = makeDocBlock([
 			{ id: "c-out-run", name: "document_output", args: { documentId: docId } },
+			{ id: "c-lnk-run", name: "document_links", args: { documentId: docId } },
 			{ id: "c-pic-run", name: "document_picture", args: { documentId: docId } },
 			{ id: "c-scr-run", name: "document_script", args: { documentId: docId, script: "return 1;" } },
 			{ id: "c-out-err", name: "document_output", args: { documentId: docId }, result: { text: "No window open", isError: true } },
+			{ id: "c-lnk-err", name: "document_links", args: { documentId: docId }, result: { text: "Too old", isError: true } },
 			{ id: "c-pic-err", name: "document_picture", args: { documentId: docId }, result: { text: "No picture", isError: true } },
 			{
 				id: "c-scr-err",
@@ -416,9 +422,11 @@ describe("A docked conversation", () => {
 			</DocumentLinksContext.Provider>,
 		);
 		expect(q("[data-worklog-step='a-doc:tool:c-out-run']")!.textContent).toContain("Checking output of");
+		expect(q("[data-worklog-step='a-doc:tool:c-lnk-run']")!.textContent).toContain("Reading links of");
 		expect(q("[data-worklog-step='a-doc:tool:c-pic-run']")!.textContent).toContain("Viewing");
 		expect(q("[data-worklog-step='a-doc:tool:c-scr-run']")!.textContent).toContain("Updating");
 		expect(q("[data-worklog-step='a-doc:tool:c-out-err']")!.textContent).toContain("Could not check output of");
+		expect(q("[data-worklog-step='a-doc:tool:c-lnk-err']")!.textContent).toContain("Could not read links of");
 		expect(q("[data-worklog-step='a-doc:tool:c-pic-err']")!.textContent).toContain("Could not view");
 		expect(q("[data-worklog-step='a-doc:tool:c-scr-err']")!.textContent).toContain("Could not update");
 		expect(document.body.textContent).not.toContain(docId);

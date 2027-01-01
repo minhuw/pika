@@ -9,7 +9,19 @@ import type {
 	RevertKept,
 } from "@pika/documents";
 import { rangeIdsOfAnchor } from "@pika/documents/table";
-import { Check, ChevronDown, ChevronLeft, Clock, Download, History, MessageSquare, MoreHorizontal, X } from "lucide-react";
+import {
+	Check,
+	ChevronDown,
+	ChevronLeft,
+	Clock,
+	Download,
+	FolderInput,
+	History,
+	Link2,
+	MessageSquare,
+	MoreHorizontal,
+	X,
+} from "lucide-react";
 import {
 	type MutableRefObject,
 	type ReactNode,
@@ -55,6 +67,7 @@ import { StripBeside, useStripBeside } from "./canvas/Strip";
 import { pendingDecision } from "./changeDescription";
 import { postDraft } from "./DraftNote";
 import { draftsOfSession } from "./drafts";
+import { MoveToFolderDialog } from "./FolderDialogs";
 import { HistoryDiffView, isLineDiffType } from "./HistoryDiffView";
 import { CloudHistoryController, HistoryPanel, versionTitle } from "./HistoryPanel";
 import { filterVersionList } from "./historyModel";
@@ -72,6 +85,8 @@ import {
 	useStorePart,
 } from "./hooks";
 import type { DocumentAgents, DocumentKeys, DocumentMachines } from "./host";
+import { LinksPopover } from "./LinksPopover";
+import { folderOf, useFolders, useLinksOf } from "./library";
 import type { DocumentMode, ModeExport, ModeHandle, ModeSelection, ModeShell } from "./mode";
 import { dropCellDraft, useCellDrafts } from "./modes/table/cells";
 import { useComposing } from "./modes/table/composing";
@@ -89,6 +104,7 @@ import { hasUnsent, sameAgent, UnsentComments, waitsForOwner } from "./ThreadNot
 import { TitleField } from "./TitleField";
 import { downloadBlob } from "./transfer";
 import { followUndo } from "./undoneView";
+import { useDocumentLinking } from "./useDocumentLinking";
 import { useDraftCards } from "./useDraftCards";
 import { useProposalQuestion } from "./useProposalQuestion";
 import { useReview } from "./useReview";
@@ -113,6 +129,10 @@ interface OpenDocumentProps {
 	/** Whether there is a docked agent, which the owner can close. */
 	docked: boolean;
 	onClose: () => void;
+	/** Opens another document in the place of this one. Without it, links to documents lead nowhere. */
+	onOpenDocument?: (id: string) => void;
+	/** Shows the documents with a tag. */
+	onShowTag?: (tag: string) => void;
 	/** Beside something else: the last buttons of the bar, in place of the way back. `close` asks first when edits would be lost. */
 	besideActions?: (close: () => void) => ReactNode;
 	children: (regions: DocumentRegions) => ReactNode;
@@ -434,6 +454,8 @@ function DocumentView({
 	keysRef,
 	docked: hasDock,
 	onClose,
+	onOpenDocument,
+	onShowTag,
 	besideActions,
 	children,
 }: OpenDocumentProps & { session: DocumentSession; summary: DocumentSummary; mode: DocumentMode }) {
@@ -450,6 +472,13 @@ function DocumentView({
 	const lostDrafts = isGone ? textDrafts.filter(({ unkept }) => unkept) : [];
 	const hasUnpersistedUpdates = useStorePart(session.connection, (now) => now.unsavedUpdates > 0 && !now.persistedLocally);
 	const losesText = hasUnpersistedUpdates || lostDrafts.length > 0;
+	const { links: documentLinking, chooser: linkChooser } = useDocumentLinking({
+		client,
+		open: onOpenDocument,
+		folderForNew: () => folderOf(client, summary.id),
+	});
+	const [linksOpen, setLinksOpen] = useState(false);
+	const [moving, setMoving] = useState(false);
 	const [historyOpen, setHistoryOpen] = useState(false);
 	const [historyAnchor, setHistoryAnchor] = useState<HTMLElement | null>(null);
 	const historyPanelRef = useRef<HTMLDivElement>(null);
@@ -1045,6 +1074,7 @@ function DocumentView({
 		() => ({
 			...actions,
 			...(machines ? { machines } : {}),
+			...(documentLinking && { links: documentLinking }),
 			...(rejected ? {} : { startComment: () => void actionsRef.current.startComment() }),
 			askAboutSelection: () => void actionsRef.current.askAboutSelection(),
 			readOnly: rejected,
@@ -1064,6 +1094,7 @@ function DocumentView({
 			activeChange,
 			threadMarks,
 			machines,
+			documentLinking,
 			notesVisible,
 			overlay,
 			notesEdge,
@@ -1079,6 +1110,7 @@ function DocumentView({
 		() => ({
 			...actions,
 			...(machines ? { machines } : {}),
+			...(documentLinking && { links: documentLinking }),
 			setSelection: () => {},
 			// It takes the focus and reveals places, but gets no notes.
 			bind: (handle: ModeHandle) => {
@@ -1095,7 +1127,7 @@ function DocumentView({
 			pending: [],
 			activeChange: null,
 		}),
-		[actions, machines, comparingPlaces, proposedMarks],
+		[actions, machines, documentLinking, comparingPlaces, proposedMarks],
 	);
 
 	const { awareness } = session;
@@ -1711,6 +1743,19 @@ function DocumentView({
 						<Clock {...uiIcon()} />
 					</PopoverTrigger>
 				)}
+				{documentLinking && (
+					<LinksPopover
+						key={summary.id}
+						client={client}
+						id={summary.id}
+						links={documentLinking}
+						onShowTag={onShowTag}
+						open={linksOpen}
+						onOpenChange={setLinksOpen}
+						anchor={phone ? menuButton : undefined}
+						finalFocus={returnFocusTo(() => liveHandle()?.focus())}
+					/>
+				)}
 				<DropdownMenu>
 					<DropdownMenuTrigger
 						ref={menuButton}
@@ -1776,6 +1821,15 @@ function DocumentView({
 							</DropdownMenuIcon>
 							{historyOpen ? "Close history" : "History"}
 						</DropdownMenuItem>
+						{phone && documentLinking && (
+							<DropdownMenuItem onClick={() => setLinksOpen(true)} data-document-links-item="">
+								<DropdownMenuIcon>
+									<Link2 {...uiIcon()} />
+								</DropdownMenuIcon>
+								Links
+							</DropdownMenuItem>
+						)}
+						<MoveItem client={client} onMove={() => setMoving(true)} />
 						{mode.exports && mode.exports.length > 0 && <DropdownMenuSeparator />}
 						{proposalCount > 0 && (
 							<DropdownMenuGroup>
@@ -2085,6 +2139,8 @@ function DocumentView({
 										: {})}
 								/>
 							)}
+						{moving && <MoveThisDocument client={client} id={summary.id} title={summary.title} onClose={() => setMoving(false)} />}
+						{linkChooser}
 						{preview && confirmRestore && (
 							<ConfirmDialog
 								title="Restore this version?"
@@ -2155,6 +2211,27 @@ function DocumentView({
 			</DocumentLinksContext.Provider>
 		</AuthorNamesContext.Provider>
 	);
+}
+
+/** Left out where the server has no folders. */
+function MoveItem({ client, onMove }: { client: DocumentsClient; onMove: () => void }) {
+	if (!useFolders(client)) return null;
+	return (
+		<DropdownMenuItem onClick={onMove} data-move-document="">
+			<DropdownMenuIcon>
+				<FolderInput {...uiIcon()} />
+			</DropdownMenuIcon>
+			Move to folder…
+		</DropdownMenuItem>
+	);
+}
+
+/** Asks first where the document is: its own summary does not say. */
+function MoveThisDocument({ client, id, title, onClose }: { client: DocumentsClient; id: string; title: string; onClose: () => void }) {
+	const links = useLinksOf(client, id, 1);
+	if (links.isPending) return null;
+	const folder = links.data?.neighbors?.nodes.find((node) => node.id === id)?.folder;
+	return <MoveToFolderDialog client={client} document={{ id, title, folder }} onClose={onClose} />;
 }
 
 function UnsavedEdits({ session, drafts }: { session: DocumentSession; drafts: number }) {

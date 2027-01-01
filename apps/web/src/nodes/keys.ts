@@ -96,7 +96,7 @@ export const ACTIONS: readonly ActionSpec[] = [
 	{ id: "commandPalette", label: "Command palette", group: "General", mac: ["Cmd+K"], other: ["Ctrl+K"], terminal: true, text: true },
 	{
 		id: "quickOpen",
-		label: "Quick search (agents, conversations, files)",
+		label: "Quick search (agents, conversations, documents, files)",
 		group: "General",
 		mac: ["Cmd+P"],
 		other: ["Ctrl+Shift+P"],

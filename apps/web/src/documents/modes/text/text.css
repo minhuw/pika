@@ -62,6 +62,28 @@
 	text-underline-offset: 3px;
 	text-decoration-color: var(--color-subtle);
 }
+/* Into the app: blue, with a line under it for the pointer only. A title that no id was written for has a dashed one. */
+.doc-prose :is(a[data-document], .doc-wikilink) {
+	color: var(--color-blue);
+	text-decoration: none;
+	text-underline-offset: 3px;
+	text-decoration-color: currentcolor;
+	cursor: pointer;
+}
+.doc-prose :is(a[data-document], .doc-wikilink):hover {
+	text-decoration-line: underline;
+}
+.doc-prose span.doc-wikilink {
+	text-decoration: underline dashed 1px;
+}
+.doc-prose span.doc-wikilink:hover {
+	text-decoration-style: solid;
+}
+.doc-prose .doc-wikilink.ProseMirror-selectednode {
+	outline: none;
+	border-radius: var(--radius-xs);
+	background: var(--selection);
+}
 .doc-prose :not(pre) > code {
 	font-family: var(--font-mono);
 	font-size: var(--text-ui);
@@ -420,7 +442,7 @@
 	--active-words: #622e32;
 	--active-ink: #ffc6c6;
 }
-.doc-prose :is(hr, .doc-image, .doc-block-source, .doc-inline-source).doc-replaced {
+.doc-prose :is(hr, .doc-image, .doc-block-source, .doc-inline-source, .doc-wikilink).doc-replaced {
 	outline: 2px solid var(--color-del);
 	outline-offset: 2px;
 }
@@ -486,7 +508,7 @@
 .doc-prose pre .doc-del {
 	margin-right: 2px;
 }
-.doc-prose :is(hr, .doc-image, .doc-block-source, .doc-inline-source).doc-add {
+.doc-prose :is(hr, .doc-image, .doc-block-source, .doc-inline-source, .doc-wikilink).doc-add {
 	outline: 2px solid var(--color-add);
 	outline-offset: 2px;
 }

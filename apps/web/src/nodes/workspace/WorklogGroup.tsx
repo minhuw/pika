@@ -354,6 +354,7 @@ const TOOL_VERBS: ReadonlyMap<string, string> = new Map(
 			["Listed documents", ["document_list"]],
 			["Created document", ["document_create"]],
 			["Read document", ["document_read"]],
+			["Read document links", ["document_links"]],
 			["Viewed document", ["document_picture"]],
 			["Updated document", ["document_script"]],
 			["Edited document", ["document_edit"]],

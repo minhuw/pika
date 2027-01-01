@@ -134,6 +134,7 @@ const DOCUMENT_TOOL_LABELS: Readonly<Record<string, string>> = {
 	document_list: "Listed documents",
 	document_create: "Created document",
 	document_read: "Read document",
+	document_links: "Read document links",
 	document_picture: "Viewed document",
 	document_script: "Updated document",
 	document_edit: "Edited document",
@@ -168,6 +169,7 @@ function documentSummary(call: ToolCall): string {
 			const proposal = argString(call, "proposal");
 			return proposal ? `proposal ${proposal}` : "";
 		}
+		case "document_links":
 		case "document_output":
 			return "";
 		case "document_comments":

@@ -27,6 +27,7 @@ import { DocumentsWorkspace } from "../DocumentsWorkspace";
 import { errorText } from "../hooks";
 import type { DocumentAgents, DocumentAgentTarget, DocumentKeys, DocumentMachines } from "../host";
 import { DOCUMENT_TYPE_INFO, loadMode, MODE_LOADERS, type ModeLoaders } from "../registry";
+import { seedLibrary } from "./librarySample";
 
 declare global {
 	interface Window {
@@ -93,8 +94,10 @@ export function DocumentsDev({ type }: { type: string }) {
 						},
 					],
 				});
+				// `?library` adds folders and documents that link to each other; `&library=2000` adds so many more.
+				const size = new URLSearchParams(location.search).get("library");
 				window.pikaDocuments = memory;
-				setBackend(memory);
+				setBackend(size === null || type !== "text" ? memory : { ...memory, client: seedLibrary(memory, Number(size)) });
 			})
 			.catch((reason: unknown) => setError(errorText(reason)));
 	}, [loaders, type]);

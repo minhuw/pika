@@ -1,5 +1,6 @@
 /** Markdown typed in the rich view: "# ", "- ", "[ ] ", "```", "**bold**", and the like. */
-import { schema } from "@pika/docs-text/rich";
+import { parseWikilink } from "@pika/docs-text";
+import { insertWikilink, schema } from "@pika/docs-text/rich";
 import { InputRule, inputRules, textblockTypeInputRule, wrappingInputRule } from "prosemirror-inputrules";
 import type { MarkType } from "prosemirror-model";
 import type { Plugin } from "prosemirror-state";
@@ -47,6 +48,17 @@ export function markdownRules(): Plugin {
 			}),
 			new InputRule(/(^|[^\\$])\$([^\s$](?:[^$]*[^\s$\\])?)\$$/, (state, match, start, end) => {
 				return state.tr.replaceWith(start + match[1].length, end, nodes.math_inline.create({ tex: match[2] }));
+			}),
+			// Without this, brackets that were typed stay text, and are escaped in the source.
+			new InputRule(/\[\[[^[\]]+\]\]$/, (state, match, start, end) => {
+				const link = parseWikilink(match[0]);
+				if (
+					!link ||
+					state.doc.rangeHasMark(start, end, marks.code) ||
+					state.doc.textBetween(Math.max(0, start - 1), start, "\n", " ") === "!"
+				)
+					return null;
+				return insertWikilink(state.tr, start, end, link) ?? null;
 			}),
 			new InputRule(/\[([^[\]]+)\]\(([^\s()]+)\)$/, (state, match, start, end) => {
 				if (start > 0 && state.doc.textBetween(start - 1, start, "\n", " ") === "!") return null;

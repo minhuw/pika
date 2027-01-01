@@ -1,5 +1,14 @@
 import { useQuery } from "@tanstack/react-query";
-import { type Dispatch, type MutableRefObject, type ReactNode, type SetStateAction, useEffect, useMemo, useState } from "react";
+import {
+	type ComponentProps,
+	type Dispatch,
+	type MutableRefObject,
+	type ReactNode,
+	type SetStateAction,
+	useEffect,
+	useMemo,
+	useState,
+} from "react";
 import type { NavigateFunction } from "react-router";
 import { useShallow } from "zustand/react/shallow";
 import { cloudConversationTitle } from "../../cloud/useCloudConversations";
@@ -153,6 +162,9 @@ export interface WorkspaceDialogsLayerProps extends ClientSettingsOverlayProps {
 	onSelectConversation: (id: string) => void;
 	onSelectChatroom?: (roomName: string) => void;
 	onOpenChatrooms?: () => void;
+	/** Cloud documents by title. Absent where documents are off. */
+	searchDocuments?: ComponentProps<typeof QuickOpen>["searchDocuments"];
+	onSelectDocument?: (id: string) => void;
 	newTerminal: (node: string, place: string, groupId?: string, argv?: string[]) => void;
 	/** @deprecated Retained for prop compatibility; model providers now open unified tenant settings. */
 	handleConnectProvider?: (nodeId: string, providerId?: string) => void;
@@ -196,6 +208,8 @@ export function WorkspaceDialogsLayer(props: WorkspaceDialogsLayerProps) {
 		onSelectConversation,
 		onSelectChatroom,
 		onOpenChatrooms,
+		searchDocuments,
+		onSelectDocument,
 		relayOn = false,
 		newTerminal,
 		refreshWorkspaces,
@@ -322,6 +336,15 @@ export function WorkspaceDialogsLayer(props: WorkspaceDialogsLayerProps) {
 					threads={quickOpenThreads}
 					conversations={quickOpenConversations}
 					{...(relayOn ? { chatrooms: quickOpenChatrooms } : {})}
+					{...(searchDocuments && onSelectDocument
+						? {
+								searchDocuments,
+								onPickDocument: (id: string) => {
+									shell.setQuickOpen(false);
+									onSelectDocument(id);
+								},
+							}
+						: {})}
 					onClose={() => shell.setQuickOpen(false)}
 					onPickThread={(key) => {
 						shell.setQuickOpen(false);

@@ -55,6 +55,9 @@ Element.prototype.scrollTo = function scrollTo(this: Element, options?: ScrollTo
 	this.dispatchEvent(new Event("scroll"));
 } as Element["scrollTo"];
 
+// Menus and lists keep their chosen item in view.
+Element.prototype.scrollIntoView ??= () => {};
+
 // jsdom has no ResizeObserver; terminal, editor, and layout views observe container size changes.
 class NoopResizeObserver implements ResizeObserver {
 	observe(): void {}

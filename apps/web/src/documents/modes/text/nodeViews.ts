@@ -7,6 +7,7 @@ import { keepLoading, LateError, onConnectionBack } from "../../../lib/late";
 import { followField } from "../../../lib/plainField";
 import { OutboxField } from "../../../lib/useField";
 import { sessionHolderOf, sessionPlaceOf } from "../../sessionHolder";
+import { wikilinkWords } from "./links";
 import { localImagesOf } from "./localImages";
 import { ASSET_SCHEME, isDark, renderDiagram, renderMath, showImage } from "./render";
 
@@ -405,6 +406,31 @@ class ImageView implements NodeView {
 	}
 }
 
+/** `[[Title]]` reads as a link. What a click on it does is a matter of the view around it (`links.ts`). */
+class WikilinkView implements NodeView {
+	readonly dom = element("span", "doc-wikilink");
+	constructor(private node: Node) {
+		this.dom.contentEditable = "false";
+		this.dom.setAttribute("role", "link");
+		this.show();
+	}
+	private show(): void {
+		const { raw } = this.node.attrs;
+		this.dom.dataset.wikilink = raw;
+		this.dom.title = raw;
+		this.dom.textContent = wikilinkWords(this.node);
+	}
+	update(node: Node): boolean {
+		if (node.type !== this.node.type) return false;
+		this.node = node;
+		this.show();
+		return true;
+	}
+	ignoreMutation(): boolean {
+		return true;
+	}
+}
+
 export function nodeViews(session: DocumentSession): Record<string, NodeViewConstructor> {
 	const code: NodeViewConstructor = (node, view, getPos) => new CodeView(node, view, getPos);
 	const source =
@@ -419,5 +445,6 @@ export function nodeViews(session: DocumentSession): Record<string, NodeViewCons
 		raw_inline: source("source"),
 		raw_block: source("source"),
 		image: (node) => new ImageView(node, session),
+		wikilink: (node) => new WikilinkView(node),
 	};
 }

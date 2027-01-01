@@ -33,8 +33,11 @@ import { Pressable } from "../components/ui/pressable";
 import { useFailure } from "../lib/hooks";
 import { sanitize } from "../nodes/contract";
 import { DocumentTrashView } from "./DocumentTrashView";
+import { MoveToFolderDialog } from "./FolderDialogs";
 import { edits, editsAtRisk, notSaved, takeHeld } from "./held";
 import { errorText, isComposing, useStore } from "./hooks";
+import { FilterChips, TagMenu } from "./LibraryFilters";
+import { type DocumentFilter, LIST_KEY, useFolders } from "./library";
 import type { DocumentMode, ModeExport } from "./mode";
 import { type DocumentOutboxCounts, useDocumentOutboxCounts } from "./OnlyHere";
 import { authorName, Time } from "./parts";
@@ -45,11 +48,11 @@ import { exportDocument, exportsUnopened, formatFor, importDocument } from "./tr
 import { type TrashCapability, trashOf } from "./trash";
 
 /** Both lists: the server's under "server", this device's under "local". */
-const LIST_KEY = ["documents"] as const;
 const TRASH_KEY = [...LIST_KEY, "trash"] as const;
 const TRASH_COUNT_KEY = [...LIST_KEY, "trash-count"] as const;
 const LOCAL_KEY = [...LIST_KEY, "local"] as const;
 const SEARCH_DELAY_MS = 200;
+const NO_FILTER: DocumentFilter = {};
 const UNKNOWN_TRASH_CAPABILITY: Store<TrashCapability> = createStore<TrashCapability>("unknown");
 
 /** What each type is good for, in the menu "New document". */
@@ -64,7 +67,12 @@ const GOOD_FOR: Readonly<Record<KnownDocumentType, string>> = {
 };
 
 /** One of this device. `count`: how many edits only this device has, as the title of the open document says it; undefined for typed text. */
-type DeviceDocument = LocalDocument & { isOnlyHere?: boolean; count?: number | undefined };
+type DeviceDocument = LocalDocument & {
+	isOnlyHere?: boolean;
+	count?: number | undefined;
+	/** The summary is from the server's list, which names the folder. One of this device does not. */
+	isListed?: boolean;
+};
 const titleOf = ({ summary, deleted }: LocalDocument): string =>
 	deleted && !summary ? "Title not known" : sanitize(summary?.title ?? "") || "Untitled";
 const waitingFirst = (a: LocalDocument, b: LocalDocument): number =>
@@ -152,6 +160,8 @@ export function DocumentsList({
 	cameFrom,
 	startInTrash = false,
 	onLeaveTrash,
+	filter = NO_FILTER,
+	onFilter,
 }: {
 	client: DocumentsClient;
 	loaders: ModeLoaders;
@@ -161,6 +171,8 @@ export function DocumentsList({
 	/** Trash has an address (`?trash=1`), which leads here. */
 	startInTrash?: boolean;
 	onLeaveTrash?: () => void;
+	filter?: DocumentFilter;
+	onFilter?: (filter: DocumentFilter) => void;
 }) {
 	const queryClient = useQueryClient();
 	const atRisk = useStore(editsAtRisk(client));
@@ -168,10 +180,19 @@ export function DocumentsList({
 	const [search, setSearch] = useState("");
 	const [query, setQuery] = useState("");
 	const [renaming, setRenaming] = useState<string | null>(null);
+	const [moving, setMoving] = useState<{ id: string; title: string; folder: string | undefined } | null>(null);
+	const { folder, tag } = filter;
+	const isFiltered = folder !== undefined || tag !== undefined;
 	const [deleting, setDeleting] = useState<LocalDocument | null>(null);
 	const [acknowledged, setAcknowledged] = useState(false);
 	const [discarding, setDiscarding] = useState<DeviceDocument | null>(null);
 	const [showTrash, setShowTrash] = useState(startInTrash);
+	const [shownFilter, setShownFilter] = useState(filter);
+	// A folder in the sidebar leads out of Trash.
+	if (filter !== shownFilter) {
+		setShownFilter(filter);
+		setShowTrash(false);
+	}
 	const toast = useToast();
 	const [busy, setBusy] = useState<string | null>(null);
 	const [error, setError] = useState<string | null>(null);
@@ -192,9 +213,14 @@ export function DocumentsList({
 	useEffect(() => editsAtRisk(client).subscribe(() => void queryClient.invalidateQueries({ queryKey: LOCAL_KEY })), [client, queryClient]);
 
 	const list = useInfiniteQuery({
-		queryKey: [...LIST_KEY, "server", query],
+		queryKey: [...LIST_KEY, "server", query, folder ?? null, tag ?? null],
 		queryFn: async ({ pageParam }) => {
-			const page = await client.list({ ...(query ? { query } : {}), ...(pageParam ? { cursor: pageParam } : {}) });
+			const page = await client.list({
+				...(query ? { query } : {}),
+				...(folder === undefined ? {} : { folder }),
+				...(tag === undefined ? {} : { tag }),
+				...(pageParam ? { cursor: pageParam } : {}),
+			});
 			learnTypes(client, page);
 			return page;
 		},
@@ -207,6 +233,7 @@ export function DocumentsList({
 		networkMode: "always",
 		refetchOnReconnect: "always",
 	});
+	const folders = useFolders(client);
 	/** The server's Trash behind this client, when it has one: the count that names the entry at the foot of the list. */
 	const trashClient = trashOf(client);
 	const trashCapability = useStore(trashClient?.trashCapability ?? UNKNOWN_TRASH_CAPABILITY);
@@ -246,8 +273,10 @@ export function DocumentsList({
 		const known = new Map(local.map((item) => [item.id, item]));
 		const listed = (list.data?.pages ?? [])
 			.flatMap((page) => page.items)
-			.map((summary) => ({ ...(known.get(summary.id) ?? withCount({ id: summary.id, waiting: 0 })), summary }));
+			.map((summary) => ({ ...(known.get(summary.id) ?? withCount({ id: summary.id, waiting: 0 })), summary, isListed: true }));
 		const ids = new Set(listed.map(({ id }) => id));
+		// Only the server knows what is in a folder or has a tag.
+		if (isFiltered) return listed;
 		// The server's answer decides which documents there are, except for those with edits it does not have.
 		return [...found.filter(({ id, isOnlyHere, deleted }) => (isOnlyHere || deleted) && !ids.has(id)).sort(waitingFirst), ...listed];
 	})();
@@ -345,6 +374,8 @@ export function DocumentsList({
 		rows[at + (event.key === "ArrowDown" ? 1 : -1)]?.focus();
 	};
 
+	/** With the folders, which failed like the list. */
+	const refetchAll = () => queryClient.invalidateQueries({ queryKey: LIST_KEY });
 	const tryAgain = (refetch: () => unknown) => (
 		<Button type="button" size="sm" variant="outline" className="ml-2" onClick={() => void refetch()}>
 			Try again
@@ -398,6 +429,7 @@ export function DocumentsList({
 							data-search-documents=""
 						/>
 					</div>
+					{folders && onFilter && <TagMenu client={client} filter={filter} onFilter={onFilter} />}
 					<DropdownMenu onOpenChange={(open) => open && loadFormats()}>
 						<DropdownMenuTrigger
 							render={
@@ -446,6 +478,11 @@ export function DocumentsList({
 					/>
 				</div>
 
+				{isFiltered && onFilter && (
+					<div className="mt-3">
+						<FilterChips filter={filter} onFilter={onFilter} />
+					</div>
+				)}
 				{error && (
 					<div className="mt-4" role="alert">
 						<Callout tone="red">{error}</Callout>
@@ -462,8 +499,8 @@ export function DocumentsList({
 							tone={unreachable ? "neutral" : "yellow"}
 							title={unreachable ? "The server cannot be reached" : "The documents could not be loaded"}
 						>
-							{!unreachable && `${errorText(failure)} `}These are the documents on this device.
-							{tryAgain(list.refetch)}
+							{!unreachable && `${errorText(failure)} `}These are {isFiltered ? "all documents" : "the documents"} on this device.
+							{tryAgain(refetchAll)}
 						</Callout>
 					</div>
 				) : (
@@ -503,13 +540,17 @@ export function DocumentsList({
 					<div className="mt-4" role="alert">
 						<Callout tone="red" title="The documents could not be loaded">
 							{errorText(failure)}
-							{tryAgain(list.refetch)}
+							{tryAgain(refetchAll)}
 						</Callout>
 					</div>
 				) : documents.length === 0 ? (
 					<div className="py-20 text-center" data-documents-empty="">
 						<h2 className="text-read font-semibold break-words text-ink">
-							{query ? `No document${onDevice ? " on this device" : ""} is called "${query}"` : "No documents yet"}
+							{query
+								? `No document${onDevice ? " on this device" : isFiltered ? " here" : ""} is called "${query}"`
+								: isFiltered
+									? "No documents here"
+									: "No documents yet"}
 						</h2>
 						{query ? (
 							<Button
@@ -523,6 +564,10 @@ export function DocumentsList({
 								data-clear-search=""
 							>
 								Clear search
+							</Button>
+						) : isFiltered ? (
+							<Button type="button" variant="outline" className="mt-3" onClick={() => onFilter?.({})} data-clear-filter="">
+								Show all documents
 							</Button>
 						) : (
 							<>
@@ -601,7 +646,13 @@ export function DocumentsList({
 														)}
 														{mark && summary && " · "}
 														{canOpen
-															? [info?.label, editor && `Edited by ${editor === "You" ? "you" : editor}`].filter(Boolean).join(" · ")
+															? [
+																	info?.label,
+																	summary?.folder && sanitize(summary.folder),
+																	editor && `Edited by ${editor === "You" ? "you" : editor}`,
+																]
+																	.filter(Boolean)
+																	.join(" · ")
 															: "This version of pika cannot open this type"}
 													</span>
 												</span>
@@ -642,6 +693,17 @@ export function DocumentsList({
 													{!item.deleted && (
 														<DropdownMenuItem onClick={() => setRenaming(item.id)} data-rename-document="">
 															Rename
+														</DropdownMenuItem>
+													)}
+													{folders && summary && !item.deleted && (
+														<DropdownMenuItem
+															onClick={() =>
+																// In the server's list, no folder is the root. Elsewhere it is only not known.
+																setMoving({ id: item.id, title: summary.title, folder: summary.folder ?? (item.isListed ? "" : undefined) })
+															}
+															data-move-document=""
+														>
+															Move to folder…
 														</DropdownMenuItem>
 													)}
 													{type && !exports[type] && <DropdownMenuItem disabled>Export…</DropdownMenuItem>}
@@ -697,6 +759,16 @@ export function DocumentsList({
 					</div>
 				)}
 			</div>
+			{moving && (
+				<MoveToFolderDialog
+					client={client}
+					document={moving}
+					onClose={() => {
+						returnTo.current = moving.id;
+						setMoving(null);
+					}}
+				/>
+			)}
 			{deleting && (
 				<ConfirmDialog
 					title={trashable ? `Move "${titleOf(deleting)}" to Trash?` : `Delete "${titleOf(deleting)}"?`}

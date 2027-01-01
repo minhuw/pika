@@ -805,6 +805,7 @@ describe("WorklogGroupView default-folded thinking & tool calls", () => {
 	it("summarizes and renders document_* tool calls cleanly in non-docked WorklogGroupView without raw doc IDs", () => {
 		const docId = "doc_cXfL1iNUSPXVh0001";
 		expect(summarizeToolCall("document_output", { documentId: docId })).toEqual({ verb: "Checked document output", summary: "" });
+		expect(summarizeToolCall("document_links", { documentId: docId, depth: 2 })).toEqual({ verb: "Read document links", summary: "" });
 		expect(summarizeToolCall("document_picture", { documentId: docId })).toEqual({ verb: "Viewed document", summary: "" });
 		expect(summarizeToolCall("document_picture", { documentId: docId, address: "slide-3" })).toEqual({
 			verb: "Viewed document",

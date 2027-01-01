@@ -17,6 +17,7 @@ import type { ComponentType, ReactNode } from "react";
 import type * as Y from "yjs";
 import type { Changed } from "./canvas/changedPlace";
 import type { DocumentMachines } from "./host";
+import type { DocumentLinking } from "./library";
 import type { ProposalActions } from "./ProposalCard";
 
 /** The content of a table is not in the `Y.Doc`, so it has no `DocumentTypeModule`: `session.anchors` says where its places are. */
@@ -130,6 +131,8 @@ export interface ModeShell {
 	/** The two actions on the selection, for a mode that shows them itself (`ModeSelection.ownActions`). Absent where the viewer may not. */
 	startComment?(): void;
 	askAboutSelection?(): void;
+	/** Links to other documents. Absent for the files of a checkout, which are no documents of the library. */
+	links?: DocumentLinking;
 	/** Absent where the shell has no nodes to offer; its list is empty while none is connected. */
 	machines?: DocumentMachines;
 }

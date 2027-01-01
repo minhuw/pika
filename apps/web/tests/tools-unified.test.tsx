@@ -89,6 +89,7 @@ const REGISTRY_CASES: [string, string][] = (
 				"document_list",
 				"document_create",
 				"document_read",
+				"document_links",
 				"document_picture",
 				"document_script",
 				"document_edit",
@@ -216,13 +217,18 @@ describe("Unified extension tool renderers in Archive (ToolView) and Agent View 
 		expect(row.querySelector('pre[data-language="json"]')).toBeNull();
 	});
 
-	it("document_output, document_picture, and document_script render clean labels in WorklogGroupView and Archive without raw doc IDs", () => {
+	it("document_output, document_links, document_picture, and document_script render clean labels in WorklogGroupView and Archive without raw doc IDs", () => {
 		const docId = "doc_cXfL1iNUSPXVh9999";
 
 		const outWl = openWorklog("document", "document_output", { documentId: docId }, "It compiled (tectonic).", { durationMs: 45 });
 		const outRow = outWl.open(["Checked document output", "45ms"]);
 		expect(outRow.textContent).not.toContain("document_output");
 		expect(outRow.textContent).not.toContain(docId);
+
+		const linksWl = openWorklog("document", "document_links", { documentId: docId, depth: 2 }, "No links and no tags.", { durationMs: 30 });
+		const linksRow = linksWl.open(["Read document links", "30ms"]);
+		expect(linksRow.textContent).not.toContain("document_links");
+		expect(linksRow.textContent).not.toContain(docId);
 
 		const picWl = openWorklog("document", "document_picture", { documentId: docId, address: "slide-2" }, "Slide 2, 1280×720 pixels", {
 			durationMs: 80,

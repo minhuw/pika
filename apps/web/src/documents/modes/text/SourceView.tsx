@@ -1,5 +1,5 @@
 /** The Markdown itself in Monaco, on the same text as the rich view. Loaded with the first look at the source. */
-import { createTextAnchor, diffText, outerChange, resolveAnchorRange, sourceOf, writeSource } from "@pika/docs-text";
+import { createTextAnchor, diffText, formatDocumentLink, outerChange, resolveAnchorRange, sourceOf, writeSource } from "@pika/docs-text";
 import type { DocAnchor } from "@pika/documents";
 import { useEffect, useLayoutEffect, useRef } from "react";
 import type * as Y from "yjs";
@@ -9,7 +9,9 @@ import { monaco, themeName } from "../../../nodes/monaco/setup";
 import type { ModeProps } from "../../mode";
 import { type Delta, mapOffset, mapRange, writeHeld } from "./binding";
 import { isImage, uploadImages } from "./images";
+import { canLinkAt, holdWikilink, linkAt, typedLink, writeResolved } from "./links";
 import { undoOf, undoStep, viewStore } from "./state";
+import { WikilinkMenu } from "./WikilinkMenu";
 
 export default function SourceView({ session, shell }: ModeProps) {
 	const place = useRef<HTMLDivElement>(null);
@@ -138,6 +140,7 @@ export default function SourceView({ session, shell }: ModeProps) {
 			}
 			mark();
 			select();
+			readLink(false);
 		};
 		const begin = () => {
 			if (held && isCancelled()) {
@@ -221,7 +224,93 @@ export default function SourceView({ session, shell }: ModeProps) {
 			const anchor = createTextAnchor(doc, from, to);
 			shellRef.current.setSelection({ anchor, quote: anchor.quote, label: anchor.label, rect: () => rectOf(anchor) });
 		};
+		const rectAt = (offset: number): DOMRect => {
+			const frame = editor.getDomNode()!.getBoundingClientRect();
+			const at = editor.getScrolledVisiblePosition(model.getPositionAt(offset));
+			return new DOMRect(frame.left + (at?.left ?? 0), frame.top + (at?.top ?? 0), 0, at?.height ?? 0);
+		};
+		/** The `[[` before the caret, and what is typed behind it. */
+		const typedLinkAt = () => {
+			const at = editor.getSelection()?.isEmpty() ? editor.getPosition() : null;
+			const query = at ? typedLink(model.getLineContent(at.lineNumber).slice(0, at.column - 1)) : undefined;
+			if (!at || query === undefined) return undefined;
+			const to = model.getOffsetAt(at);
+			return { from: to - query.length - 2, to, query };
+		};
+		/** `[[` opens the menu of documents, as in the rich view. */
+		let typed = false;
+		/** How many of the last brackets typed the editor closed by itself: both, one, or none. Those go with what was typed. */
+		let closing = 0;
+		let closed = 0;
+		const readLink = (isTyped: boolean) => {
+			// It stays while an input method composes a title, and follows once that is written.
+			if (held) return;
+			const { link: open } = store.getState();
+			const { links, readOnly } = shellRef.current;
+			const now = links && !readOnly ? typedLinkAt() : undefined;
+			if (!now) return open && store.setState({ link: undefined });
+			if (!open && (!isTyped || now.query !== "" || !canLinkAt(model.getValue(), now.from, now.to))) return;
+			if (!open) closed = Math.min(closing, 2);
+			const put = (write: (query: string) => string) => {
+				// Unfinished letters of an input method are at rest without the focus.
+				if (held && document.activeElement instanceof HTMLElement) document.activeElement.blur();
+				settle();
+				// Others can have written since the menu was drawn.
+				const place = typedLinkAt();
+				if (place) {
+					const source = model.getValue();
+					let end = place.to;
+					while (end < place.to + closed && source[end] === "]") end += 1;
+					const range = monaco.Range.fromPositions(model.getPositionAt(place.from), model.getPositionAt(end));
+					editor.pushUndoStop();
+					editor.executeEdits("link", [{ range, text: write(place.query) }], ([done]) => [
+						monaco.Selection.fromPositions(done!.range.getEndPosition()),
+					]);
+				}
+				editor.focus();
+			};
+			store.setState({
+				link: {
+					query: now.query,
+					keys: editor.getDomNode()!,
+					rect: () => rectAt(typedLinkAt()?.from ?? now.from),
+					insert: (target) => put(() => formatDocumentLink(target)),
+					// As it was typed: in a table the bar may be escaped.
+					insertTitle: () => put((query) => `[[${query.trim()}]]`),
+				},
+			});
+		};
+		/** With ⌘ or Ctrl, as for every link in an editor of code; the plain click puts the caret there. */
+		const pressSource = (position: monaco.Position): boolean => {
+			const { links } = shellRef.current;
+			const source = model.getValue();
+			const link = links && !held ? linkAt(source, model.getOffsetAt(position)) : undefined;
+			if (!links || !link) return false;
+			if (link.kind === "resolved") links.open(link.targetDocId);
+			else {
+				const find = holdWikilink(doc, link.from);
+				links.follow(link.targetTitle, rectAt(link.from), (found) => {
+					if (model.isDisposed() || shellRef.current.readOnly) return;
+					settle();
+					const at = find();
+					if (at) writeResolved(session, at, found);
+				});
+			}
+			return true;
+		};
 		const subscriptions = [
+			model.onDidChangeContent(({ changes: [change] }) => {
+				if (applying) return;
+				typed = true;
+				if (change?.text === "[]") closing += 1;
+				else if (change?.text !== "[") closing = 0;
+			}),
+			// It comes after the change that moved the caret.
+			editor.onDidChangeCursorPosition(() => {
+				if (!typed) closing = 0;
+				readLink(typed);
+				typed = false;
+			}),
 			model.onDidChangeContent((event) => {
 				if (applying || held) return;
 				// Offsets of one event all refer to the text before it; from the end, none moves another.
@@ -250,7 +339,9 @@ export default function SourceView({ session, shell }: ModeProps) {
 				undoStep(session, step);
 			}),
 			editor.onDidChangeCursorSelection(select),
-			editor.onMouseUp(({ target }) => {
+			editor.onMouseUp(({ target, event }) => {
+				const isFollowing = event.leftButton && (event.metaKey || event.ctrlKey || shellRef.current.readOnly);
+				if (isFollowing && target.position && editor.getSelection()?.isEmpty() && pressSource(target.position)) return;
 				const hit = target.position && editor.getSelection()?.isEmpty() ? markAt(target.position) : undefined;
 				if (hit?.kind === "thread") shellRef.current.activateThread(hit.id);
 				else if (hit) shellRef.current.activateChange(hit.id);
@@ -321,7 +412,7 @@ export default function SourceView({ session, shell }: ModeProps) {
 			text.unobserve(observe);
 			frame.removeEventListener("paste", onPaste, true);
 			for (const subscription of subscriptions) subscription.dispose();
-			if (store.getState().goTo === goTo) store.setState({ goTo: undefined, finish: undefined });
+			if (store.getState().goTo === goTo) store.setState({ goTo: undefined, finish: undefined, link: undefined });
 			editor.dispose();
 			model.dispose();
 		};
@@ -338,5 +429,10 @@ export default function SourceView({ session, shell }: ModeProps) {
 		void changes;
 		live.current?.mark();
 	}, [threads, changes]);
-	return <div ref={place} className="doc-source min-h-0 min-w-0 flex-1" data-text-view="source" />;
+	return (
+		<>
+			<div ref={place} className="doc-source min-h-0 min-w-0 flex-1" data-text-view="source" />
+			<WikilinkMenu session={session} shell={shell} />
+		</>
+	);
 }

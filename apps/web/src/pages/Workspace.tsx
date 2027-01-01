@@ -1026,6 +1026,13 @@ function NodesWorkspaceContent({ routeView, documentsEnabled }: { routeView: Wor
 		enabled: commandPaletteOpen && relayOn && !paletteSigningOut,
 		staleTime: 10_000,
 	});
+	const searchDocuments = useCallback(
+		async (query: string) => {
+			const { documentsClientFor } = await loadDocumentsClient();
+			return (await documentsClientFor(api).list({ ...(query ? { query } : {}), limit: 50 })).items;
+		},
+		[api],
+	);
 	const paletteDocumentsQuery = useQuery({
 		queryKey: ["documents", "palette", api.url("")],
 		queryFn: async () => {
@@ -1533,6 +1540,7 @@ function NodesWorkspaceContent({ routeView, documentsEnabled }: { routeView: Wor
 				}}
 				onSelectChatroom={cmd.handleSelectChatroom}
 				onOpenChatrooms={() => cmd.handleSelectDomain("chatrooms")}
+				{...(documentsEnabled && api ? { searchDocuments, onSelectDocument: (id: string) => navigate(documentWorkspaceUrl(id)) } : {})}
 				newTerminal={newTerminal}
 				handleConnectProvider={handleConnectProvider}
 				refreshWorkspaces={serverWorkspaces.refreshWorkspaces}
