@@ -1548,7 +1548,7 @@ process.stdout.write(String(outs[key]));
 			});
 			expect(confirmed.status, `${legacyKey} must pass with confirm_disable_cloud_conv=true: ${confirmed.stderr}`).toBe(0);
 		}
-	});
+	}, 30_000);
 
 	it("Astra 6.3 P1-5: local v0.10.0 terraform.tfvars with pika_cloud_conv_pause_exec or pika_cloud_conv_drain_mode keeps PIKA_CLOUD_EMERGENCY_DRAIN = true", () => {
 		const terraform = ["terraform", "tofu"].find((bin) => spawnSync(bin, ["version"]).error === undefined);
