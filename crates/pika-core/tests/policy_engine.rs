@@ -1395,7 +1395,7 @@ fn soul_md_8192_byte_boundary_and_4096_token_prompt_budget_boundary() {
 }
 
 #[test]
-fn proposer_owner_schedule_allow_ask_contract_matches_33_docs_24_nodocs() {
+fn proposer_owner_schedule_allow_ask_contract_matches_34_docs_24_nodocs() {
     use PolicyEffect::{Allow, Ask, Deny};
 
     let ctx = bot_ctx(
@@ -1406,11 +1406,12 @@ fn proposer_owner_schedule_allow_ask_contract_matches_33_docs_24_nodocs() {
     );
     let map = resolve_conversation_tool_effects(&ctx, None);
     assert_eq!(map.len(), CONVERSATION_RUNTIME_TOOLS.len());
-    assert_eq!(map.len(), 35);
+    assert_eq!(map.len(), 36);
     assert_eq!(map["memory_forget"], Deny);
     assert_eq!(map["document_edit"], Ask);
     assert_eq!(map["document_script"], Ask);
     assert_eq!(map["document_upload"], Allow);
+    assert_eq!(map["document_links"], Allow);
     assert_eq!(map["memory_save"], Ask);
     assert_eq!(map["cloud_mcp_call"], Ask);
     assert_eq!(map["agent_spawn"], Allow);
@@ -1422,14 +1423,15 @@ fn proposer_owner_schedule_allow_ask_contract_matches_33_docs_24_nodocs() {
         .copied()
         .filter(|tool| matches!(map[*tool], Allow | Ask))
         .collect();
-    assert_eq!(allow_or_ask.len(), 34);
+    assert_eq!(allow_or_ask.len(), 35);
     assert!(!allow_or_ask.contains(&"memory_forget"));
-    // 9 registered `DOCUMENT_TOOLS` + 24 non-document tools = 33 with docs; 24 without docs
+    // 10 registered `DOCUMENT_TOOLS` + 24 non-document tools = 34 with docs; 24 without docs
     // (`document_upload` is allowed in the Rust map but not registered in `pika-conv`).
     let doc_tools = [
         "document_list",
         "document_create",
         "document_read",
+        "document_links",
         "document_picture",
         "document_script",
         "document_edit",
@@ -1442,7 +1444,7 @@ fn proposer_owner_schedule_allow_ask_contract_matches_33_docs_24_nodocs() {
             .iter()
             .filter(|tool| doc_tools.contains(tool))
             .count(),
-        9
+        10
     );
     assert_eq!(
         allow_or_ask
@@ -1461,10 +1463,10 @@ fn proposer_owner_schedule_allow_ask_contract_matches_33_docs_24_nodocs() {
 fn every_rfc014_section_7_tool_maps_accurately_and_unknown_tools_fail_closed() {
     use Capability::*;
 
-    // Documents (all 10 + delete)
+    // Documents (all 11 + delete)
     assert_eq!(tool_to_capability("document_list", None).unwrap().capabilities(), &[DocList]);
     assert_eq!(tool_to_capability("document_create", None).unwrap().capabilities(), &[DocCreate]);
-    for read_tool in ["document_read", "document_picture", "document_output", "document_comments"] {
+    for read_tool in ["document_read", "document_links", "document_picture", "document_output", "document_comments"] {
         assert_eq!(tool_to_capability(read_tool, None).unwrap().capabilities(), &[DocRead]);
     }
     assert_eq!(tool_to_capability("document_reply", None).unwrap().capabilities(), &[DocComment]);
@@ -1912,6 +1914,7 @@ fn resolve_concrete_node_bounds_enforces_4_bounds_strict_allow_deny_and_ask_user
     assert!(reader_bounds.allowed_tools.contains(&"fff-multi-grep".to_owned()));
     assert!(reader_bounds.allowed_tools.contains(&"magpie_quota".to_owned()));
     assert!(reader_bounds.allowed_tools.contains(&"document_read".to_owned()));
+    assert!(reader_bounds.allowed_tools.contains(&"document_links".to_owned()));
     assert!(reader_bounds.allowed_tools.contains(&"document_reply".to_owned()));
     assert!(!reader_bounds.allowed_tools.contains(&"write".to_owned()));
     assert!(!reader_bounds.allowed_tools.contains(&"bash".to_owned()));

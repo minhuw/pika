@@ -123,7 +123,7 @@ export type DocumentCalls = Pick<
 	| "getOutput"
 	| "agentOutput"
 >;
-type LibraryCalls = Pick<LibraryObject, "reserve" | "update" | "list" | "listTrash" | "trash" | "restore" | "delete" | "disconnectAll">;
+type LibraryCalls = Pick<LibraryObject, "reserve" | "update" | "list" | "listTrash" | "trash" | "restore" | "delete" | "disconnectAll" | "setFolder" | "listFolders" | "renameFolder" | "resolve" | "links" | "graph">;
 async function libraryOf(env: Env, uid: string): Promise<LibraryCalls> {
 	const stub: unknown = env.LIBRARY_DO.getByName(await libraryName(uid));
 	return stub as LibraryCalls;
@@ -133,7 +133,7 @@ async function documentOf(env: Env, uid: string, id: string): Promise<DocumentCa
 	return stub as DocumentCalls;
 }
 
-/** Everything an agent may do to an existing document, besides GET `picture`. */
+/** Everything an agent may do to an existing document, besides GET `picture` and GET `links`. */
 const AGENT_ACTIONS = new Set(["read", "script", "edit", "comments", "reply", "assets", "output"]);
 
 interface Call {
@@ -178,6 +178,14 @@ function parseBoolQuery(raw: string | null, name: string): boolean {
 	throw new DocumentError("invalid_request", `\`${name}\` must be a boolean`);
 }
 
+/** How far around a document to look; undefined when nobody asked. */
+function linkDepth(raw: string | null): 1 | 2 | undefined {
+	if (raw === null || raw === "") return undefined;
+	const depth = Number(raw);
+	if (depth !== 1 && depth !== 2) throw new DocumentError("invalid_request", "`depth` must be 1 or 2");
+	return depth;
+}
+
 /** Versions in one page of history: 50 when `limit` is absent or not a whole number, clamped to 1..200. */
 function versionLimit(raw: string | null): number {
 	if (raw === null || raw.trim() === "") return 50;
@@ -201,7 +209,10 @@ async function route(call: Call): Promise<Response> {
 				if (scope.kind !== "owner") throw new DocumentError("forbidden", "Only the owner can view Trash");
 				return json(unwrap(await library.listTrash({ limit, ...(query && { query }), ...(cursor && { cursor }) })));
 			}
-			return json({ ...unwrap(await library.list({ limit, ...(query && { query }), ...(cursor && { cursor }) })), types: served.types() });
+			const folder = url.searchParams.get("folder");
+			const tag = url.searchParams.get("tag");
+			const wanted = { limit, ...(query && { query }), ...(cursor && { cursor }), ...(folder !== null && { folder }), ...(tag && { tag }) };
+			return json({ ...unwrap(await library.list(wanted)), types: served.types() });
 		}
 		if (method === "POST") return create(call, library);
 		throw new DocumentError("not_found", "Unknown route");
@@ -212,6 +223,23 @@ async function route(call: Call): Promise<Response> {
 		const limit = Number(url.searchParams.get("limit") ?? 50);
 		return json(unwrap(await library.listTrash({ limit, ...(query && { query }), ...(cursor && { cursor }) })));
 	}
+	if (!isDocumentId(id) && scope.kind === "owner") {
+		switch (`${method} ${path.join("/")}`) {
+			case "GET graph":
+				return json(await library.graph());
+			case "GET folders":
+				return json({ folders: await library.listFolders() });
+			case "POST folders/rename": {
+				const { from, to } = await readJson(request);
+				return json(unwrap(await library.renameFolder(from, to)));
+			}
+			case "GET resolve": {
+				const title = url.searchParams.get("title") ?? "";
+				if (title.trim() === "") throw new DocumentError("invalid_request", "`title` must be a non-empty string");
+				return json({ matches: await library.resolve(title) });
+			}
+		}
+	}
 	if (isDocumentId(id) && action === "csv" && scope.kind === "owner") return csvRoute(request, url, path.slice(2), await documentOf(env, uid, id));
 	if (!isDocumentId(id) || rest.length > 0) throw new DocumentError("not_found", "The document does not exist");
 	const document = await documentOf(env, uid, id);
@@ -220,6 +248,9 @@ async function route(call: Call): Promise<Response> {
 		if (method === "GET" && action === "picture" && item === undefined) {
 			const [address, width] = [url.searchParams.get("address"), url.searchParams.get("width")];
 			return json({ picture: await takePicture(env, { uid, documentId: id, ...(address && { address }), ...(width && { width: Number(width) }) }) });
+		}
+		if (method === "GET" && action === "links" && item === undefined) {
+			return json(unwrap(await library.links(id, linkDepth(url.searchParams.get("depth")) ?? 1)));
 		}
 		if (method !== "POST" || item !== undefined || !AGENT_ACTIONS.has(action ?? "")) throw new DocumentError("not_found", "Unknown route");
 		const body = await readJson(request, action === "edit" || action === "script" || action === "assets" ? CONTENT_JSON_BYTES : JSON_BYTES);
@@ -383,6 +414,12 @@ async function route(call: Call): Promise<Response> {
 			unwrap(await library.delete(uid, id, { requireTrashed: true, ...(expectedTrashedAt !== undefined && { expectedTrashedAt }) }));
 			return empty();
 		}
+		case "GET links":
+			if (item !== undefined) break;
+			return json(unwrap(await library.links(id, linkDepth(url.searchParams.get("depth")))));
+		case "PATCH folder":
+			if (item !== undefined) break;
+			return json(unwrap(await library.setFolder(id, (await readJson(request)).folder)));
 		case "GET live":
 			return document.fetch(request);
 		case "POST commands":
@@ -458,10 +495,9 @@ async function create({ request, env, served, uid, scope }: Call, library: Libra
 	const requestKey = await idFrom(agent ? "agent" : "owner", agent ?? { sessionId: "", name: "" }, key);
 	const id = unwrap(await library.reserve(uid, requestKey));
 	const document = await documentOf(env, uid, id);
-	const summary = unwrap(
-		await document.init({ uid, id, type, title, ...(source !== undefined && { source }), ...(agent && { author: { kind: "agent" as const, agent } }) }),
-	);
-	await library.update(summary);
+	const made = await document.init({ uid, id, type, title, ...(source !== undefined && { source }), ...(agent && { author: { kind: "agent" as const, agent } }) });
+	const summary = unwrap(made);
+	await library.update(summary, made.references);
 	const guide = agent && body.scripts === true && scriptHelp(type);
 	return json(agent ? { summary, help: guide || kind.help, ...(guide && { seen: kind.firstRevision }) } : summary, 201);
 }

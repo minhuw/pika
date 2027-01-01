@@ -80,6 +80,12 @@ class YjsHost implements DocumentHost {
 	liveDoc(): Y.Doc {
 		return this.authority.doc;
 	}
+	liveMarkdown(): string | undefined {
+		if (this.#module.type !== "text") return undefined;
+		const root = Object.keys(this.#module.roots).find((name) => this.#module.roots[name] === "text");
+		if (root === undefined) throw new Error("The text type has no text");
+		return this.authority.doc.getText(root).toString();
+	}
 	async maintain(): Promise<undefined> {}
 	close(): void {
 		this.#authority?.destroy();

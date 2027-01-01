@@ -92,7 +92,7 @@ export interface DocsIdentity {
 	attribution: Attribution;
 }
 
-export function resolveDocsIdentity(request: Request, _scope: Scope): DocsIdentity {
+export function resolveDocsIdentity(request: Request, scope: Scope): DocsIdentity {
 	const actor = parseActorHeader(request.headers.get(HEADER_ACTOR));
 	if (actor === null) throw new DocumentError("unauthorized", "Invalid X-Pika-Docs-Actor");
 	const maxEffect = parseMaxEffectHeader(request.headers.get(HEADER_MAX_EFFECT));
@@ -107,7 +107,9 @@ export function resolveDocsIdentity(request: Request, _scope: Scope): DocsIdenti
 		}
 		return { legacy: true, attribution };
 	}
-	if (actor.kind === "bot" && !maxEffect) {
+	// A Bot that may only read has no effect to name. Agents read with GET, and no GET of an agent changes anything.
+	const isRead = request.method === "GET" && scope.kind !== "owner";
+	if (actor.kind === "bot" && !maxEffect && !isRead) {
 		throw new DocumentError("forbidden", "Bot access requires X-Pika-Docs-Max-Effect");
 	}
 	return {

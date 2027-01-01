@@ -8,6 +8,7 @@ export {
 	extractDocumentReferences,
 	extractDocumentTags,
 	hashExtractedLinks,
+	MAX_LINK_HEADING_CHARS,
 	MAX_SNIPPET_CHARS,
 	type ResolvedDocumentLink,
 	type UnresolvedDocumentLink,

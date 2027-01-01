@@ -141,6 +141,7 @@ const TOOL_TITLES: Record<string, string> = {
 	document_comments: "Read the comments of a document",
 	document_create: "Create a document",
 	document_edit: "Edit a document",
+	document_links: "See the links of a document",
 	document_list: "List documents",
 	document_output: "Read the output of a document",
 	document_picture: "Look at a document",

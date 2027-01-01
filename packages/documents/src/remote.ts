@@ -1,6 +1,6 @@
-import type { DocumentList } from "./client.ts";
+import type { DocumentList, DocumentQuery } from "./client.ts";
 import type { CsvExport, CsvFormat, CsvImport, CsvPreview, ImportResult } from "./table.ts";
-import type { AgentRef, AssetRef, CommentBatch, DocumentOutputReport, DocumentSummary, DocumentType, DocumentVersion, FallenText } from "./types.ts";
+import type { AgentRef, AssetRef, CommentBatch, DocumentFolder, DocumentGraph, DocumentLinks, DocumentMatch, DocumentOutputReport, DocumentSummary, DocumentType, DocumentVersion, FallenText } from "./types.ts";
 
 export interface LiveConnection {
 	send(data: string | Uint8Array): void;
@@ -18,7 +18,7 @@ export type CsvCommit = Pick<CsvImport, "format" | "columns" | "invalid" | "crea
 
 /** The server as a client sees it. `createDocumentsClient` builds the whole `DocumentsClient` on top of it. */
 export interface DocumentsRemote {
-	list(query: { query?: string; cursor?: string; limit?: number }): Promise<DocumentList>;
+	list(query: DocumentQuery): Promise<DocumentList>;
 	get(id: string): Promise<DocumentSummary>;
 	create(input: { type: DocumentType; title: string; idempotencyKey: string; source?: string }): Promise<DocumentSummary>;
 	rename(id: string, title: string, options?: { expectedTitle?: string }): Promise<DocumentSummary>;
@@ -34,6 +34,14 @@ export interface DocumentsRemote {
 	getOutput(id: string): Promise<Uint8Array | undefined>;
 	/** Tells the agent that a batch waits for it. True when its session received the message, false when it could not be reached now. */
 	announce(document: DocumentSummary, batch: CommentBatch, to: AgentRef): Promise<boolean>;
+
+	/** Folders, links, and the graph, as in `DocumentsClient`. Only of a server that keeps an index of links. */
+	setFolder?(id: string, folder: string): Promise<{ id: string; folder: string }>;
+	listFolders?(): Promise<DocumentFolder[]>;
+	renameFolder?(from: string, to: string): Promise<{ updated: number }>;
+	resolveTitle?(title: string): Promise<DocumentMatch[]>;
+	links?(id: string, options?: { depth?: 1 | 2 }): Promise<DocumentLinks>;
+	graph?(): Promise<DocumentGraph>;
 
 	/** For tables, and only of a server with `TABLE_FEATURE`. `start`: the first bytes of the file. */
 	previewCsv?(id: string, start: Uint8Array, format: Partial<CsvFormat>): Promise<CsvPreview>;

@@ -189,7 +189,13 @@ pub enum RouteId {
     OwnerCloudConversationEvents,
     OwnerDocuments,
     OwnerDocumentsTrash,
+    OwnerDocumentsGraph,
+    OwnerDocumentsFolders,
+    OwnerDocumentsFolderRename,
+    OwnerDocumentsResolve,
     OwnerDocument,
+    OwnerDocumentLinks,
+    OwnerDocumentFolder,
     OwnerDocumentLive,
     OwnerDocumentRestore,
     OwnerDocumentPurge,
@@ -630,7 +636,16 @@ fn build_router() -> matchit::Router<RouteId> {
         ("/api/v1/agents", RouteId::OwnerAgents),
         ("/api/v1/documents", RouteId::OwnerDocuments),
         ("/api/v1/documents/trash", RouteId::OwnerDocumentsTrash),
+        ("/api/v1/documents/graph", RouteId::OwnerDocumentsGraph),
+        ("/api/v1/documents/folders", RouteId::OwnerDocumentsFolders),
+        (
+            "/api/v1/documents/folders/rename",
+            RouteId::OwnerDocumentsFolderRename,
+        ),
+        ("/api/v1/documents/resolve", RouteId::OwnerDocumentsResolve),
         ("/api/v1/documents/:id", RouteId::OwnerDocument),
+        ("/api/v1/documents/:id/links", RouteId::OwnerDocumentLinks),
+        ("/api/v1/documents/:id/folder", RouteId::OwnerDocumentFolder),
         ("/api/v1/documents/:id/live", RouteId::OwnerDocumentLive),
         ("/api/v1/documents/:id/restore", RouteId::OwnerDocumentRestore),
         ("/api/v1/documents/:id/purge", RouteId::OwnerDocumentPurge),
@@ -867,8 +882,15 @@ impl RouteId {
             | Self::AgentDocuments
             | Self::OwnerDeckProjects => "GET, POST",
             Self::AgentDocument => "GET, POST",
-            Self::OwnerDocumentsTrash | Self::OwnerDocumentLive => "GET",
-            Self::OwnerDocumentRestore
+            Self::OwnerDocumentsTrash
+            | Self::OwnerDocumentsGraph
+            | Self::OwnerDocumentsFolders
+            | Self::OwnerDocumentsResolve
+            | Self::OwnerDocumentLinks
+            | Self::OwnerDocumentLive => "GET",
+            Self::OwnerDocumentFolder => "PATCH",
+            Self::OwnerDocumentsFolderRename
+            | Self::OwnerDocumentRestore
             | Self::OwnerDocumentPurge
             | Self::OwnerDocumentCsvPreview => "POST",
             Self::OwnerDocument => "GET, POST, PUT, PATCH, DELETE",
@@ -940,6 +962,12 @@ impl RouteId {
             self,
             Self::OwnerDocuments
                 | Self::OwnerDocumentsTrash
+                | Self::OwnerDocumentsGraph
+                | Self::OwnerDocumentsFolders
+                | Self::OwnerDocumentsFolderRename
+                | Self::OwnerDocumentsResolve
+                | Self::OwnerDocumentLinks
+                | Self::OwnerDocumentFolder
                 | Self::OwnerDocument
                 | Self::OwnerDocumentLive
                 | Self::OwnerDocumentRestore
@@ -1022,6 +1050,12 @@ impl RouteId {
             | Self::OwnerCloudConversationEvents
             | Self::OwnerDocuments
             | Self::OwnerDocumentsTrash
+            | Self::OwnerDocumentsGraph
+            | Self::OwnerDocumentsFolders
+            | Self::OwnerDocumentsFolderRename
+            | Self::OwnerDocumentsResolve
+            | Self::OwnerDocumentLinks
+            | Self::OwnerDocumentFolder
             | Self::OwnerDocument
             | Self::OwnerDocumentLive
             | Self::OwnerDocumentRestore
@@ -1225,6 +1259,12 @@ impl RouteId {
             | Self::OwnerCloudConversationEvents
             | Self::OwnerDocuments
             | Self::OwnerDocumentsTrash
+            | Self::OwnerDocumentsGraph
+            | Self::OwnerDocumentsFolders
+            | Self::OwnerDocumentsFolderRename
+            | Self::OwnerDocumentsResolve
+            | Self::OwnerDocumentLinks
+            | Self::OwnerDocumentFolder
             | Self::OwnerDocument
             | Self::OwnerDocumentLive
             | Self::OwnerDocumentRestore
@@ -1674,7 +1714,13 @@ mod tests {
         for (path, id) in [
             ("/api/v1/documents", RouteId::OwnerDocuments),
             ("/api/v1/documents/trash", RouteId::OwnerDocumentsTrash),
+            ("/api/v1/documents/graph", RouteId::OwnerDocumentsGraph),
+            ("/api/v1/documents/folders", RouteId::OwnerDocumentsFolders),
+            ("/api/v1/documents/folders/rename", RouteId::OwnerDocumentsFolderRename),
+            ("/api/v1/documents/resolve", RouteId::OwnerDocumentsResolve),
             ("/api/v1/documents/doc_1", RouteId::OwnerDocument),
+            ("/api/v1/documents/doc_1/links", RouteId::OwnerDocumentLinks),
+            ("/api/v1/documents/doc_1/folder", RouteId::OwnerDocumentFolder),
             ("/api/v1/documents/doc_1/live", RouteId::OwnerDocumentLive),
             ("/api/v1/documents/doc_1/restore", RouteId::OwnerDocumentRestore),
             ("/api/v1/documents/doc_1/purge", RouteId::OwnerDocumentPurge),
@@ -1686,6 +1732,7 @@ mod tests {
             ("/api/v1/documents/doc_1/csv/imports/imp_1/commit", RouteId::OwnerDocument),
             ("/api/v1/documents/doc_1/csv/imports/imp_1/chunks/63", RouteId::OwnerDocument),
             ("/api/node/agent/documents/doc_1/edit", RouteId::AgentDocument),
+            ("/api/node/agent/documents/doc_1/links", RouteId::AgentDocument),
         ] {
             assert!(matches!(match_route(path), RouteMatch::Matched(m) if m.id == id && id.is_document_route()), "{path}");
         }
@@ -1704,6 +1751,12 @@ mod tests {
             "/api/public/documents/doc_1/restore",
             "/api/public/documents/doc_1/purge",
             "/api/node/agent/documents/trash",
+            // Nor the graph and the folders, which are about the whole library.
+            "/api/public/documents/graph",
+            "/api/public/documents/doc_1/links",
+            "/api/node/agent/documents/graph",
+            "/api/node/agent/documents/folders",
+            "/api/node/agent/documents/resolve",
         ] {
             assert_eq!(match_route(path), RouteMatch::NotFound, "{path}");
         }
@@ -1733,6 +1786,26 @@ mod tests {
                 m.id.validate_stage3("DELETE", &m, "", None, &WorkerConfig::default()).map(|_| ()).map_err(|r| r.status),
                 Err(405)
             );
+        }
+        for (method, path, query, content_type) in [
+            ("GET", "/api/v1/documents/graph", "", None),
+            ("GET", "/api/v1/documents/folders", "", None),
+            ("POST", "/api/v1/documents/folders/rename", "", Some("application/json")),
+            ("GET", "/api/v1/documents/resolve", "title=Old%20plan", None),
+            ("GET", "/api/v1/documents/doc_1/links", "depth=2", None),
+            ("PATCH", "/api/v1/documents/doc_1/folder", "", Some("application/json")),
+            ("GET", "/api/v1/documents", "limit=5&folder=", None),
+        ] {
+            let RouteMatch::Matched(m) = match_route(path) else { panic!("{path}") };
+            let status = |method: &str, content_type| {
+                m.id.validate_stage3(method, &m, query, content_type, &WorkerConfig::default()).map(|_| ()).map_err(|r| r.status)
+            };
+            assert!(m.id.is_api_v1(), "{path}");
+            assert_eq!(status(method, content_type), Ok(()), "{path}");
+            assert_eq!(status("DELETE", None), Err(405), "{path}");
+            if method != "GET" {
+                assert_eq!(status(method, Some("text/plain")), Err(415), "{path}");
+            }
         }
         {
             let RouteMatch::Matched(m) = match_route("/api/v1/documents") else { panic!("documents") };

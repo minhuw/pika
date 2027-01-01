@@ -4015,17 +4015,18 @@ describe("RFC-016 Phase A & RFC-015 §5: ApprovalToolPark, InternalAdmissionInbo
 		await waitForStatus(uid, convPersist, "idle");
 	});
 
-	it("P1-1: first-turn owner_doc_batch selects the full 22-tool Proposer set under separated 4,096 persona / 12,288 schema budgets while oversized stored SOUL >4,096 tokens still fails 400 prompt_budget_exceeded", async () => {
+	it("P1-1: first-turn owner_doc_batch selects the full 23-tool Proposer set under separated 4,096 persona / 12,288 schema budgets while oversized stored SOUL >4,096 tokens still fails 400 prompt_budget_exceeded", async () => {
 		const uid = "alice";
 		const fakeDocs = {
 			fetch: async () => Response.json({ items: [] }),
 		} as unknown as Fetcher;
 
-		// All 22 default Proposer × OwnerDocBatch tools registered in pika-conv (9 DOCUMENT_TOOLS + 13 non-doc tools = ~17,007 B > 12,288 B!)
-		const DEFAULT_PROPOSER_22_TOOL_EFFECTS: Record<string, PolicyEffect> = {
+		// All 23 default Proposer × OwnerDocBatch tools registered in pika-conv (10 DOCUMENT_TOOLS + 13 non-doc tools = ~17,007 B > 12,288 B!)
+		const DEFAULT_PROPOSER_23_TOOL_EFFECTS: Record<string, PolicyEffect> = {
 			document_list: "allow",
 			document_create: "allow",
 			document_read: "allow",
+			document_links: "allow",
 			document_picture: "allow",
 			document_output: "allow",
 			document_comments: "allow",
@@ -4073,19 +4074,19 @@ describe("RFC-016 Phase A & RFC-015 §5: ApprovalToolPark, InternalAdmissionInbo
 			return s;
 		});
 
-		const all22ToolNames = Object.keys(DEFAULT_PROPOSER_22_TOOL_EFFECTS).sort();
-		expect(all22ToolNames.length).toBe(22);
+		const all23ToolNames = Object.keys(DEFAULT_PROPOSER_23_TOOL_EFFECTS).sort();
+		expect(all23ToolNames.length).toBe(23);
 
-		// Case 1: all 22 Proposer tools + compact SOUL.md + pinnedMemory -> separated schema ceiling
-		// (22 tools ≈ 17 KB ≈ 5.7K est. tokens <= 12,288) and persona budget both fit, so the full
-		// explicit 22-tool set is selected (no obsolete 4,096-token tool-schema narrowing).
+		// Case 1: all 23 Proposer tools + compact SOUL.md + pinnedMemory -> separated schema ceiling
+		// (23 tools ≈ 17 KB ≈ 5.7K est. tokens <= 12,288) and persona budget both fit, so the full
+		// explicit 23-tool set is selected (no obsolete 4,096-token tool-schema narrowing).
 		const convStage1 = "cc_p1_doc_stg1";
 		await initConv(uid, convStage1, {
 			ownerKind: "bot_persistent",
 			botId: "bot_proposer_1",
 			botEpoch: 1,
 			soulMd: "You are a careful technical editor reviewing document comments.",
-			toolEffects: DEFAULT_PROPOSER_22_TOOL_EFFECTS,
+			toolEffects: DEFAULT_PROPOSER_23_TOOL_EFFECTS,
 			docsService: fakeDocs,
 		});
 		const admitStage1 = await signedFetch(uid, convStage1, "POST", "/__internal/admit", {
@@ -4105,12 +4106,12 @@ describe("RFC-016 Phase A & RFC-015 §5: ApprovalToolPark, InternalAdmissionInbo
 		expect(await admitStage1.json()).toMatchObject({ ok: true, admitted: true, deduplicated: false });
 		await waitForStatus(uid, convStage1, "idle");
 
-		expect(seenToolNamesByRun[0]).toEqual(all22ToolNames);
+		expect(seenToolNamesByRun[0]).toEqual(all23ToolNames);
 		expect(seenUserPrompts[0]).toContain("<pinned_memory>");
 		expect(seenUserPrompts[0]).toContain("Prefer concise bullet summaries.");
 
-		// Case 2: all 22 Proposer tools + realistic ~2.5 KiB SOUL.md + pinnedMemory + targetDocId
-		// fits the 4,096 persona allowance and 12,288 schema ceiling, selecting the full 22-tool set.
+		// Case 2: all 23 Proposer tools + realistic ~2.5 KiB SOUL.md + pinnedMemory + targetDocId
+		// fits the 4,096 persona allowance and 12,288 schema ceiling, selecting the full 23-tool set.
 		const convStage2 = "cc_p1_doc_stg2";
 		const realisticSoul = `${"Review specs carefully, preserve author voice, and verify every claim against source notes. ".repeat(28)}End.`;
 		expect(utf8ByteLength(realisticSoul)).toBeGreaterThan(2_200);
@@ -4120,7 +4121,7 @@ describe("RFC-016 Phase A & RFC-015 §5: ApprovalToolPark, InternalAdmissionInbo
 			botId: "bot_proposer_2",
 			botEpoch: 1,
 			soulMd: realisticSoul,
-			toolEffects: DEFAULT_PROPOSER_22_TOOL_EFFECTS,
+			toolEffects: DEFAULT_PROPOSER_23_TOOL_EFFECTS,
 			docsService: fakeDocs,
 		});
 		const admitStage2 = await signedFetch(uid, convStage2, "POST", "/__internal/admit", {
@@ -4140,7 +4141,7 @@ describe("RFC-016 Phase A & RFC-015 §5: ApprovalToolPark, InternalAdmissionInbo
 		expect(await admitStage2.json()).toMatchObject({ ok: true, admitted: true, deduplicated: false });
 		await waitForStatus(uid, convStage2, "idle");
 
-		expect(seenToolNamesByRun[1]).toEqual(all22ToolNames);
+		expect(seenToolNamesByRun[1]).toEqual(all23ToolNames);
 		expect(seenUserPrompts[1]).toContain("<pinned_memory>");
 		expect(seenUserPrompts[1]).toContain("keep section 3 terminology intact.");
 
@@ -4152,7 +4153,7 @@ describe("RFC-016 Phase A & RFC-015 §5: ApprovalToolPark, InternalAdmissionInbo
 			botId: "bot_proposer_3",
 			botEpoch: 1,
 			soulMd: "S".repeat(SOUL_MD_MAX_BYTES),
-			toolEffects: DEFAULT_PROPOSER_22_TOOL_EFFECTS,
+			toolEffects: DEFAULT_PROPOSER_23_TOOL_EFFECTS,
 			docsService: fakeDocs,
 		});
 		await runInDurableObject(oversizeStub, (_i, state) => {

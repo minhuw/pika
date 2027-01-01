@@ -1,14 +1,37 @@
 /** The list of one owner's documents. It makes sure that creating, trashing, restoring, and deleting finish, also after a failure in between. */
 import { DurableObject } from "cloudflare:workers";
-import { DOCUMENT_LIMITS as LIMITS, DocumentError, type DocumentSummary, newId } from "@pika/documents";
+import {
+	DOCUMENT_LIMITS as LIMITS,
+	DocumentError,
+	type DocumentFolder,
+	type DocumentGraph,
+	type DocumentLinks,
+	type DocumentMatch,
+	type DocumentQuery,
+	type DocumentSummary,
+	newId,
+	normalizeFolder,
+} from "@pika/documents";
 import type { DocumentObject } from "./document-do.ts";
 import { EarliestAlarm } from "./earliest-alarm.ts";
 import type { Env } from "./env.ts";
+import { LinkIndex } from "./link-index.ts";
 import { documentName } from "./names.ts";
+import type { References } from "./references.ts";
 import { type Result, toResult, unwrap } from "./result.ts";
 
 const RETRY_MS = 60_000;
 const ABANDONED_MS = 60 * 60_000;
+/** Documents from before the index of links are asked for theirs, a few at a time. */
+const BACKFILL_BATCH = 10;
+const BACKFILL_PAUSE_MS = 2_000;
+/** Until one that did not answer is asked again, doubled each time. */
+const BACKFILL_RETRY_MS = 10 * 60_000;
+const BACKFILL_MAX_RETRY_MS = 24 * 60 * 60_000;
+
+/** Takes `inFolder`. A range, because LIKE takes some letters for others; "0" is the character after "/". */
+const IN_FOLDER = "(folder = ? OR (folder >= ? AND folder < ?))";
+const inFolder = (folder: string) => [folder, `${folder}/`, `${folder}0`];
 
 /** Soft-deleted documents stay in Trash for 30 days before permanent purge. */
 export const DOCUMENT_TRASH_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
@@ -19,14 +42,25 @@ type Row = {
 	id: string;
 	state: "creating" | "ready" | "trashing" | "trashed" | "restoring" | "deleting";
 	summary: string;
+	folder: string;
 	trashed_at: number | null;
 	transition_at: number | null;
 	changed_at: number;
 };
-type LibraryDocumentCalls = Pick<DocumentObject, "disconnect" | "purge" | "markTrashed" | "markRestored">;
+type LibraryDocumentCalls = Pick<DocumentObject, "disconnect" | "purge" | "markTrashed" | "markRestored" | "tellReferences">;
+
+export interface LibraryAnswer {
+	stored: boolean;
+	refsHash?: string;
+}
+
+/** The document does not know its folder, so its summary never has it. */
+const summaryOf = ({ summary, folder }: Pick<Row, "summary" | "folder">): DocumentSummary => ({ ...(JSON.parse(summary) as DocumentSummary), ...(folder && { folder }) });
 
 export abstract class LibraryObject extends DurableObject<Env> {
 	readonly #alarm = new EarliestAlarm(this.ctx.storage);
+	readonly #links = new LinkIndex(this.ctx.storage.sql);
+	#maintainedAt = 0;
 
 	constructor(ctx: DurableObjectState, env: Env) {
 		super(ctx, env);
@@ -46,12 +80,29 @@ export abstract class LibraryObject extends DurableObject<Env> {
 			ctx.storage.sql.exec("ALTER TABLE documents ADD COLUMN transition_at INTEGER");
 		}
 		ctx.storage.sql.exec("CREATE INDEX IF NOT EXISTS documents_by_trashed ON documents (state, trashed_at DESC, id)");
+		if (!columns.some((col) => col.name === "folder")) {
+			ctx.storage.sql.exec("ALTER TABLE documents ADD COLUMN folder TEXT NOT NULL DEFAULT ''");
+		}
+		if (!columns.some((col) => col.name === "refs_indexed")) {
+			ctx.storage.sql.exec("ALTER TABLE documents ADD COLUMN refs_indexed INTEGER NOT NULL DEFAULT 0");
+			// Only text has links of its own.
+			ctx.storage.sql.exec("UPDATE documents SET refs_indexed = 1 WHERE json_extract(summary, '$.type') <> 'text'");
+		}
+		if (!columns.some((col) => col.name === "refs_tries")) {
+			ctx.storage.sql.exec("ALTER TABLE documents ADD COLUMN refs_tries INTEGER NOT NULL DEFAULT 0");
+		}
+		if (!columns.some((col) => col.name === "refs_next_at")) {
+			ctx.storage.sql.exec("ALTER TABLE documents ADD COLUMN refs_next_at INTEGER NOT NULL DEFAULT 0");
+		}
+		ctx.storage.sql.exec("CREATE INDEX IF NOT EXISTS documents_by_backfill ON documents (state, refs_next_at, id) WHERE refs_indexed = 0");
+		this.#links.createTables();
+		this.#wakeForBackfill();
 	}
 	get #sql(): SqlStorage {
 		return this.ctx.storage.sql;
 	}
 	#row(id: string): Row | undefined {
-		return this.#sql.exec<Row>("SELECT id, state, summary, trashed_at, transition_at, changed_at FROM documents WHERE id = ?", id).toArray()[0];
+		return this.#sql.exec<Row>("SELECT id, state, summary, folder, trashed_at, transition_at, changed_at FROM documents WHERE id = ?", id).toArray()[0];
 	}
 	async #document(uid: string, id: string): Promise<LibraryDocumentCalls> {
 		const stub: unknown = this.env.DOCUMENT_DO.getByName(await documentName(uid, id));
@@ -82,39 +133,65 @@ export abstract class LibraryObject extends DurableObject<Env> {
 		});
 	}
 
-	/** Called when a document exists and whenever its summary changed. Never resurrects a trashed or deleting row. */
-	update(summary: DocumentSummary): void {
-		this.#sql.exec(
-			"UPDATE documents SET state = 'ready', title = ?, updated_at = ?, changed_at = ?, summary = ? WHERE id = ? AND state IN ('creating', 'ready')",
-			summary.title,
-			summary.updatedAt,
-			Date.now(),
-			JSON.stringify(summary),
-			summary.id,
-		);
+	/**
+	 * Called when a document exists and whenever its summary changed. Never resurrects a trashed or deleting row. `references` come along
+	 * when they changed. The answer says whether anything was stored, and which references: an older library takes the summary
+	 * alone and answers nothing.
+	 */
+	update(summary: DocumentSummary, references?: References): LibraryAnswer {
+		const stored = this.#store(summary, references, ["creating", "ready"]);
+		return { stored, ...(stored && references && { refsHash: references.refsHash }) };
+	}
+	/** Makes the row `ready` with what its document says, all at once. False when it is in none of the states `from`. */
+	#store(summary: DocumentSummary, references: References | undefined, from: readonly Row["state"][]): boolean {
+		const stored = this.ctx.storage.transactionSync(() => {
+			const [known] = this.#sql.exec<{ state: Row["state"]; title: string }>("SELECT state, title FROM documents WHERE id = ?", summary.id).toArray();
+			if (!known || !from.includes(known.state)) return false;
+			this.#links.renamed(summary.id, known.title, summary.title);
+			if (references) this.#links.replace(summary.id, references);
+			this.#sql.exec(
+				`UPDATE documents SET state = 'ready', trashed_at = NULL, transition_at = NULL, title = ?, updated_at = ?, changed_at = ?, summary = ?,
+				 refs_indexed = MAX(refs_indexed, ?) WHERE id = ?`,
+				summary.title,
+				summary.updatedAt,
+				Date.now(),
+				JSON.stringify(summary),
+				references || summary.type !== "text" ? 1 : 0,
+				summary.id,
+			);
+			return true;
+		});
+		if (stored && !references && summary.type === "text") this.#wakeForBackfill();
+		return stored;
 	}
 
-	list(input: { query?: string; cursor?: string; limit?: number }): Promise<Result<{ items: DocumentSummary[]; next?: string }>> {
+	list(input: DocumentQuery): Promise<Result<{ items: DocumentSummary[]; next?: string }>> {
 		return toResult(() => {
 			const limit = Math.min(Math.max(Math.trunc(input.limit ?? 50) || 50, 1), 200);
 			const [time, after] = input.cursor ? input.cursor.split("~") : [];
 			if (input.cursor && (!/^\d+$/.test(time ?? "") || !after)) throw new DocumentError("invalid_request", "Malformed cursor");
 			const pattern = `%${(input.query ?? "").trim().replace(/[\\%_]/g, "\\$&")}%`;
+			const folder = input.folder === undefined ? undefined : normalizeFolder(input.folder);
+			const tag = input.tag?.trim().replace(/^#/, "").toLowerCase();
 			const rows = this.#sql
-				.exec<{ id: string; updated_at: number; summary: string }>(
-					`SELECT id, updated_at, summary FROM documents
+				.exec<{ id: string; updated_at: number; summary: string; folder: string }>(
+					`SELECT id, updated_at, summary, folder FROM documents
 					 WHERE state = 'ready' AND title LIKE ? ESCAPE '\\' AND (updated_at < ? OR (updated_at = ? AND id > ?))
+					 ${folder === undefined ? "" : folder === "" ? "AND folder = ''" : `AND ${IN_FOLDER}`}
+					 ${tag ? "AND id IN (SELECT doc_id FROM document_tags WHERE tag = ?)" : ""}
 					 ORDER BY updated_at DESC, id LIMIT ?`,
 					pattern,
 					time ? Number(time) : Number.MAX_SAFE_INTEGER,
 					time ? Number(time) : Number.MAX_SAFE_INTEGER,
 					after ?? "",
+					...(folder ? inFolder(folder) : []),
+					...(tag ? [tag] : []),
 					limit + 1,
 				)
 				.toArray();
 			const page = rows.slice(0, limit);
 			const last = page.at(-1);
-			return { items: page.map((row) => JSON.parse(row.summary) as DocumentSummary), ...(last && rows.length > limit && { next: `${last.updated_at}~${last.id}` }) };
+			return { items: page.map(summaryOf), ...(last && rows.length > limit && { next: `${last.updated_at}~${last.id}` }) };
 		});
 	}
 
@@ -125,8 +202,8 @@ export abstract class LibraryObject extends DurableObject<Env> {
 			if (input.cursor && (!/^\d+$/.test(time ?? "") || !after)) throw new DocumentError("invalid_request", "Malformed cursor");
 			const pattern = `%${(input.query ?? "").trim().replace(/[\\%_]/g, "\\$&")}%`;
 			const rows = this.#sql
-				.exec<{ id: string; trashed_at: number; summary: string }>(
-					`SELECT id, COALESCE(trashed_at, changed_at) AS trashed_at, summary FROM documents
+				.exec<{ id: string; trashed_at: number; summary: string; folder: string }>(
+					`SELECT id, COALESCE(trashed_at, changed_at) AS trashed_at, summary, folder FROM documents
 					 WHERE state = 'trashed' AND title LIKE ? ESCAPE '\\' AND (COALESCE(trashed_at, changed_at) < ? OR (COALESCE(trashed_at, changed_at) = ? AND id > ?))
 					 ORDER BY COALESCE(trashed_at, changed_at) DESC, id ASC LIMIT ?`,
 					pattern,
@@ -140,13 +217,52 @@ export abstract class LibraryObject extends DurableObject<Env> {
 			const last = page.at(-1);
 			return {
 				items: page.map((row) => {
-					const summary = JSON.parse(row.summary) as DocumentSummary;
 					const trashedAt = row.trashed_at;
-					return { ...summary, trashedAt, purgeAt: trashedAt + DOCUMENT_TRASH_RETENTION_MS };
+					return { ...summaryOf(row), trashedAt, purgeAt: trashedAt + DOCUMENT_TRASH_RETENTION_MS };
 				}),
 				...(last && rows.length > limit && { next: `${last.trashed_at}~${last.id}` }),
 			};
 		});
+	}
+
+	setFolder(id: string, path: unknown): Promise<Result<{ id: string; folder: string }>> {
+		return toResult(() => {
+			const folder = normalizeFolder(path);
+			if (this.#row(id)?.state !== "ready") throw new DocumentError("not_found", "The document does not exist");
+			this.#sql.exec("UPDATE documents SET folder = ? WHERE id = ?", folder, id);
+			return { id, folder };
+		});
+	}
+	listFolders(): DocumentFolder[] {
+		return this.#sql
+			.exec<{ path: string; count: number }>("SELECT folder AS path, COUNT(*) AS count FROM documents WHERE state = 'ready' AND folder <> '' GROUP BY folder ORDER BY folder")
+			.toArray();
+	}
+	/** Documents in Trash move along, so that one that comes back does not bring the old folder with it. They are not counted. */
+	renameFolder(from: unknown, to: unknown): Promise<Result<{ updated: number }>> {
+		return toResult(() =>
+			this.ctx.storage.transactionSync(() => {
+				const [old, now] = [normalizeFolder(from), normalizeFolder(to)];
+				if (old === "") throw new DocumentError("invalid_request", "The root has no name to change");
+				const rows = this.#sql
+					.exec<{ id: string; state: Row["state"]; folder: string }>(`SELECT id, state, folder FROM documents WHERE ${IN_FOLDER}`, ...inFolder(old))
+					.toArray();
+				// Before anything is written: a folder below can become too deep.
+				const moved = new Map(rows.map(({ folder }) => [folder, normalizeFolder(now + folder.slice(old.length))]));
+				for (const { id, folder } of rows) this.#sql.exec("UPDATE documents SET folder = ? WHERE id = ?", moved.get(folder)!, id);
+				return { updated: rows.filter(({ state }) => state === "ready").length };
+			}),
+		);
+	}
+
+	resolve(title: string): DocumentMatch[] {
+		return this.#links.resolve(title);
+	}
+	links(id: string, depth?: 1 | 2): Promise<Result<DocumentLinks>> {
+		return toResult(() => this.#links.links(id, depth));
+	}
+	graph(): DocumentGraph {
+		return this.#links.graph(this.listFolders(), this.#nextBackfill() !== undefined);
 	}
 
 	/** A client connects to this document. The connection ends before `until`. */
@@ -223,8 +339,11 @@ export abstract class LibraryObject extends DurableObject<Env> {
 	 */
 	async #settleRestoring(uid: string, id: string): Promise<DocumentSummary> {
 		let restored: DocumentSummary;
+		let references: References | undefined;
 		try {
-			restored = unwrap(await (await this.#document(uid, id)).markRestored());
+			const answer = await (await this.#document(uid, id)).markRestored();
+			restored = unwrap(answer);
+			references = answer.references;
 		} catch (error) {
 			if (error instanceof DocumentError && error.code === "not_found") throw error;
 			throw new DocumentError("unavailable", "Could not restore the document; it will retry");
@@ -233,15 +352,8 @@ export abstract class LibraryObject extends DurableObject<Env> {
 		if (!current || current.state === "deleting") {
 			throw new DocumentError("deleted", "This document was permanently deleted");
 		}
-		this.#sql.exec(
-			"UPDATE documents SET state = 'ready', trashed_at = NULL, transition_at = NULL, title = ?, updated_at = ?, changed_at = ?, summary = ? WHERE id = ? AND state = 'restoring'",
-			restored.title,
-			restored.updatedAt,
-			Date.now(),
-			JSON.stringify(restored),
-			id,
-		);
-		return restored;
+		this.#store(restored, references, ["restoring"]);
+		return { ...restored, ...(current.folder && { folder: current.folder }) };
 	}
 
 	/** Restores a trashed document back to active state. Idempotent when already active. */
@@ -250,7 +362,7 @@ export abstract class LibraryObject extends DurableObject<Env> {
 			const row = this.#row(id);
 			if (!row || row.state === "creating") throw new DocumentError("not_found", "The document does not exist");
 			if (row.state === "deleting") throw new DocumentError("deleted", "This document was permanently deleted");
-			if (row.state === "ready") return JSON.parse(row.summary) as DocumentSummary;
+			if (row.state === "ready") return summaryOf(row);
 			if (row.state === "trashing") throw new DocumentError("conflict", "This document is being moved to Trash");
 			const now = Date.now();
 			if (row.state === "trashed") {
@@ -302,7 +414,45 @@ export abstract class LibraryObject extends DurableObject<Env> {
 	}
 	async #purge(uid: string, id: string): Promise<void> {
 		await (await this.#document(uid, id)).purge(uid, id);
-		this.#sql.exec("DELETE FROM documents WHERE id = ?", id);
+		this.ctx.storage.transactionSync(() => {
+			this.#links.remove(id);
+			this.#sql.exec("DELETE FROM documents WHERE id = ?", id);
+		});
+	}
+
+	/** When the next documents are to be asked for their links; undefined when all are known. */
+	#nextBackfill(): number | undefined {
+		return this.#sql.exec<{ next: number | null }>("SELECT MIN(refs_next_at) AS next FROM documents WHERE state = 'ready' AND refs_indexed = 0").one().next ?? undefined;
+	}
+	#wakeForBackfill(): void {
+		const next = this.#nextBackfill();
+		if (next !== undefined) this.ctx.waitUntil(this.#wakeAt(Math.max(Date.now() + BACKFILL_PAUSE_MS, next)));
+	}
+	/** Each document only notes the request and sends its links by itself, so nothing here waits for a large one. */
+	async #backfill(now: number): Promise<void> {
+		const due = this.#sql
+			.exec<{ id: string; uid: string; refs_tries: number }>(
+				"SELECT id, uid, refs_tries FROM documents WHERE state = 'ready' AND refs_indexed = 0 AND refs_next_at <= ? ORDER BY refs_next_at, id LIMIT ?",
+				now,
+				BACKFILL_BATCH,
+			)
+			.toArray();
+		await Promise.all(
+			due.map(async ({ id, uid, refs_tries }) => {
+				const retryAt = now + Math.min(BACKFILL_MAX_RETRY_MS, BACKFILL_RETRY_MS * 2 ** refs_tries);
+				this.#sql.exec("UPDATE documents SET refs_tries = refs_tries + 1, refs_next_at = ? WHERE id = ?", retryAt, id);
+				try {
+					const asked = await (await this.#document(uid, id)).tellReferences();
+					// It has no links to tell: it is gone, or in Trash, and then they come along when it is restored.
+					if (!asked.ok && (asked.error === "not_found" || asked.error === "deleted")) {
+						this.#sql.exec("UPDATE documents SET refs_indexed = 1 WHERE id = ?", id);
+					}
+					unwrap(asked);
+				} catch (error) {
+					console.error(JSON.stringify({ event: "documents.backfill_failed", id, error: String(error) }));
+				}
+			}),
+		);
 	}
 
 	#wakeAt(at: number): Promise<void> {
@@ -310,6 +460,16 @@ export abstract class LibraryObject extends DurableObject<Env> {
 	}
 	override async alarm(): Promise<void> {
 		const now = Date.now();
+		// While links are read, the alarm comes every few seconds. What failed below is not to be repeated that often.
+		const isForBackfill = (this.#nextBackfill() ?? Number.POSITIVE_INFINITY) <= now;
+		if (!isForBackfill || now - this.#maintainedAt >= RETRY_MS) {
+			this.#maintainedAt = now;
+			await this.#maintain(now);
+		}
+		await this.#backfill(now);
+		await this.#planAlarm(now);
+	}
+	async #maintain(now: number): Promise<void> {
 		// Reconcile fenced transitions first (idempotent): a crashed or
 		// lost-reply trash/restore converges here without operator help.
 		// `restoring` rows are deliberately excluded from expiry purge below.
@@ -341,7 +501,11 @@ export abstract class LibraryObject extends DurableObject<Env> {
 				console.error(JSON.stringify({ event: "documents.purge_failed", id, error: String(error) }));
 			}
 		}
+	}
+	async #planAlarm(now: number): Promise<void> {
 		const candidates: number[] = [];
+		const backfill = this.#nextBackfill();
+		if (backfill !== undefined) candidates.push(Math.max(now + BACKFILL_PAUSE_MS, backfill));
 		const deleting = this.#sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM documents WHERE state = 'deleting'").one().n;
 		if (deleting > 0) candidates.push(now + RETRY_MS);
 		const creating = this.#sql.exec<{ earliest: number | null }>("SELECT MIN(changed_at) AS earliest FROM documents WHERE state = 'creating'").one().earliest;

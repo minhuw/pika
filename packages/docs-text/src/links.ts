@@ -8,7 +8,7 @@ import { hashText } from "./hash.ts";
 import { parseDocumentHref, parseWikilink, wikilinkAt } from "./wikilink.ts";
 
 interface LinkPlace {
-	/** The part behind `#`. */
+	/** The part behind `#`, or its first `MAX_LINK_HEADING_CHARS` characters. */
 	heading?: string;
 	/** The text shown for the link. */
 	alias?: string;
@@ -41,6 +41,8 @@ export interface DocumentReferences {
 }
 
 export const MAX_SNIPPET_CHARS = 160;
+/** The target of a definition can be as long as the document, and any number of links can name it. */
+export const MAX_LINK_HEADING_CHARS = 120;
 
 const FRONT_MATTER = /^---[ \t]*\r?\n(?:[\w-]+[ \t]*:[\s\S]*?\r?\n)?---[ \t]*(?=\r?\n|$)/;
 /**
@@ -63,16 +65,17 @@ export function extractDocumentTags(markdown: string): string[] {
 	return extractDocumentReferences(markdown).tags;
 }
 
-/** Links and tags in one pass. */
-export function extractDocumentReferences(markdown: string): DocumentReferences {
+/** Links and tags in one pass. Of more than `maxLinks` links, the first ones in the text are given. */
+export function extractDocumentReferences(markdown: string, maxLinks = Number.POSITIVE_INFINITY): DocumentReferences {
 	const front = frontMatterOf(markdown);
 	const tags = new Set(frontMatterTags(front));
 	const links: DocumentLink[] = [];
 	const { runs, definitions, footnotes } = readBlocks(markdown, front.length);
+	const targets: Targets = new Map();
 	for (const run of runs) {
 		if (!/[[#]|<doc:/.test(run.text)) continue;
-		const found = scanInline(run.text, definitions, footnotes);
-		for (const link of found.links) links.push(locate(markdown, run, link));
+		const found = scanInline(run.text, definitions, footnotes, targets);
+		for (const link of found.links.slice(0, maxLinks - links.length)) links.push(locate(markdown, run, link));
 		for (const { tag } of found.tags) tags.add(tag);
 	}
 	return { links, tags: [...tags] };
@@ -474,25 +477,39 @@ const TAG_NAME = /#((?:[\p{L}\p{M}\p{N}\p{Extended_Pictographic}_\-/]|\u200d)+)/
 const BEFORE_TAG = /[\s({"'“‘（【「『《〈,;:，；：、。！？!?*~>|—–]/;
 const PUNCTUATION = /[!-/:-@[-`{-~]/;
 
+const headingStart = (heading: string) => heading.slice(0, MAX_LINK_HEADING_CHARS).replace(/[\ud800-\udbff]$/, "");
+
+/** What each address leads to, so that one that many links share is read once. */
+type Targets = Map<string, ReturnType<typeof parseDocumentHref>>;
+
+function targetOf(href: string, targets: Targets): ReturnType<typeof parseDocumentHref> {
+	let target = targets.get(href);
+	if (target === undefined) {
+		target = parseDocumentHref(decodeText(href));
+		if (target?.heading) target.heading = headingStart(target.heading);
+		targets.set(href, target);
+	}
+	return target;
+}
+
 /** Finds links and tags as CommonMark finds links: what binds tighter than brackets is skipped, and brackets are matched on a stack. */
-function scanInline(text: string, definitions: ReadonlyMap<string, string>, footnotes: ReadonlySet<string>) {
+function scanInline(text: string, definitions: ReadonlyMap<string, string>, footnotes: ReadonlySet<string>, targets: Targets) {
 	const links: Found[] = [];
 	const tags: { tag: string }[] = [];
 	const openers: { at: number; isImage: boolean; isInactive: boolean; links: number; tags: number }[] = [];
 	const code = new CodeSpans(text);
 	const missing = new Set<string>();
 	const resolve = (href: string, from: number, to: number, label: string) => {
-		if (!/doc/.test(href)) return;
-		const target = parseDocumentHref(decodeText(href));
+		const target = /doc/.test(href.slice(0, 200)) ? targetOf(href, targets) : null;
+		if (!target) return;
 		const alias = plain(label);
-		if (target)
-			links.push({
-				link: { kind: "resolved", id: target.id },
-				...(target.heading && { heading: target.heading }),
-				...(alias && { alias }),
-				from,
-				to,
-			});
+		links.push({
+			link: { kind: "resolved", id: target.id },
+			...(target.heading && { heading: target.heading }),
+			...(alias && { alias }),
+			from,
+			to,
+		});
 	};
 	const next = /[\\`<$[\]!#@]|https?:\/\/|www\./gi;
 	for (let at = 0; at < text.length; ) {
@@ -540,8 +557,14 @@ function scanInline(text: string, definitions: ReadonlyMap<string, string>, foot
 				const raw = wikilinkAt(text, at);
 				const wikilink = raw && parseWikilink(raw);
 				if (raw && wikilink) {
-					const { target, ...rest } = wikilink;
-					links.push({ link: { kind: "unresolved", title: target }, ...rest, from: at, to: at + raw.length });
+					const { target, heading, alias } = wikilink;
+					links.push({
+						link: { kind: "unresolved", title: target },
+						...(heading && { heading: headingStart(heading) }),
+						...(alias && { alias }),
+						from: at,
+						to: at + raw.length,
+					});
 					at += raw.length;
 					continue;
 				}

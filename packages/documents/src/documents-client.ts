@@ -33,6 +33,12 @@ export function createDocumentsClient(options: {
 		if (globalThis.document?.visibilityState !== "hidden") changed();
 	};
 
+	/** A method that only newer servers have. */
+	const needed = <T>(method: T | undefined): T => {
+		if (!method) throw new DocumentError("unavailable", "This server has no folders and links of documents");
+		return method;
+	};
+
 	/** The sessions somebody has open here. */
 	const sessions = new Set<LiveSession>();
 	const closingSessions = new Map<string, Set<Promise<void>>>();
@@ -115,7 +121,8 @@ export function createDocumentsClient(options: {
 		outbox: local.outbox,
 		async list(query = {}) {
 			const page = await remote.list(query);
-			if (!query.query?.trim() && !query.cursor) void forgetDeleted(page.items, !page.next);
+			// What a filter leaves out was not deleted.
+			if (!query.query?.trim() && query.folder === undefined && !query.tag && !query.cursor) void forgetDeleted(page.items, !page.next);
 			return { ...page, items: page.items.map(withTitle) };
 		},
 		listLocal: () => local.list(),
@@ -159,6 +166,12 @@ export function createDocumentsClient(options: {
 			});
 			changed();
 		},
+		setFolder: async (id, folder) => announceChange(needed(remote.setFolder)(id, folder)),
+		listFolders: async () => needed(remote.listFolders)(),
+		renameFolder: async (from, to) => announceChange(needed(remote.renameFolder)(from, to)),
+		resolveTitle: async (title) => needed(remote.resolveTitle)(title),
+		links: async (id, options) => needed(remote.links)(id, options),
+		graph: async () => needed(remote.graph)(),
 		subscribeList(listener) {
 			if (listeners.size === 0) {
 				poll = setInterval(look, LIST_POLL_MS);

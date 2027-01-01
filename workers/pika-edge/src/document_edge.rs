@@ -81,10 +81,7 @@ pub(crate) async fn forward_to_documents(
         return api_err_resp(ApiError::new(400, "unsupported_cloud_uid"), req_id);
     }
     if let Some((verified, _)) = turn
-        && verified.bot_id.is_some()
-        && verified.docs_max_effect.is_none()
-        && !req.method().to_string().eq_ignore_ascii_case("GET")
-        && !req.method().to_string().eq_ignore_ascii_case("HEAD")
+        && crate::cloud_edge::turn_lacks_document_effect(verified, req.method().as_ref())
     {
         return api_err_resp(
             ApiError::new(403, "policy_denied")

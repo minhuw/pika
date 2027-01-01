@@ -12,6 +12,10 @@ import type {
 	CommentBatch,
 	DocAnchor,
 	DocumentError,
+	DocumentFolder,
+	DocumentGraph,
+	DocumentLinks,
+	DocumentMatch,
 	DocumentOutputReport,
 	DocumentSummary,
 	DocumentType,
@@ -179,10 +183,20 @@ export interface DocumentList {
 	types?: string[];
 }
 
+export interface DocumentQuery {
+	/** Part of the title. */
+	query?: string;
+	/** Only this folder and those below it. The empty text asks for documents at the root, without those in folders. */
+	folder?: string;
+	tag?: string;
+	cursor?: string;
+	limit?: number;
+}
+
 export interface DocumentsClient {
 	/** The shared local outbox for this account/server, when backed by a local store. */
 	readonly outbox?: Outbox;
-	list(query?: { query?: string; cursor?: string; limit?: number }): Promise<DocumentList>;
+	list(query?: DocumentQuery): Promise<DocumentList>;
 	/**
 	 * The documents this device has something of, without asking the server: what can be opened offline, and whose edits still wait.
 	 * Waiting edits are sent as soon as the server can be reached, whether or not the document is open.
@@ -204,6 +218,16 @@ export interface DocumentsClient {
 	 * texts that would be forgotten; the caller must first sync them or ask the owner and pass `discardLocal: true`.
 	 */
 	delete(id: string, options?: { discardLocal?: boolean }): Promise<void>;
+	/** Files the document somewhere else; the empty text is the root. */
+	setFolder(id: string, folder: string): Promise<{ id: string; folder: string }>;
+	listFolders(): Promise<DocumentFolder[]>;
+	/** Takes along the folders below. With an empty `to`, what was in the folder moves up to the root. */
+	renameFolder(from: string, to: string): Promise<{ updated: number }>;
+	/** All documents that `[[title]]` can mean, those that have the title now before those that had it. */
+	resolveTitle(title: string): Promise<DocumentMatch[]>;
+	/** The links from and to a document. `depth` asks for `neighbors` too. A change shows up a second or two later. */
+	links(id: string, options?: { depth?: 1 | 2 }): Promise<DocumentLinks>;
+	graph(): Promise<DocumentGraph>;
 	/** Called when the list may have changed. */
 	subscribeList(listener: () => void): () => void;
 	/** Returns at once; the content arrives through the stores. */

@@ -7,7 +7,7 @@ import documentsExtension from "../documents/index.ts";
 import { FakePika } from "./support/pika-server.ts";
 import { callTool, type Harness, startSession, type ToolResult, Workspace } from "./support/runtime.ts";
 
-const TOOLS = ["document_list", "document_create", "document_read", "document_picture", "document_script", "document_edit", "document_output", "document_comments", "document_reply", "document_upload"];
+const TOOLS = ["document_list", "document_create", "document_read", "document_links", "document_picture", "document_script", "document_edit", "document_output", "document_comments", "document_reply", "document_upload"];
 const SUMMARY = {
 	id: "doc_1", type: "text", title: "Launch plan", createdAt: 0, updatedAt: Date.UTC(2026, 11, 1), openThreads: 2,
 	lastEditor: { kind: "agent", agent: { sessionId: "s-9", name: "Writer" } },
@@ -279,6 +279,37 @@ it("uploads a file, and refuses a wrong type or size without a request", async (
 	const good = await callTool(h, "document_upload", { documentId: "doc_1", path: "Chart.PNG" });
 	expect(good).toMatchObject({ isError: false, text: "Added. Asset id: ab12 (image/png, 4 bytes)" });
 	expect(last("documents/doc_1/assets").body).toMatchObject({ mimeType: "image/png", base64: bytes.toString("base64") });
+});
+
+it("lists the links of a document in both directions, with what it cannot find", async () => {
+	const outgoing = [
+		{ resolved: true, targetDocId: "doc_2", targetTitle: "Budget", targetType: "table", targetFolder: "", heading: "May", snippet: "see Budget" },
+		{ resolved: false, targetTitle: "Idea", snippet: "[[Idea]]" },
+		{ resolved: false, ambiguous: true, targetTitle: "Plan", snippet: "[[Plan]]" },
+	];
+	const backlinks = Array.from({ length: 101 }, (_, i) => ({ sourceDocId: `doc_b${i}`, title: `Note ${i}`, type: "text", folder: "", snippet: "here" }));
+	const neighbors = { nodes: [{ id: "doc_2", title: "Budget", type: "table", distance: 1 }, { id: "doc_3", title: "Far", type: "text", distance: 2 }], edges: [] };
+	pika.routes.set("GET documents/doc_1/links", { body: { documentId: "doc_1", outgoing, backlinks, tags: ["plan"], neighbors } });
+	const { text } = await call("document_links", { documentId: "doc_1", depth: 2 });
+	// Only GET: the edge refuses a Bot that may only read everything else.
+	expect(last("documents/doc_1/links")).toMatchObject({ method: "GET" });
+	expect(Object.fromEntries(last("documents/doc_1/links").query)).toEqual({ depth: "2" });
+	expect(text).toContain([
+		"Links to (3):",
+		'- doc_2 · table · "Budget" # May: "see Budget"',
+		'- "Idea", no such document: "[[Idea]]"',
+		'- "Plan", a title of several documents: "[[Plan]]"',
+	].join("\n"));
+	expect(text).toContain('Linked from (101):\n- doc_b0 · text · "Note 0": "here"');
+	expect(text).toContain("… 1 more, not shown");
+	expect(text).toContain('Two links away (1):\n- doc_3 · text · "Far"\n\nTags: #plan');
+
+	pika.routes.set("GET documents/doc_1/links", { body: { documentId: "doc_1", outgoing: [], backlinks: [], tags: [] } });
+	expect((await call("document_links", { documentId: "doc_1" })).text).toBe("No links and no tags.");
+	pika.routes.set("GET documents/doc_1/links", { status: 404, body: { error: "not_found", message: "Unknown route" } });
+	expect((await call("document_links", { documentId: "doc_1" })).text).toContain("too old");
+	pika.routes.set("GET documents/doc_1/links", { status: 405, body: { error: "method_not_allowed" } });
+	expect((await call("document_links", { documentId: "doc_1" })).text).toContain("too old");
 });
 
 it("remembers script observations per agent and advances only on success", async () => {

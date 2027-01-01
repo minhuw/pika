@@ -744,6 +744,37 @@ fn node_turn_verify_valid_and_stale_cases() {
     assert!(NodeTurnAttribution::from_headers(&[]).unwrap().is_none());
 }
 
+#[test]
+fn reader_bot_turn_has_no_document_effect() {
+    let meta = new_meta();
+    let clock = TestClock::new(40_000);
+    let ids = SeqIds::new();
+    let cfg = test_cfg();
+    setup_magpie_cloud(&meta, &cfg, &clock);
+    insert_test_bot(&meta, "bot_reader", "reader-bot", "reader", &["proj_1"]);
+    let conv_id = create_active_conv(
+        &meta,
+        &cfg,
+        &clock,
+        &ids,
+        CloudConvCreateRpcReq {
+            uid: "u_test".to_owned(),
+            owner_kind: Some(CloudOwnerKind::BotPersistent),
+            bot_id: Some("bot_reader".to_owned()),
+            project_id: Some("proj_1".to_owned()),
+            ..Default::default()
+        },
+    );
+    insert_turn_binding(&meta, "bot_reader", &conv_id);
+    // The turn itself is valid. Without an effect the edge lets only GET through, so its read tools have to use GET.
+    let verified = meta
+        .read(|r| Ok::<_, anyhow::Error>(verify_node_turn_attribution(r, "u_test", "node-1", &valid_attr())))
+        .unwrap()
+        .unwrap();
+    assert_eq!(verified.bot_id.as_deref(), Some("bot_reader"));
+    assert_eq!(verified.docs_max_effect, None);
+}
+
 #[tokio::test]
 async fn http_memory_search_turn_gating() {
     let meta = new_meta();

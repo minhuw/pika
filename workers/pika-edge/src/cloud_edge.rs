@@ -533,6 +533,17 @@ pub fn attach_pinned_memory(body: &mut Value, pinned: Option<String>) {
     }
 }
 
+/// A Bot turn without a document effect (Reader) may only read: `GET` and `HEAD`.
+pub fn turn_lacks_document_effect(
+    verified: &pika_backend::split_rpc::VerifiedNodeTurnResp,
+    method: &str,
+) -> bool {
+    verified.bot_id.is_some()
+        && verified.docs_max_effect.is_none()
+        && !method.eq_ignore_ascii_case("GET")
+        && !method.eq_ignore_ascii_case("HEAD")
+}
+
 /// Builds docs identity/attribution headers from a verified node turn (RFC-014 §3.1).
 /// Never copies raw client `X-Pika-Docs-*`/`X-Pika-*` turn headers.
 pub fn docs_identity_headers_for_turn(

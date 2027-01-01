@@ -105,6 +105,114 @@ export interface DocumentSummary {
 	openThreads: number;
 	/** Edits of agents that wait for the owner's decision. Older servers, and summaries stored before this field, do not have it. */
 	openProposals?: number;
+	/**
+	 * Where it is filed, such as "Research/Graphs". Absent at the root, from older servers, and wherever the document itself answers
+	 * instead of the library, as in `get`, `rename`, and a session.
+	 */
+	folder?: string;
+}
+
+/** A folder exists as long as a document is in it. */
+export interface DocumentFolder {
+	path: string;
+	/** Documents right in it, without those of the folders below. */
+	count: number;
+}
+export interface DocumentTag {
+	/** Lower case, without `#`. */
+	tag: string;
+	count: number;
+}
+/** A document as links and the graph show it. Here `folder` is always there, and empty at the root. */
+export interface LinkedDocument {
+	id: string;
+	title: string;
+	type: DocumentType;
+	folder: string;
+}
+export interface DocumentMatch extends LinkedDocument {
+	/** `past_title`: it was renamed since. */
+	matchedBy: "title" | "past_title";
+}
+
+export interface DocumentGraphNode extends LinkedDocument {
+	tags: string[];
+	updatedAt: number;
+}
+/** What links name, but no document can be told for. */
+export interface UnresolvedTarget {
+	title: string;
+	/** Names it in `DocumentGraphEdge.target`. */
+	normTitle: string;
+	/** Documents that link there. */
+	count: number;
+	/** Several documents have this title, so none was chosen. */
+	ambiguous?: true;
+}
+/** One for each pair, however many links there are between the two, and none from a document to itself. */
+export interface DocumentGraphEdge {
+	source: string;
+	/** The id of a node when `resolved`, and otherwise the `normTitle` of an unresolved target. */
+	target: string;
+	resolved: boolean;
+	/** Of the first link that names one. */
+	heading?: string;
+}
+export interface DocumentGraph {
+	nodes: DocumentGraphNode[];
+	unresolved: UnresolvedTarget[];
+	edges: DocumentGraphEdge[];
+	folders: DocumentFolder[];
+	tags: DocumentTag[];
+	/** Links of some older documents are not read yet. They follow by themselves. */
+	backfillPending: boolean;
+	/**
+	 * The library is larger than one answer. Documents changed last are in it with their links; the oldest, rare tags, or links are left
+	 * out, and counts are of what was read. Every edge still has both of its ends.
+	 */
+	truncated?: true;
+}
+
+export interface OutgoingLink {
+	resolved: boolean;
+	/** Also without `resolved`, when the link names a document by its id that is not there any more. */
+	targetDocId?: string;
+	/** The present title when `resolved`, and otherwise what the link says. */
+	targetTitle: string;
+	/** Only when `resolved`. */
+	targetType?: DocumentType;
+	targetFolder?: string;
+	/** As in `UnresolvedTarget`. */
+	ambiguous?: true;
+	heading?: string;
+	/** The line around the link. */
+	snippet: string;
+}
+export interface Backlink {
+	sourceDocId: string;
+	title: string;
+	type: DocumentType;
+	folder: string;
+	heading?: string;
+	snippet: string;
+}
+/** Documents that are at most `depth` links away, in either direction. */
+export interface DocumentNeighbors {
+	/** The document itself is the first, at distance 0. */
+	nodes: (DocumentGraphNode & { distance: number })[];
+	/** Only resolved ones, and only those that lead to the nodes. */
+	edges: DocumentGraphEdge[];
+}
+export interface DocumentLinks {
+	documentId: string;
+	outgoing: OutgoingLink[];
+	/** Those of the document changed last come first. */
+	backlinks: Backlink[];
+	tags: string[];
+	/** Only when a depth was asked for. */
+	neighbors?: DocumentNeighbors;
+	/** There are more links, backlinks, or neighbors than one answer holds. */
+	truncated?: true;
 }
 
 /**
@@ -306,6 +414,11 @@ export interface PresenceEntry {
 
 export const DOCUMENT_LIMITS = {
 	titleChars: 200,
+	folderChars: 200,
+	folderLevels: 8,
+	/** Of one document in the index of the library. What comes after them in the text is left out. */
+	linksPerDocument: 2_000,
+	tagsPerDocument: 200,
 	/** Encoded Yjs state of one document, deleted content excluded. */
 	documentBytes: 8 * 1024 * 1024,
 	/** One Yjs update from a client, and one agent tool call. */

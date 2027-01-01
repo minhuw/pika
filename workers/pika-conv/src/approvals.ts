@@ -55,6 +55,7 @@ const SAFE_REPLAY_TOOLS = new Set([
 	"document_list",
 	"document_create",
 	"document_read",
+	"document_links",
 	"document_picture",
 	"document_output",
 	"document_comments",

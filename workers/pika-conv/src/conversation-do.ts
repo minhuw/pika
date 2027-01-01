@@ -6208,6 +6208,7 @@ export class ConversationDO extends DurableObject<Env> {
 					// Stage 2: Narrow further to core single-document tools when targetDocId is set
 					const coreSingleDocAllowSet = new Set<string>([
 						"document_read",
+						"document_links",
 						"document_comments",
 						"document_reply",
 						"document_edit",

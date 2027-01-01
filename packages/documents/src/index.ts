@@ -1,6 +1,7 @@
 export * from "./client.ts";
 export * from "./commands.ts";
 export * from "./encoding.ts";
+export * from "./folders.ts";
 export * from "./module.ts";
 export * from "./proposals.ts";
 export * from "./remote.ts";

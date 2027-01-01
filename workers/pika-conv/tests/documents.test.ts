@@ -87,6 +87,7 @@ const ARGS: Record<string, unknown> = {
 	document_list: {},
 	document_create: { type: "text", title: "Plan" },
 	document_read: { documentId: "doc_x" },
+	document_links: { documentId: "doc_x" },
 	document_picture: { documentId: "doc_x" },
 	document_script: { documentId: "doc_x", script: "return doc.slides.length" },
 	document_edit: EDIT,

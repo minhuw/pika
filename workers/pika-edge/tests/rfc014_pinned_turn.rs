@@ -16,7 +16,7 @@ use pika_core::catalog::{
 use pika_core::traits::Meta;
 use pika_edge::cloud_edge::{
     EdgeCloudInternalRoute, attach_pinned_memory, build_attention_answer_admit_body,
-    docs_identity_headers_for_turn, match_edge_cloud_internal_route,
+    docs_identity_headers_for_turn, match_edge_cloud_internal_route, turn_lacks_document_effect,
 };
 use pika_edge::durable_object::{prepare_wait_fired_admit_body, prepare_webhook_outbox_admit_body};
 use serde_json::json;
@@ -188,6 +188,38 @@ fn docs_identity_headers_for_turn_binding_values() {
             .all(|(n, _)| *n != pika_backend::docs_auth::HEADER_ATTRIBUTION_PAIRING_ID)
     );
     assert!(docs_identity_headers_for_turn(None, "default", Some(1)).is_empty());
+}
+
+#[test]
+fn reader_bot_turn_reads_documents_with_get_only() {
+    let turn = |bot_id: Option<&str>, docs_max_effect: Option<&str>| VerifiedNodeTurnResp {
+        node_id: "node_1".to_owned(),
+        session_id: "sess_9".to_owned(),
+        controller_gen: 7,
+        issuing_admission_id: "adm_42".to_owned(),
+        conversation_id: "cc_xyz".to_owned(),
+        bot_id: bot_id.map(str::to_owned),
+        bot_epoch: Some(3),
+        trigger_kind: "owner_chat".to_owned(),
+        trust_class: "owner_trusted".to_owned(),
+        project_id: None,
+        target_doc_id: None,
+        target_room: None,
+        allowed_memory_scopes: vec![],
+        docs_max_effect: docs_max_effect.map(str::to_owned),
+    };
+    let reader = turn(Some("bot_9"), None);
+    // `document_links` and `document_picture`.
+    assert!(!turn_lacks_document_effect(&reader, "GET"));
+    for method in ["POST", "PUT", "PATCH", "DELETE"] {
+        assert!(turn_lacks_document_effect(&reader, method), "{method}");
+        assert!(!turn_lacks_document_effect(&turn(Some("bot_9"), Some("propose")), method), "{method}");
+        assert!(!turn_lacks_document_effect(&turn(None, None), method), "{method}");
+    }
+    // The documents Worker learns who reads, and of no effect.
+    let headers = docs_identity_headers_for_turn(Some(&reader), "default", None);
+    assert!(headers.contains(&(pika_backend::docs_auth::HEADER_ACTOR, "bot:bot_9".to_owned())));
+    assert!(headers.iter().all(|(name, _)| *name != pika_backend::docs_auth::HEADER_MAX_EFFECT));
 }
 
 #[test]

@@ -3,7 +3,18 @@ import type { DocumentList } from "./client.ts";
 import { sha256Hex } from "./encoding.ts";
 import { announcementText, type DocumentsRemote, type LiveConnection } from "./remote.ts";
 import type { CsvPreview, ImportResult } from "./table.ts";
-import { type AssetRef, DocumentError, type DocumentSummary, type DocumentVersion, type FallenText, isCloudBatchTarget } from "./types.ts";
+import {
+	type AssetRef,
+	DocumentError,
+	type DocumentFolder,
+	type DocumentGraph,
+	type DocumentLinks,
+	type DocumentMatch,
+	type DocumentSummary,
+	type DocumentVersion,
+	type FallenText,
+	isCloudBatchTarget,
+} from "./types.ts";
 import { fromWireError } from "./wire.ts";
 
 export interface HttpRemoteOptions {
@@ -78,7 +89,11 @@ export function createHttpRemote(options: HttpRemoteOptions): DocumentsRemote {
 	const raw = (bytes: Uint8Array, type: string) => new Blob([bytes as Uint8Array<ArrayBuffer>], { type });
 
 	return {
-		list: (input) => read<DocumentList>("GET", DOCUMENTS + query({ ...input })),
+		list({ folder, ...input }) {
+			const rest = query({ ...input });
+			// An empty folder is a question of its own, so it has to be sent.
+			return read<DocumentList>("GET", DOCUMENTS + rest + (folder === undefined ? "" : `${rest ? "&" : "?"}folder=${seg(folder)}`));
+		},
 		get: (id) => read<DocumentSummary>("GET", of(id)),
 		create: (input) => read<DocumentSummary>("POST", DOCUMENTS, input),
 		rename: (id, title, options) =>
@@ -89,6 +104,12 @@ export function createHttpRemote(options: HttpRemoteOptions): DocumentsRemote {
 		async delete(id) {
 			await request("DELETE", of(id));
 		},
+		setFolder: (id, folder) => read<{ id: string; folder: string }>("PATCH", `${of(id)}/folder`, { folder }),
+		listFolders: async () => (await read<{ folders: DocumentFolder[] }>("GET", `${DOCUMENTS}/folders`)).folders,
+		renameFolder: (from, to) => read<{ updated: number }>("POST", `${DOCUMENTS}/folders/rename`, { from, to }),
+		resolveTitle: async (title) => (await read<{ matches: DocumentMatch[] }>("GET", `${DOCUMENTS}/resolve${query({ title })}`)).matches,
+		links: (id, options) => read<DocumentLinks>("GET", `${of(id)}/links${query({ depth: options?.depth })}`),
+		graph: () => read<DocumentGraph>("GET", `${DOCUMENTS}/graph`),
 		connect(id, handlers): LiveConnection {
 			const address = options.webSocketUrl(`${of(id)}/live`);
 			const socket = options.createWebSocket?.(address) ?? new WebSocket(address);

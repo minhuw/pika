@@ -2087,10 +2087,11 @@ impl ToolCapability {
 
 /// All Cloud `ConversationDO` runtime tools resolved by `resolve_conversation_tool_effects`.
 pub const CONVERSATION_RUNTIME_TOOLS: &[&str] = &[
-    // Documents (all 10 DOCUMENT_TOOLS)
+    // Documents (all 11 document tools)
     "document_list",
     "document_create",
     "document_read",
+    "document_links",
     "document_picture",
     "document_output",
     "document_comments",
@@ -2167,6 +2168,7 @@ pub const ALL_DECLARED_TOOLS: &[&str] = &[
     "document_list",
     "document_create",
     "document_read",
+    "document_links",
     "document_picture",
     "document_output",
     "document_comments",
@@ -2257,12 +2259,11 @@ pub fn tool_to_capability(
     let hint = args_hint.unwrap_or(&default_hint);
 
     match tool_name {
-        // Documents (`DOCUMENT_TOOLS`, all 10 + `document_delete`)
+        // Documents (all 11 + `document_delete`)
         "document_list" => Ok(req(&[DocList])),
         "document_create" => Ok(req(&[DocCreate])),
-        "document_read" | "document_picture" | "document_output" | "document_comments" => {
-            Ok(req(&[DocRead]))
-        }
+        "document_read" | "document_links" | "document_picture" | "document_output"
+        | "document_comments" => Ok(req(&[DocRead])),
         "document_reply" => Ok(req(&[DocComment])),
         "document_edit" => match hint.document_mode {
             Some(DocumentWriteMode::Review) => Ok(req(&[DocPropose])),
@@ -2654,6 +2655,7 @@ fn resolve_concrete_node_bounds_inner(
     if local_allow(Capability::DocRead) {
         for tool in [
             "document_read",
+            "document_links",
             "document_picture",
             "document_output",
             "document_comments",

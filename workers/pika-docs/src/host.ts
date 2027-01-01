@@ -63,6 +63,8 @@ export interface DocumentHost {
 
 	/** Live Yjs document for Yjs-backed document types; absent for tables. */
 	liveDoc?(): Y.Doc;
+	/** The live Markdown of a text document. Other types have no links that the library lists. */
+	liveMarkdown?(): string | undefined;
 	/** Work that nobody waits for. Returns when to come again, in milliseconds since 1970. */
 	maintain(): Promise<number | undefined>;
 	/** The object lets go of the document, while its storage is still there. */

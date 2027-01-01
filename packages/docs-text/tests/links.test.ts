@@ -8,6 +8,7 @@ import {
 	formatDocumentLink,
 	formatWikilink,
 	hashExtractedLinks,
+	MAX_LINK_HEADING_CHARS,
 	MAX_SNIPPET_CHARS,
 	parseDocumentHref,
 	parseWikilink,
@@ -274,6 +275,24 @@ describe("the spelling of links", () => {
 		for (const link of [{ target: "A" }, { target: "A", heading: "H", alias: "b|c" }])
 			expect(parseWikilink(formatWikilink(link)!)).toEqual(link);
 		for (const target of ["", "a]b", "a[b", "a|b", "a#b", "a\nb", "a\\"]) expect(formatWikilink({ target }), target).toBeUndefined();
+	});
+});
+
+describe("long links", () => {
+	it("cuts a heading, also of a definition that many links share, and not inside a character", () => {
+		const long = "x".repeat(70 * 1024);
+		const source = `${"[a][ref]\n\n".repeat(2_500)}[ref]: ${HREF}#${long}\n`;
+		const links = extractDocumentLinks(source);
+		expect(links).toHaveLength(2_500);
+		expect(links.every(({ heading }) => heading === "x".repeat(MAX_LINK_HEADING_CHARS))).toBe(true);
+		expect(JSON.stringify(links).length).toBeLessThan(1_000_000);
+		const pair = `${"x".repeat(MAX_LINK_HEADING_CHARS - 1)}😀`;
+		for (const text of [`[[A#${pair}]]`, `[A](<${HREF}#${pair}>)`]) expect(extractDocumentLinks(text)[0]!.heading).toBe("x".repeat(MAX_LINK_HEADING_CHARS - 1));
+	});
+	it("gives the first links of the text, and all tags, when a limit is given", () => {
+		const { links, tags } = extractDocumentReferences("[[A]] [[B]]\n\n[[C]] #one\n\n[[D]] #two", 3);
+		expect(links.map(({ targetTitle }) => targetTitle)).toEqual(["A", "B", "C"]);
+		expect(tags).toEqual(["one", "two"]);
 	});
 });
 

@@ -40,8 +40,10 @@ import {
 import { EarliestAlarm } from "./earliest-alarm.ts";
 import type { Env } from "./env.ts";
 import type { CsvHost, DocumentHost, HostContext } from "./host.ts";
+import type { LibraryAnswer } from "./library-do.ts";
 import { assetPrefix, libraryName } from "./names.ts";
 import { buildDocsToEdgeHeaders, buildEdgeInternalUrl, hasAttribution, type Attribution, type DocsActor, type ExpectedAgentWrites, type MaxEffect } from "./outbound.ts";
+import { type References, referencesOf } from "./references.ts";
 import {
 	assertBotMutationPolicy,
 	type BatchSendInput,
@@ -105,6 +107,8 @@ export abstract class DocumentObject extends DurableObject<Env> {
 	/** Counts the changes the library should hear of, to tell whether one came while it was told. */
 	#libraryChanges = 0;
 	#libraryPush: Promise<void> | undefined;
+	/** Counts how often the library got the links in another way than by a push, or asked for them: an answer from before says nothing then. */
+	#referencesAsked = 0;
 	#delivering = false;
 	#assetWriteEpoch = 0;
 	readonly #activeUploads = new Map<string, number>();
@@ -485,8 +489,8 @@ export abstract class DocumentObject extends DurableObject<Env> {
 	// ------------------------------------------------------------------ life
 
 	/** Repeating it with the same id changes nothing and returns the document. */
-	init(input: Identity & { title: string; source?: string; author?: Author }): Promise<Result<DocumentSummary>> {
-		return toResult(() => {
+	init(input: Identity & { title: string; source?: string; author?: Author }): Promise<Result<DocumentSummary> & { references?: References }> {
+		return this.#withReferences(() => {
 			const { sql } = this.ctx.storage;
 			if (hasTables(sql)) {
 				this.#requireActive();
@@ -519,9 +523,9 @@ export abstract class DocumentObject extends DurableObject<Env> {
 		});
 	}
 
-	/** Restores a trashed document back to active state and returns its current summary. */
-	markRestored(): Promise<Result<DocumentSummary>> {
-		return toResult(async () => {
+	/** Restores a trashed document back to active state and returns its current summary. Trashing dropped what the library had not heard yet. */
+	markRestored(): Promise<Result<DocumentSummary> & { references?: References }> {
+		return this.#withReferences(async () => {
 			this.#identity();
 			this.#storage().deleteRecord("host", "trashed");
 			const summary = this.#open().authority.summary();
@@ -573,6 +577,34 @@ export abstract class DocumentObject extends DurableObject<Env> {
 		await this.#wakeAt(target);
 	}
 
+	/** Of the live text only: proposals, comments, and drafts are not part of it. Undefined for types without links of their own. */
+	#references(): References | undefined {
+		const markdown = this.#open().liveMarkdown?.();
+		return markdown === undefined ? undefined : referencesOf(markdown);
+	}
+	/** The caller gives both to the library. The links are beside the summary, because an object of an older version answers without them. */
+	async #withReferences(run: () => DocumentSummary | Promise<DocumentSummary>): Promise<Result<DocumentSummary> & { references?: References }> {
+		const result = await toResult(run);
+		if (!result.ok || !hasTables(this.ctx.storage.sql) || this.#isTrashed()) return result;
+		this.#forgetToldReferences();
+		const references = this.#references();
+		return { ...result, ...(references && { references }) };
+	}
+	#forgetToldReferences(): void {
+		this.#referencesAsked++;
+		this.#storage().deleteRecord("host", "refs-hash");
+	}
+	/** The library has no links of this document. It gets them with the next push, which starts soon. */
+	tellReferences(): Promise<Result<null>> {
+		return toResult(() => {
+			this.#requireActive();
+			this.#forgetToldReferences();
+			this.#libraryChanges++;
+			this.#pushSoon();
+			return null;
+		});
+	}
+
 	#libraryIsBehind(): void {
 		if (!hasTables(this.ctx.storage.sql) || this.#isTrashed()) return;
 		this.#ensureAssetGcScheduled();
@@ -603,11 +635,21 @@ export abstract class DocumentObject extends DurableObject<Env> {
 		const isBehind = () => hasTables(this.ctx.storage.sql) && !this.#isTrashed() && Boolean(this.#storage().getRecord("host", "library-behind"));
 		if (!isBehind()) return;
 		let told: number | undefined;
+		let answer: LibraryAnswer | undefined;
 		try {
 			const library = this.env.LIBRARY_DO.getByName(await libraryName(this.#requireActive().uid));
 			if (!isBehind()) return;
 			told = this.#libraryChanges;
-			await library.update(this.#open().authority.summary());
+			const asked = this.#referencesAsked;
+			const references = this.#references();
+			const isNew = references !== undefined && references.refsHash !== this.#storage().getRecord("host", "refs-hash");
+			// From here on the library can have either. If the answer gets lost, going back to the earlier links must not look like no change.
+			if (isNew) this.#storage().deleteRecord("host", "refs-hash");
+			answer = (await library.update(this.#open().authority.summary(), isNew ? references : undefined)) as LibraryAnswer | undefined;
+			// Only what the library says it has: a push that failed, or that an older library took without the links, is repeated.
+			if (isNew && answer?.refsHash === references.refsHash && asked === this.#referencesAsked && hasTables(this.ctx.storage.sql)) {
+				this.#storage().putRecord("host", "refs-hash", references.refsHash);
+			}
 		} catch (error) {
 			console.error(JSON.stringify({ event: "documents.library_update_failed", error: String(error) }));
 			if (!hasTables(this.ctx.storage.sql) || this.#isTrashed()) return;
@@ -616,6 +658,8 @@ export abstract class DocumentObject extends DurableObject<Env> {
 			return;
 		}
 		if (!hasTables(this.ctx.storage.sql) || this.#isTrashed()) return;
+		// The library still moves the document out of Trash, and takes nothing until that is done.
+		if (answer?.stored === false) return this.#wakeAt(Date.now() + LIBRARY_RETRY_MS);
 		if (this.#libraryChanges === told) this.#storage().deleteRecord("host", "library-behind");
 		else this.#pushSoon();
 	}
