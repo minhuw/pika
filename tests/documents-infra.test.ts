@@ -86,6 +86,7 @@ const convVars: Vars = {
 	conv_compatibility_date: "2026-10-01",
 	pika_base_path: "/",
 	conv_max_db_bytes: 805306368,
+	r2_bucket_name: "pika-objects",
 	enable_tail_worker: false,
 	tail_worker_name: "pika-tail",
 	enable_documents: false,
@@ -112,7 +113,8 @@ describe("documents in Terraform", () => {
 			expect(edge).not.toContain("\n\n\n");
 		}
 		const conv = render("conv-wrangler.toml.tftpl", { ...convVars, enable_documents: true });
-		expect(conv).toContain(`\n\n${binding}\n[limits]`);
+		expect(conv).toContain(`\n\n${binding}\n# Old chat history`);
+		expect(conv).not.toContain("\n\n\n");
 		expect(conv).toContain("# - PIKA_DOCS_SECRET ");
 	});
 
