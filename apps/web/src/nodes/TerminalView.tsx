@@ -13,7 +13,7 @@ import { documentFonts, MONO_FONT_FAMILY, waitForTerminalFonts } from "./fonts";
 import { ensureGhostty } from "./ghostty";
 import { claimsSize, splitInput } from "./input";
 import { IS_MAC, isFindKey, LINK_MODIFIER } from "./keys";
-import { type CellText, cellRange, findPaths, PathChecker, type PathMatch, resolvePath } from "./links";
+import { findPaths, PathChecker, type PathMatch, resolvePath } from "./links";
 import { RtcTransportBadge } from "./panes/DesktopTab";
 import type { TerminalHandle } from "./panes/slot-contract";
 import { clipboardImage, pasteText } from "./paste";
@@ -108,29 +108,6 @@ const MIN_FIT_PX = { width: 48, height: 32 };
 
 const messageOf = (error: unknown): string =>
 	error instanceof NodeRequestError ? `${error.code}: ${error.message}` : error instanceof Error ? error.message : String(error);
-
-/** One buffer line's text with the cell each character sits in, so a link's range covers wide characters right. */
-function readLine(term: Terminal, index: number): CellText | undefined {
-	const line = term.buffer.active.getLine(index);
-	if (!line) return undefined;
-	let text = "";
-	const cells: number[] = [];
-	const widths: number[] = [];
-	for (let x = 0; x < line.length; x++) {
-		const cell = line.getCell(x);
-		if (!cell) continue;
-		const width = cell.getWidth();
-		// The second half of a wide character.
-		if (width === 0) continue;
-		const chars = cell.getChars() || " ";
-		for (let i = 0; i < chars.length; i++) {
-			cells.push(x);
-			widths.push(width);
-		}
-		text += chars;
-	}
-	return { text, cells, widths };
-}
 
 /** The path in an OSC 7 (`file://host/path`) or OSC 9;9 (`/path`) working-directory report. */
 function osc7Path(data: string): string | undefined {
@@ -246,8 +223,6 @@ export function TerminalView({
 	const rendererRef = useRef<RendererTracker | null>(null);
 	/** Fits the grid to the host now, when it shows; set while the terminal is mounted. */
 	const measureRef = useRef<() => void>(() => {});
-	/** The shell's directory from OSC 7 / 9;9 / 1337, when it reports one; else the pane's session or starting cwd. */
-	const reportedCwd = useRef<string | undefined>(undefined);
 
 	useEffect(() => {
 		const element = host.current!;
@@ -273,27 +248,28 @@ export function TerminalView({
 
 		const checker = new PathChecker((dir) => channel.request("fs.readDir", { path: dir }).then((result) => result.entries));
 		let asked: { at: number; cwd: Promise<string> } | undefined;
-		/** Where relative paths start: the shell's OSC 7 when it sends one, else `paneCwd`, asked at most every 2 s. */
-		const cwdNow = (): Promise<string> => {
+		/** Use the terminal's current directory report or `paneCwd`, asked at most every 2 s. */
+		const cwdNow = (t: Terminal): Promise<string> => {
 			const info = latest.current.terminal;
-			if (reportedCwd.current) return Promise.resolve(reportedCwd.current);
+			const cwd = osc7Path(t.workingDirectory);
+			if (cwd) return Promise.resolve(cwd);
 			const now = Date.now();
 			if (!asked || now - asked.at > 2_000) asked = { at: now, cwd: paneCwd((type, params) => channel.request(type, params), info) };
 			return asked.cwd;
 		};
 		/** A link for a path the line names, if it is a file on the node. */
-		const linkFor = async (line: CellText, y: number, match: PathMatch, cwd: string): Promise<ILink | undefined> => {
+		const linkFor = async (line: import("@gkoreli/ghostty-vt-js").LineText, match: PathMatch, cwd: string): Promise<ILink | undefined> => {
 			const nodeHome = latest.current.home;
 			const path = resolvePath(match.path, cwd, nodeHome);
 			if (!path) return undefined;
 			const kind = await checker.kind(path);
 			if (kind !== "file" && kind !== "symlink") return undefined;
-			const { first, last } = cellRange(line, match.start, match.end);
+			const range = line.range(match.start, match.end);
+			if (!range) return undefined;
 			const at = match.line ? { line: match.line, ...(match.column ? { column: match.column } : {}) } : undefined;
 			const label = `${homePath(path, nodeHome)}${match.line ? `:${match.line}${match.column ? `:${match.column}` : ""}` : ""}`;
 			return {
-				// `@gkoreli/ghostty-vt-js` link ranges are 0-based inclusive buffer coordinates.
-				range: { start: { x: first - 1, y }, end: { x: last - 1, y } },
+				range,
 				text: line.text.slice(match.start, match.end),
 				activate: (event) => {
 					if (!event.metaKey && !event.ctrlKey) return;
@@ -329,6 +305,7 @@ export function TerminalView({
 		const applyToTerm = (activeTerm: Terminal, ops: ScreenOp[]) => {
 			for (const op of ops) {
 				if (op.op === "reset") {
+					asked = undefined;
 					activeTerm.reset();
 					activeTerm.applyGeometry({ cols: op.cols, rows: op.rows });
 				} else if (op.op === "write") activeTerm.write(op.data);
@@ -431,9 +408,9 @@ export function TerminalView({
 				openSearch.current();
 				return true;
 			});
-			const onPwd = t.onPwdChange((uri) => {
-				const path = osc7Path(uri);
-				if (path) reportedCwd.current = path;
+			// A cleared directory report ends the previous term.cwd cache, even within its two-second lifetime.
+			const onPwd = t.onPwdChange(() => {
+				asked = undefined;
 			});
 			const onPtyData = t.onPtyData((input) => {
 				if (claimsSize(input)) owner.input();
@@ -449,12 +426,12 @@ export function TerminalView({
 			t.open(element);
 			t.registerLinkProvider({
 				provideLinks(y, callback) {
-					const line = readLine(t, y);
+					const line = t.lineText(y);
 					const matches = line ? findPaths(line.text) : [];
 					if (!line || matches.length === 0) return callback(undefined);
 					const relative = matches.some((match) => !match.path.startsWith("/") && !match.path.startsWith("~"));
-					void (relative ? cwdNow() : Promise.resolve("/"))
-						.then((cwd) => Promise.all(matches.map((match) => linkFor(line, y, match, cwd))))
+					void (relative ? cwdNow(t) : Promise.resolve("/"))
+						.then((cwd) => Promise.all(matches.map((match) => linkFor(line, match, cwd))))
 						.then(
 							(found) => {
 								if (disposed) return callback(undefined);

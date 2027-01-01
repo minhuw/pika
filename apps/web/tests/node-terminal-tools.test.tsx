@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
-import { type SearchResults, Terminal } from "@gkoreli/ghostty-vt-js";
-import { fireEvent, render, screen } from "@testing-library/react";
+import { type ILink, type SearchResults, Terminal } from "@gkoreli/ghostty-vt-js";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { countedTitle, PaneAlerts, type PaneScreen, paneCounts } from "../src/nodes/alerts";
 import { NodeChannel, NodeRequestError } from "../src/nodes/channel";
@@ -19,11 +19,11 @@ import { fuzzyScore, rankPaths } from "../src/nodes/fuzzy";
 import { ensureGhostty } from "../src/nodes/ghostty";
 import { clientIdentity, MemoryKeyStore } from "../src/nodes/identity";
 import { isFindKey } from "../src/nodes/keys";
-import { cellRange, findPaths, PathChecker, resolvePath } from "../src/nodes/links";
+import { findPaths, PathChecker, resolvePath } from "../src/nodes/links";
 import { clipboardImage, pasteText, shellQuote } from "../src/nodes/paste";
 import { QuickOpen } from "../src/nodes/QuickOpen";
 import { Sha256 } from "../src/nodes/sha256";
-import { TERMINAL_OPTIONS } from "../src/nodes/TerminalView";
+import { TERMINAL_OPTIONS, TerminalView } from "../src/nodes/TerminalView";
 import { UploadCancelled, type UploadRequest, uploadFiles, uploadName } from "../src/nodes/upload";
 import { FakeFs } from "./support/fakeFs";
 import { FakeNode, nodeCrypto, settle } from "./support/fakeNode";
@@ -275,13 +275,6 @@ describe("findPaths", () => {
 		const [match] = findPaths(line).filter((x) => x.path === "src/a.ts");
 		expect(line.slice(match!.start, match!.end)).toBe("src/a.ts:12:3");
 		expect(findPaths("a ".repeat(100), 5)).toHaveLength(5);
-	});
-
-	it("maps a match to buffer cells, wide characters taking two", () => {
-		const line = { text: "文 a.ts", cells: [0, 2, 3, 4, 5, 6], widths: [2, 1, 1, 1, 1, 1] };
-		const [, match] = findPaths(line.text);
-		expect(cellRange(line, match!.start, match!.end)).toEqual({ first: 4, last: 7 });
-		expect(cellRange(line, 0, 1)).toEqual({ first: 1, last: 2 });
 	});
 });
 
@@ -611,7 +604,7 @@ describe("QuickOpen", () => {
 	});
 });
 
-describe("terminal search", () => {
+describe("terminal search and file links", () => {
 	async function openSearch(text: string) {
 		await ensureGhostty();
 		const t = new Terminal({ ...TERMINAL_OPTIONS, cols: 40, rows: 5, renderer: "canvas" });
@@ -622,6 +615,65 @@ describe("terminal search", () => {
 		await new Promise<void>((resolve) => t.write(text, resolve));
 		return { t, host, results };
 	}
+
+	it("opens relative files against the current report and falls back after the program clears it", async () => {
+		const terminal = term("cwd");
+		let cwd = "/fallback";
+		const registered = vi.spyOn(Terminal.prototype, "registerLinkProvider");
+		const onOpenFile = vi.fn();
+		const channel = {
+			request: async (type: string) => {
+				if (type === "term.attach") return { terminal, snapshot: { data: "", cols: 40, rows: 5, outputSequence: 0 } };
+				if (type === "term.cwd") return { cwd };
+				if (type === "fs.readDir") return { entries: [{ name: "file.ts", kind: "file" }] };
+				throw new Error(type);
+			},
+			notify: async () => {},
+			onEvent: () => () => {},
+		} as unknown as NodeChannel;
+		const view = render(
+			<TerminalView channel={channel} terminal={terminal} home={DEFAULT_HOME} theme="dark" onKill={() => {}} onOpenFile={onOpenFile} />,
+		);
+		try {
+			await waitFor(() => expect(registered).toHaveBeenCalledOnce());
+			const t = registered.mock.contexts[0] as Terminal;
+			const provider = registered.mock.calls[0]![0];
+			const click = async (report: string) => {
+				await new Promise<void>((done) => t.write(report + "\rfile.ts:2:3", done));
+				await waitFor(() => expect(t.lineText(0)?.text.trimEnd()).toBe("file.ts:2:3"));
+				const links = await new Promise<ILink[] | undefined>((done) => provider.provideLinks(0, done));
+				links?.[0]?.activate(new MouseEvent("click", { ctrlKey: true }));
+			};
+			await click("\x1b]7;file:///a%20b\x07");
+			await click("\x1b]7;\x07");
+			await click("\x1b]9;9;/elsewhere\x07");
+			cwd = "/after-reset";
+			await click("\x1bc");
+			const at = { line: 2, column: 3 };
+			expect(onOpenFile.mock.calls).toEqual([
+				["/a b/file.ts", at],
+				["/fallback/file.ts", at],
+				["/elsewhere/file.ts", at],
+				["/after-reset/file.ts", at],
+			]);
+		} finally {
+			view.unmount();
+			registered.mockRestore();
+		}
+	});
+
+	it("maps a file path and its location after a grapheme to the painted columns", async () => {
+		const { t, host } = await openSearch("🐝 e\u0301 src/文.ts:12:3");
+		try {
+			const line = t.lineText(0)!;
+			const match = findPaths(line.text).find((m) => m.path === "src/文.ts")!;
+			expect(line.range(match.start, match.end)).toMatchObject({ start: { x: 5, y: 0 }, end: { x: 18, y: 0 } });
+			expect(line.range(match.start + 4, match.start + 5)).toMatchObject({ start: { x: 9 }, end: { x: 10 } });
+		} finally {
+			t.dispose();
+			host.remove();
+		}
+	});
 
 	it("finds, steps, selects, and clears matches natively in WASM with the terminal's options", async () => {
 		const { t, host, results } = await openSearch("paste one\r\nno match\r\npaste two");

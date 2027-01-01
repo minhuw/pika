@@ -105,16 +105,3 @@ export class PathChecker {
 		return (await cached.entries)?.get(baseName(path));
 	}
 }
-
-/** One terminal line's text, and for each UTF-16 index the buffer cell (0-based) it sits in and that cell's width. */
-export interface CellText {
-	text: string;
-	cells: number[];
-	widths: number[];
-}
-
-/** The 1-based, inclusive buffer columns of `[start, end)` in a line read as `CellText`. */
-export function cellRange(line: CellText, start: number, end: number): { first: number; last: number } {
-	const last = end - 1;
-	return { first: line.cells[start]! + 1, last: line.cells[last]! + line.widths[last]! };
-}
