@@ -91,16 +91,16 @@ interface Place {
 	url?: string;
 }
 
-/** Where the call acts, and the names of the arguments that the text shows in full. */
-function readPlace(args: Record<string, unknown>): { place: Place; shown: Set<string> } {
+/** Where the call acts, and the place field that shows each argument in full. */
+function readPlace(args: Record<string, unknown>): { place: Place; shown: Map<string, keyof Place> } {
 	const place: Place = {};
-	const shown = new Set<string>();
+	const shown = new Map<string, keyof Place>();
 	const take = (key: keyof Place, names: string[], read: (value: unknown) => string | undefined) => {
 		for (const name of names) {
 			const value = read(args[name]);
 			if (value === undefined) continue;
 			place[key] = value;
-			if (value === args[name]) shown.add(name);
+			if (value === args[name]) shown.set(name, key);
 			return;
 		}
 	};
@@ -108,7 +108,7 @@ function readPlace(args: Record<string, unknown>): { place: Place; shown: Set<st
 	const repoName = field(args.repo, REPO_PART);
 	if (owner && repoName) {
 		place.repo = `${owner}/${repoName}`;
-		shown.add("owner").add("repo");
+		shown.set("owner", "repo").set("repo", "repo");
 	} else {
 		take("repo", ["repo", "repository"], (value) => field(value, REPO));
 		if (!place.repo && typeof args.repoKey === "string" && args.repoKey.startsWith("repo:")) {
@@ -121,16 +121,43 @@ function readPlace(args: Record<string, unknown>): { place: Place; shown: Set<st
 	return { place, shown };
 }
 
-function describePlace(place: Place): string {
-	const branch = place.branch
-		? `Branch: ${place.branch}${place.baseBranch ? ` into ${place.baseBranch}` : ""}.`
-		: place.baseBranch
-			? `Base branch: ${place.baseBranch}.`
-			: "";
-	return [place.repo && `Repository: ${place.repo}.`, branch, place.url && `Link: ${place.url}`].filter(Boolean).join(" ");
+interface PlaceSegment {
+	text: string;
+	keys: Array<keyof Place>;
 }
 
-const TOOL_TITLES: Record<string, string> = {
+function placeSegments(place: Place): PlaceSegment[] {
+	const segments: PlaceSegment[] = [];
+	if (place.repo) segments.push({ text: `Repository: ${place.repo}.`, keys: ["repo"] });
+	if (place.branch) {
+		const text = `Branch: ${place.branch}${place.baseBranch ? ` into ${place.baseBranch}` : ""}.`;
+		segments.push({ text, keys: place.baseBranch ? ["branch", "baseBranch"] : ["branch"] });
+	} else if (place.baseBranch) {
+		segments.push({ text: `Base branch: ${place.baseBranch}.`, keys: ["baseBranch"] });
+	}
+	if (place.url) segments.push({ text: `Link: ${place.url}`, keys: ["url"] });
+	return segments;
+}
+
+/** The place fields whose text is cut in full or in part by `clip(facts, budget)`. */
+function cutPlaceKeys(facts: string, segments: PlaceSegment[], offset: number, budget: number): Set<keyof Place> {
+	const cut = new Set<keyof Place>();
+	if (facts.length <= budget) return cut;
+	// The prefix that `clip` keeps, without its ellipsis and with its surrogate and trailing-space trim.
+	const kept = facts
+		.slice(0, budget - 1)
+		.replace(/[\uD800-\uDBFF]$/, "")
+		.trimEnd().length;
+	let end = offset;
+	for (const segment of segments) {
+		end += segment.text.length;
+		if (end > kept) for (const key of segment.keys) cut.add(key);
+		end += 1;
+	}
+	return cut;
+}
+
+export const TOOL_TITLES: Record<string, string> = {
 	agent_send: "Send a message to an agent",
 	agent_spawn: "Start an agent",
 	agent_status: "Read the status of an agent",
@@ -187,6 +214,41 @@ function toolNameAsWords(name: string): string {
 /** Tools whose main argument is free text that the owner or the model typed: no part of it is shown. */
 const QUERY_TOOLS = new Set(["mcp__magpie_web_search__web_search", "recall_search"]);
 
+const TEXT_FIELDS = ["prompt", "text", "message", "body", "content"];
+
+/** Arguments that are shown when their value appears in the printed summary. */
+const SUMMARY_FIELDS = new Set([
+	"documentId",
+	"nodeId",
+	"agentId",
+	"sessionId",
+	"runId",
+	"waitId",
+	"id",
+	"room",
+	"to",
+	"provider",
+	"model",
+]);
+
+function hiddenCount(count: number): string {
+	return count === 0 ? "" : count === 1 ? "1 more argument is not shown." : `${count} more arguments are not shown.`;
+}
+
+const TOKEN_CHAR = /[\p{L}\p{N}_]/u;
+
+/** Whether `value` occurs in `text` as a whole token, not inside a longer word. */
+function hasToken(text: string, value: string): boolean {
+	const first = value.charAt(0);
+	const last = value.charAt(value.length - 1);
+	for (let at = text.indexOf(value); at !== -1; at = text.indexOf(value, at + 1)) {
+		const before = text.charAt(at - 1);
+		const after = text.charAt(at + value.length);
+		if ((!TOKEN_CHAR.test(first) || !TOKEN_CHAR.test(before)) && (!TOKEN_CHAR.test(last) || !TOKEN_CHAR.test(after))) return true;
+	}
+	return false;
+}
+
 /** The `targetSummary` of an approval as it is stored and sent, also to clients that show nothing else. */
 export function approvalTargetSummary(toolName: string, targetSummary: string): string {
 	if (QUERY_TOOLS.has(toolName)) return TOOL_TITLES[toolName]!;
@@ -209,10 +271,12 @@ export function describeApproval(call: {
 	const args = record(call.args);
 	const summary = clip(approvalTargetSummary(call.toolName, call.targetSummary), SUMMARY_MAX_CHARS);
 	const metadata: Record<string, string> = { toolName: call.toolName, targetSummary: summary };
+	const fixedShown = new Set<string>();
 	let title: string;
 	let lead: string;
 	let place: Place;
-	let hidden: string;
+	let placeShown: Map<string, keyof Place>;
+	let hiddenFor: (shown: Set<string>) => string;
 
 	if (call.toolName === "cloud_mcp_call") {
 		const serverId = field(args.serverId, NAME);
@@ -220,27 +284,62 @@ export function describeApproval(call: {
 		const toolArgs = record(args.arguments);
 		const read = readPlace(toolArgs);
 		place = read.place;
-		const rest = Object.keys(toolArgs).filter((name) => !read.shown.has(name)).length;
-		hidden = rest === 0 ? "" : rest === 1 ? "1 more argument is not shown." : `${rest} more arguments are not shown.`;
+		placeShown = read.shown;
+		hiddenFor = (shown) => hiddenCount(Object.keys(toolArgs).filter((name) => !shown.has(name)).length);
 		title = `${tool ? toolNameAsWords(tool) : "Call a remote tool"}${serverId ? ` on ${serverId}` : ""}`;
 		lead = `Calls ${tool ?? "a tool whose name cannot be shown"} on ${serverId ? `the remote MCP server ${serverId}` : "a remote MCP server whose name cannot be shown"}.`;
 		if (serverId) metadata.serverId = serverId;
 		if (tool) metadata.remoteToolName = tool;
 	} else {
-		place = readPlace(args).place;
+		const read = readPlace(args);
+		place = read.place;
+		placeShown = read.shown;
 		title = TOOL_TITLES[call.toolName] ?? toolNameAsWords(cleanLine(call.toolName));
 		lead = summary.startsWith(call.toolName) ? `Runs ${summary}.` : `Runs ${call.toolName}: ${summary}.`;
 		const floor = args.execFloor ?? record(record(call.frozenPolicyTarget).argsHint).execFloor;
-		if (call.toolName.startsWith("agent_") && typeof floor === "string" && Object.hasOwn(EXEC_ACCESS, floor)) {
+		const accessLine = call.toolName.startsWith("agent_") && typeof floor === "string" && Object.hasOwn(EXEC_ACCESS, floor);
+		if (accessLine) {
 			lead += ` ${EXEC_ACCESS[floor]}`;
 		}
-		const hasText = ["prompt", "text", "message", "body", "content"].some((name) => typeof args[name] === "string" && args[name] !== "");
-		hidden = QUERY_TOOLS.has(call.toolName) ? "The search query is not shown." : hasText ? "The text that it sends is not shown." : "";
+		if (accessLine && args.execFloor === floor) fixedShown.add("execFloor");
+		for (const name of SUMMARY_FIELDS) {
+			const value = args[name];
+			if (typeof value === "string" && value !== "" && hasToken(summary, value)) fixedShown.add(name);
+		}
+		const isQuery = QUERY_TOOLS.has(call.toolName);
+		const hasText = !isQuery && TEXT_FIELDS.some((name) => typeof args[name] === "string" && args[name] !== "");
+		const sentence = isQuery ? "The search query is not shown." : hasText ? "The text that it sends is not shown." : "";
+		hiddenFor = (shown) => {
+			const rest = Object.keys(args).filter((name) => {
+				const value = args[name];
+				if (value === undefined || value === null || value === "") return false;
+				if (shown.has(name)) return false;
+				if (isQuery && name === "query") return false;
+				if (hasText && typeof value === "string" && TEXT_FIELDS.includes(name)) return false;
+				return true;
+			}).length;
+			return [sentence, hiddenCount(rest)].filter(Boolean).join(" ");
+		};
 	}
 
 	Object.assign(metadata, place);
+	const segments = placeSegments(place);
+	const facts = [lead, segments.map((segment) => segment.text).join(" ")].filter(Boolean).join(" ");
+	// Hiding a place that the body cuts lengthens the note and shortens the clip, so iterate to a fixed point.
+	let visibleKeys = new Set<keyof Place>(placeShown.values());
+	let hidden = "";
+	let budget = APPROVAL_BODY_MAX_CHARS;
+	for (;;) {
+		const shown = new Set(fixedShown);
+		for (const [name, key] of placeShown) if (visibleKeys.has(key)) shown.add(name);
+		hidden = hiddenFor(shown);
+		budget = hidden ? APPROVAL_BODY_MAX_CHARS - hidden.length - 1 : APPROVAL_BODY_MAX_CHARS;
+		const cut = cutPlaceKeys(facts, segments, lead ? lead.length + 1 : 0, budget);
+		const next = new Set([...visibleKeys].filter((key) => !cut.has(key)));
+		if (next.size === visibleKeys.size) break;
+		visibleKeys = next;
+	}
 	// The note about hidden arguments must survive a long text, so only the text before it is cut.
-	const facts = [lead, describePlace(place)].filter(Boolean).join(" ");
-	const body = hidden ? `${clip(facts, APPROVAL_BODY_MAX_CHARS - hidden.length - 1)} ${hidden}` : clip(facts, APPROVAL_BODY_MAX_CHARS);
+	const body = hidden ? `${clip(facts, budget)} ${hidden}` : clip(facts, budget);
 	return { title: clip(title, APPROVAL_TITLE_MAX_CHARS), body, metadata };
 }

@@ -1,5 +1,11 @@
 import { describe, expect, it } from "vitest";
-import { APPROVAL_BODY_MAX_CHARS, APPROVAL_TITLE_MAX_CHARS, approvalTargetSummary, describeApproval } from "../src/approval-text.ts";
+import {
+	APPROVAL_BODY_MAX_CHARS,
+	APPROVAL_TITLE_MAX_CHARS,
+	approvalTargetSummary,
+	describeApproval,
+	TOOL_TITLES,
+} from "../src/approval-text.ts";
 
 function mcpCall(serverId: string, toolName: string, args: Record<string, unknown> = {}) {
 	return describeApproval({
@@ -64,6 +70,80 @@ describe("describeApproval", () => {
 		expect(toolCall("some_future_tool", "Do a thing").title).toBe("Some future tool");
 	});
 
+	it("counts arguments that the text does not show for every tool", () => {
+		const text = toolCall("document_edit", "document_edit (doc_1)", { documentId: "doc_1", ops: [] });
+		expect(text.body.endsWith("1 more argument is not shown.")).toBe(true);
+		for (const toolName of Object.keys(TOOL_TITLES)) {
+			const other = toolCall(toolName, `Summary for ${toolName}`, { rogue: "extra" });
+			expect(other.body.endsWith("1 more argument is not shown."), toolName).toBe(true);
+		}
+	});
+
+	it("keeps the search query hidden and counts its other arguments", () => {
+		const search = toolCall("mcp__magpie_web_search__web_search", "Search the web: private query", {
+			query: "private query",
+			maxResults: 10,
+		});
+		expect(search.body).toBe(
+			"Runs mcp__magpie_web_search__web_search: Search the web. The search query is not shown. 1 more argument is not shown.",
+		);
+		expect(JSON.stringify(search)).not.toContain("private query");
+	});
+
+	it("counts a search tool's extra text arguments as hidden", () => {
+		const args = {
+			query: "secret query",
+			prompt: "secret prompt",
+			text: "secret text",
+			message: "secret message",
+			body: "secret body",
+			content: "secret content",
+		};
+		for (const [toolName, title] of [
+			["mcp__magpie_web_search__web_search", "Search the web"],
+			["recall_search", "Search past sessions"],
+		] as const) {
+			const text = toolCall(toolName, `${title}: ${args.query}`, args);
+			expect(text.body).toBe(`Runs ${toolName}: ${title}. The search query is not shown. 5 more arguments are not shown.`);
+			for (const value of Object.values(args)) expect(JSON.stringify(text)).not.toContain(value);
+		}
+	});
+
+	it("matches summary fields as whole tokens, not substrings", () => {
+		const short = toolCall("relay_room", "Post to room #ops", { room: "o" });
+		expect(short.body).toBe("Runs relay_room: Post to room #ops. 1 more argument is not shown.");
+		const whole = toolCall("relay_room", "Post to room #ops", { room: "ops" });
+		expect(whole.body).toBe("Runs relay_room: Post to room #ops.");
+		const ids = toolCall("recall_read", "Read session sess.42 on document doc_1", { sessionId: "sess.42", documentId: "doc_1" });
+		expect(ids.body).toBe("Runs recall_read: Read session sess.42 on document doc_1.");
+		const partialId = toolCall("document_read", "document_read (doc_10)", { documentId: "doc_1" });
+		expect(partialId.body.endsWith("1 more argument is not shown.")).toBe(true);
+	});
+
+	it("counts only arguments that are neither shown nor empty", () => {
+		const shown = toolCall("agent_status", "Read the status of agent a1 on node n1 (openai/gpt) with model gpt", {
+			nodeId: "n1",
+			agentId: "a1",
+			provider: "openai",
+			model: "gpt",
+			id: 0,
+			runId: null,
+			waitId: undefined,
+			sessionId: "",
+			room: "other",
+			to: "somebody",
+		});
+		expect(shown.body).toBe(
+			"Runs agent_status: Read the status of agent a1 on node n1 (openai/gpt) with model gpt. 3 more arguments are not shown.",
+		);
+		const floor = toolCall("agent_spawn", "Start agent on node n1", { nodeId: "n1", execFloor: "full" });
+		expect(floor.body).toBe("Runs agent_spawn: Start agent on node n1. Access: full.");
+		const hiddenFloor = toolCall("worktree_create", "Create worktree on node n1", { execFloor: "full" });
+		expect(hiddenFloor.body.endsWith("1 more argument is not shown.")).toBe(true);
+		const place = toolCall("worktree_create", "Create worktree on node n1", { repo: "acme/web", branch: "feat/x" });
+		expect(place.body).toBe("Runs worktree_create: Create worktree on node n1. Repository: acme/web. Branch: feat/x.");
+	});
+
 	it("keeps title, body and metadata short, and never cuts the note about hidden arguments", () => {
 		const text = mcpCall("s".repeat(80), "t".repeat(80), {
 			repo: `${"o".repeat(80)}/${"r".repeat(80)}`,
@@ -74,11 +154,30 @@ describe("describeApproval", () => {
 		});
 		expect(text.title.length).toBeLessThanOrEqual(APPROVAL_TITLE_MAX_CHARS);
 		expect(text.body.length).toBeLessThanOrEqual(APPROVAL_BODY_MAX_CHARS);
-		expect(text.body.endsWith("1 more argument is not shown.")).toBe(true);
+		// The long lead cuts every place segment, so its four arguments count as hidden along with `extra`.
+		expect(text.body.endsWith("5 more arguments are not shown.")).toBe(true);
+		expect(text.body).not.toContain("Branch:");
+		expect(text.body).not.toContain("Link:");
 		const long = toolCall("relay_send", `Send relay message to ${"😀".repeat(400)}`, { text: "hi" });
 		expect(long.body.length).toBeLessThanOrEqual(APPROVAL_BODY_MAX_CHARS);
 		expect(long.body.isWellFormed()).toBe(true);
 		for (const value of [...Object.values(text.metadata), ...Object.values(long.metadata)]) expect(value.length).toBeLessThanOrEqual(260);
+	});
+
+	it("counts place arguments whose text the body cuts as hidden", () => {
+		const longPlace = toolCall("worktree_create", `Create worktree on node n1 ${"x".repeat(150)}`, {
+			repo: `${"o".repeat(80)}/${"r".repeat(80)}`,
+			branch: "b".repeat(100),
+		});
+		expect(longPlace.body.length).toBeLessThanOrEqual(APPROVAL_BODY_MAX_CHARS);
+		expect(longPlace.body.endsWith("2 more arguments are not shown.")).toBe(true);
+		expect(longPlace.body).not.toContain("Branch:");
+
+		const cutOut = toolCall(`some_future_tool_${"x".repeat(400)}`, "Do a thing", { repo: "acme/web", branch: "feat/x" });
+		expect(cutOut.body.length).toBeLessThanOrEqual(APPROVAL_BODY_MAX_CHARS);
+		expect(cutOut.body.endsWith("2 more arguments are not shown.")).toBe(true);
+		expect(cutOut.body).not.toContain("Repository:");
+		expect(cutOut.body).not.toContain("Branch:");
 	});
 
 	it.each(Object.entries(SECRETS))("never shows a %s credential, wherever the model puts it", (_kind, secret) => {
