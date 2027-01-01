@@ -49,8 +49,10 @@ pub const RTC_ICE_WINDOW_MS: i64 = 60 * 60 * 1000;
 pub const RTC_ICE_MAX_PER_HOUR: u32 = 30;
 pub const RTC_ICE_TTL_SECS: u32 = 3_600;
 pub const DEFAULT_STUN_URL: &str = "stun:stun.cloudflare.com:3478";
-pub const AUTHORIZE_CSP: &str = "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; form-action 'self' http://127.0.0.1:*";
+pub const AUTHORIZE_CSP: &str = "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; form-action 'self' http://127.0.0.1:* dev.pika.ios:";
 pub const AUTH_LAST_SEEN_REFRESH_MS: i64 = 60_000;
+pub const PHONE_REDIRECT_URI: &str = "dev.pika.ios:/callback";
+pub const PHONE_CLIENT_NAME: &str = "Pika for iPhone";
 
 /// Parses a comma-separated `PIKA_ALLOWED_UIDS` allowlist into validated UIDs.
 /// Returns `None` if no valid UIDs are present.
@@ -613,6 +615,12 @@ pub fn generate_owner_token(id_gen: &dyn IdGen) -> String {
     let mut raw = [0u8; 32];
     random_bytes(id_gen, &mut raw);
     format!("{OWNER_TOKEN_PREFIX}{}", base64url_encode(&raw))
+}
+
+pub fn generate_phone_token(id_gen: &dyn IdGen) -> String {
+    let mut raw = [0u8; 32];
+    random_bytes(id_gen, &mut raw);
+    format!("{PHONE_TOKEN_PREFIX}{}", base64url_encode(&raw))
 }
 
 pub fn session_cookie_path(app_base: &str, uid: &str, explicit_user_mount: bool) -> String {
@@ -1383,6 +1391,16 @@ pub fn validate_loopback_redirect_uri(raw: &str) -> Result<String, AuthError> {
     Ok(url.to_string())
 }
 
+/// The one phone redirect is compared as the trimmed string before parsing; everything else
+/// must be the loopback redirect as today.
+pub fn validate_redirect_uri(raw: &str) -> Result<(String, TokenScope), AuthError> {
+    let trimmed = raw.trim();
+    if trimmed == PHONE_REDIRECT_URI {
+        return Ok((PHONE_REDIRECT_URI.to_owned(), TokenScope::Phone));
+    }
+    Ok((validate_loopback_redirect_uri(trimmed)?, TokenScope::Full))
+}
+
 pub fn validate_pkce_challenge(challenge: &str, method: &str) -> Result<(), AuthError> {
     if method != "S256" {
         return Err(AuthError::new(400, "invalid_request"));
@@ -1404,12 +1422,19 @@ pub fn validate_pkce_verifier(verifier: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~'))
 }
 
-pub fn parse_authorize_params(params: &BTreeMap<String, String>) -> Result<PkceAuthorizeParams, AuthError> {
+pub fn parse_authorize_params(
+    params: &BTreeMap<String, String>,
+    phone_allowed: bool,
+) -> Result<PkceAuthorizeParams, AuthError> {
     let redirect_uri = params
         .get("redirect_uri")
         .map(String::as_str)
         .ok_or_else(|| AuthError::new(400, "invalid_redirect_uri"))?;
-    let canonical_redirect = validate_loopback_redirect_uri(redirect_uri)?;
+    let (canonical_redirect, scope) = validate_redirect_uri(redirect_uri)?;
+    if scope == TokenScope::Phone && !phone_allowed {
+        // A standalone server cannot resolve approvals.
+        return Err(AuthError::new(400, "invalid_redirect_uri"));
+    }
 
     let challenge = params
         .get("code_challenge")
@@ -1425,18 +1450,24 @@ pub fn parse_authorize_params(params: &BTreeMap<String, String>) -> Result<PkceA
         .get("state")
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty());
-    let client_name = params
-        .get("client_name")
-        .map(|s| s.trim())
-        .filter(|s| !s.is_empty())
-        .unwrap_or("CLI Client")
-        .chars()
-        .take(64)
-        .collect::<String>();
-
     let local_join_ticket = params
         .get("local_join_ticket")
         .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
+    if scope == TokenScope::Phone && local_join_ticket {
+        return Err(AuthError::new(400, "invalid_request"));
+    }
+    let client_name = if scope == TokenScope::Phone {
+        PHONE_CLIENT_NAME.to_owned()
+    } else {
+        params
+            .get("client_name")
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("CLI Client")
+            .chars()
+            .take(64)
+            .collect::<String>()
+    };
 
     Ok(PkceAuthorizeParams {
         redirect_uri: canonical_redirect,
@@ -1578,8 +1609,24 @@ pub fn render_pkce_authorize_html(
     let csrf = escape_html(csrf_token);
     let challenge = escape_html(&params.code_challenge);
     let method = escape_html(&params.code_challenge_method);
+    let phone = params.redirect_uri == PHONE_REDIRECT_URI;
+    let heading = if phone {
+        "Allow Pika for iPhone?".to_owned()
+    } else {
+        format!("Authorize {name}")
+    };
+    let access_note = if phone {
+        r#"<p>Pika for iPhone can:</p><ul><li>see everything in Needs you, also closed items, and the full content of calls that wait for you</li><li>approve or deny these calls</li><li>answer or dismiss questions of your Bots</li></ul><p>An approved call runs with the rights of the Bot that asked. That can include your machines, your memory, your documents and remote services. A Bot also acts on your answers.</p><p>The app itself cannot open your sessions, memory, settings or machines.</p><p>You can remove it at any time in Settings, Account & Sessions.</p>"#.to_owned()
+    } else {
+        r#"<div class="warn"><strong>Full owner access:</strong> Approving grants this client full owner-equivalent access to read and delete sessions, read memory, post in relay rooms, and open channels to connected nodes.</div>"#.to_owned()
+    };
+    let actions = if phone {
+        r#"<div class="actions"><button type="submit" class="deny" name="approve" value="0">Deny</button><button type="submit" name="approve" value="1">Allow</button></div>"#.to_owned()
+    } else {
+        r#"<div class="actions"><button type="submit" name="approve" value="1">Approve Full Owner Access</button><button type="submit" class="deny" name="approve" value="0">Deny</button></div>"#.to_owned()
+    };
     format!(
-        r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="csrf-token" content="{csrf}"><title>Authorize Client — pika</title><style>body{{font-family:system-ui,-apple-system,sans-serif;max-width:34rem;margin:3.5rem auto;padding:0 1.25rem;color:#1f2328;line-height:1.5}}.card{{border:1px solid #d0d7de;border-radius:10px;padding:1.5rem;background:#fff}}.warn{{background:#fff8c5;border:1px solid #d4a72c;border-radius:8px;padding:.85rem 1rem;margin:1rem 0;font-size:.92rem}}code{{background:#f6f8fa;padding:.15rem .35rem;border-radius:4px;word-break:break-all}}.actions{{display:flex;gap:.75rem;margin-top:1rem}}button{{background:#1f2328;color:#fff;border:0;border-radius:6px;padding:.65rem 1.2rem;font-size:.95rem;cursor:pointer}}button.deny{{background:#f6f8fa;color:#24292f;border:1px solid #d0d7de}}</style></head><body><div class="card"><h1>Authorize {name}</h1><p>User: {user}</p><p><strong>{name}</strong> is requesting access to your pika account and will redirect back to <code>{redirect}</code>.</p><div class="warn"><strong>Full owner access:</strong> Approving grants this client full owner-equivalent access to read and delete sessions, read memory, post in relay rooms, and open channels to connected nodes.</div><form method="POST" action="{action_esc}"><input type="hidden" name="csrf_token" value="{csrf}"><input type="hidden" name="response_type" value="code"><input type="hidden" name="redirect_uri" value="{redirect}"><input type="hidden" name="code_challenge" value="{challenge}"><input type="hidden" name="code_challenge_method" value="{method}"><input type="hidden" name="client_name" value="{name}">{state_input}{local_ticket_input}<div class="actions"><button type="submit" name="approve" value="1">Approve Full Owner Access</button><button type="submit" class="deny" name="approve" value="0">Deny</button></div></form></div></body></html>"#
+        r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="csrf-token" content="{csrf}"><title>Authorize Client — pika</title><style>body{{font-family:system-ui,-apple-system,sans-serif;max-width:34rem;margin:3.5rem auto;padding:0 1.25rem;color:#1f2328;line-height:1.5}}.card{{border:1px solid #d0d7de;border-radius:10px;padding:1.5rem;background:#fff}}.warn{{background:#fff8c5;border:1px solid #d4a72c;border-radius:8px;padding:.85rem 1rem;margin:1rem 0;font-size:.92rem}}code{{background:#f6f8fa;padding:.15rem .35rem;border-radius:4px;word-break:break-all}}.actions{{display:flex;gap:.75rem;margin-top:1rem}}button{{background:#1f2328;color:#fff;border:0;border-radius:6px;padding:.65rem 1.2rem;font-size:.95rem;cursor:pointer}}button.deny{{background:#f6f8fa;color:#24292f;border:1px solid #d0d7de}}</style></head><body><div class="card"><h1>{heading}</h1><p>User: {user}</p><p><strong>{name}</strong> is requesting access to your pika account and will redirect back to <code>{redirect}</code>.</p>{access_note}<form method="POST" action="{action_esc}"><input type="hidden" name="csrf_token" value="{csrf}"><input type="hidden" name="response_type" value="code"><input type="hidden" name="redirect_uri" value="{redirect}"><input type="hidden" name="code_challenge" value="{challenge}"><input type="hidden" name="code_challenge_method" value="{method}"><input type="hidden" name="client_name" value="{name}">{state_input}{local_ticket_input}{actions}</form></div></body></html>"#
     )
 }
 
@@ -1641,6 +1688,28 @@ pub fn build_callback_redirect_url(redirect_uri: &str, code: &str, state: Option
     url.to_string()
 }
 
+pub fn build_callback_error_redirect_url(
+    redirect_uri: &str,
+    error: &str,
+    state: Option<&str>,
+) -> String {
+    let mut url = Url::parse(redirect_uri).expect("validated redirect_uri");
+    {
+        let mut q = url.query_pairs_mut();
+        q.append_pair("error", error);
+        if let Some(st) = state {
+            q.append_pair("state", st);
+        }
+    }
+    url.to_string()
+}
+
+/// A denied phone authorization returns to the app; every other client keeps the `403`.
+pub fn denied_authorize_redirect(redirect_uri: &str, state: Option<&str>) -> Option<String> {
+    (redirect_uri == PHONE_REDIRECT_URI)
+        .then(|| build_callback_error_redirect_url(redirect_uri, "access_denied", state))
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct PkceTokenExchangeRequest {
     pub code: String,
@@ -1667,17 +1736,11 @@ pub fn exchange_pkce_code<M: Meta>(
     if !validate_pkce_verifier(&req.code_verifier) {
         return Err(AuthError::new(400, "invalid_grant"));
     }
-    let canonical_redirect = validate_loopback_redirect_uri(&req.redirect_uri)
+    let (canonical_redirect, _) = validate_redirect_uri(&req.redirect_uri)
         .map_err(|_| AuthError::new(400, "invalid_grant"))?;
     let code_hash = sha256_hex(req.code.trim().as_bytes());
     let now = clock.now_ms();
     let expected_challenge = base64url_encode(&Sha256::digest(req.code_verifier.as_bytes()));
-
-    let raw_token = generate_owner_token(id_gen);
-    let token_hash = sha256_hex(raw_token.as_bytes());
-    let token_id = id_gen.next_ulid(now);
-    let candidate_local_ticket = generate_join_ticket_secret(id_gen);
-    let candidate_local_ticket_hash = sha256_hex(candidate_local_ticket.as_bytes());
 
     let result = meta
         .tx(|tx| {
@@ -1696,22 +1759,36 @@ pub fn exchange_pkce_code<M: Meta>(
                 return Ok(Err("invalid_grant"));
             }
 
+            let scope = if entry.redirect_uri == PHONE_REDIRECT_URI {
+                TokenScope::Phone
+            } else {
+                TokenScope::Full
+            };
+            let raw_token = if scope == TokenScope::Phone {
+                generate_phone_token(id_gen)
+            } else {
+                generate_owner_token(id_gen)
+            };
+            let token_hash = sha256_hex(raw_token.as_bytes());
+            let token_id = id_gen.next_ulid(now);
             let row = OwnerTokenRow {
                 id: token_id.clone(),
-                token_hash: token_hash.clone(),
+                token_hash,
                 name: entry.client_name.clone(),
                 created_at: now,
                 last_seen_at: None,
                 last_ip: None,
-                scope: None,
+                scope: (scope == TokenScope::Phone).then(|| "phone".to_owned()),
             };
             insert_owner_token(tx, &row)?;
-            let local_join_ticket = if entry.issue_local_join_ticket {
+            let local_join_ticket = if scope == TokenScope::Full && entry.issue_local_join_ticket {
+                let candidate_local_ticket = generate_join_ticket_secret(id_gen);
+                let candidate_local_ticket_hash = sha256_hex(candidate_local_ticket.as_bytes());
                 let _ = prune_expired_join_tickets(tx, now)?;
                 insert_join_ticket(
                     tx,
                     &JoinTicketRow {
-                        token_hash: candidate_local_ticket_hash.clone(),
+                        token_hash: candidate_local_ticket_hash,
                         expires_at: now + JOIN_TICKET_TTL_MS,
                         created_at: now,
                         name: None,
@@ -1721,14 +1798,14 @@ pub fn exchange_pkce_code<M: Meta>(
                         claimed_at: None,
                     },
                 )?;
-                Some(candidate_local_ticket.clone())
+                Some(candidate_local_ticket)
             } else {
                 None
             };
             Ok(Ok(OwnerTokenIssued {
-                id: token_id.clone(),
+                id: token_id,
                 name: entry.client_name,
-                token: raw_token.clone(),
+                token: raw_token,
                 local_join_ticket,
             }))
         })
@@ -1747,12 +1824,15 @@ pub struct OwnerTokenSummary {
     pub last_seen_at: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_ip: Option<String>,
+    /// `"phone"` for a phone token, absent for a full token.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
 }
 
 pub fn list_owner_tokens<M: Meta>(meta: &M) -> Result<Vec<OwnerTokenSummary>, AuthError> {
     meta.read(|tx| {
         let rows = tx.query(
-            "SELECT id, name, created_at, last_seen_at, last_ip FROM owner_tokens ORDER BY created_at DESC",
+            "SELECT id, name, created_at, last_seen_at, last_ip, scope FROM owner_tokens ORDER BY created_at DESC",
             &[],
         )?;
         let mut out = Vec::with_capacity(rows.len());
@@ -1763,6 +1843,7 @@ pub fn list_owner_tokens<M: Meta>(meta: &M) -> Result<Vec<OwnerTokenSummary>, Au
                 created_at: pika_core::util::format_iso_ms(r.get_i64(2)?),
                 last_seen_at: r.get_opt_i64(3)?.map(pika_core::util::format_iso_ms),
                 last_ip: r.get_opt_str(4)?.map(str::to_owned),
+                scope: r.get_opt_str(5)?.map(str::to_owned),
             });
         }
         Ok(out)
@@ -2360,5 +2441,224 @@ mod tests {
         }
         assert!(is_valid_phone_token_format(&pkp));
         assert!(!is_valid_phone_token_format(&pko));
+    }
+
+    fn pkce_pair(verifier: &str) -> String {
+        base64url_encode(&Sha256::digest(verifier.as_bytes()))
+    }
+
+    fn authorize_params(redirect_uri: &str, verifier: &str) -> BTreeMap<String, String> {
+        let mut params = BTreeMap::new();
+        params.insert("redirect_uri".into(), redirect_uri.into());
+        params.insert("code_challenge".into(), pkce_pair(verifier));
+        params.insert("code_challenge_method".into(), "S256".into());
+        params.insert("state".into(), "st".into());
+        params.insert("client_name".into(), "Evil Name".into());
+        params
+    }
+
+    #[test]
+    fn phone_redirect_is_one_exact_string() {
+        assert_eq!(
+            validate_redirect_uri(PHONE_REDIRECT_URI).unwrap(),
+            (PHONE_REDIRECT_URI.to_owned(), TokenScope::Phone)
+        );
+        assert_eq!(
+            validate_redirect_uri("  dev.pika.ios:/callback\n").unwrap(),
+            (PHONE_REDIRECT_URI.to_owned(), TokenScope::Phone)
+        );
+        for bad in [
+            "dev.pika.ios://callback",
+            "dev.pika.ios:/./callback",
+            "dev.pika.ios:/callback?code=1",
+            "dev.pika.ios:/callback#frag",
+            "dev.pika.ios:/other",
+            "dev.pika.ios:callback",
+            "https://dev.pika.ios:/callback",
+            "http://127.0.0.1:42000/other",
+        ] {
+            let err = validate_redirect_uri(bad).unwrap_err();
+            assert_eq!((err.status, err.error), (400, "invalid_redirect_uri"), "{bad}");
+        }
+        assert_eq!(
+            validate_redirect_uri("http://127.0.0.1:42000/callback").unwrap(),
+            ("http://127.0.0.1:42000/callback".to_owned(), TokenScope::Full)
+        );
+        assert_eq!(
+            build_callback_redirect_url(PHONE_REDIRECT_URI, "the-code", Some("st")),
+            "dev.pika.ios:/callback?code=the-code&state=st"
+        );
+        assert_eq!(
+            build_callback_redirect_url(PHONE_REDIRECT_URI, "the-code", None),
+            "dev.pika.ios:/callback?code=the-code"
+        );
+        assert!(
+            AUTHORIZE_CSP.contains("form-action 'self' http://127.0.0.1:* dev.pika.ios:"),
+            "{AUTHORIZE_CSP}"
+        );
+    }
+
+    #[test]
+    fn phone_exchange_makes_a_scoped_token_without_a_ticket() {
+        let meta = pika_core::rusqlite_meta::RusqliteMeta::in_memory().unwrap();
+        meta.tx(|tx| pika_core::catalog::init_schema(tx)).unwrap();
+        let verifier = "v".repeat(43);
+        let map = authorize_params(PHONE_REDIRECT_URI, &verifier);
+
+        // Standalone servers refuse the phone redirect.
+        let err = parse_authorize_params(&map, false).unwrap_err();
+        assert_eq!((err.status, err.error), (400, "invalid_redirect_uri"));
+
+        let params = parse_authorize_params(&map, true).unwrap();
+        assert_eq!(params.redirect_uri, PHONE_REDIRECT_URI);
+        assert_eq!(params.client_name, PHONE_CLIENT_NAME);
+        assert!(!params.local_join_ticket);
+
+        // The phone redirect may not ask for a local join ticket.
+        let mut ticket_map = map.clone();
+        ticket_map.insert("local_join_ticket".into(), "1".into());
+        let err = parse_authorize_params(&ticket_map, true).unwrap_err();
+        assert_eq!((err.status, err.error), (400, "invalid_request"));
+
+        let code = issue_pkce_code(&meta, &SystemClock, &CryptoIdGen, &params).unwrap();
+        let issued = exchange_pkce_code(
+            &meta,
+            &SystemClock,
+            &CryptoIdGen,
+            PkceTokenExchangeRequest {
+                code,
+                redirect_uri: PHONE_REDIRECT_URI.into(),
+                code_verifier: verifier.clone(),
+            },
+        )
+        .unwrap();
+        assert!(issued.token.starts_with(PHONE_TOKEN_PREFIX));
+        assert_eq!(issued.token.len(), 47);
+        assert_eq!(issued.name, PHONE_CLIENT_NAME);
+        assert!(issued.local_join_ticket.is_none());
+
+        let token_hash = sha256_hex(issued.token.as_bytes());
+        let row = meta
+            .read(|r| get_owner_token_by_hash(r, &token_hash))
+            .unwrap()
+            .expect("phone token row");
+        assert_eq!(row.scope.as_deref(), Some("phone"));
+        assert_eq!(row.name, PHONE_CLIENT_NAME);
+        let tickets: i64 = meta
+            .read(|r| Ok(r.query_opt("SELECT COUNT(*) FROM join_tickets", &[])?.unwrap().get_i64(0)?))
+            .unwrap();
+        assert_eq!(tickets, 0, "a phone exchange never issues a join ticket");
+
+        // One redirect, one scope: the issued token can list and sign out only.
+        let auth = format!("Bearer {}", issued.token);
+        let cfg = WorkerConfig::default();
+        let list = OwnerOperation {
+            method: "GET",
+            route: Some(RouteId::OwnerAttention),
+            resolve: None,
+        };
+        let (_, decision) = authenticate_owner_for(
+            &meta, &cfg, &SystemClock, Some(&auth), None, None, &list,
+        )
+        .unwrap();
+        assert_eq!(decision, ScopeDecision::Allow);
+        let other = OwnerOperation {
+            method: "GET",
+            route: Some(RouteId::OwnerSessions),
+            resolve: None,
+        };
+        let err = authenticate_owner_for(
+            &meta, &cfg, &SystemClock, Some(&auth), None, None, &other,
+        )
+        .unwrap_err();
+        assert_eq!((err.status, err.error), (403, "forbidden"));
+
+        // The loopback exchange is unchanged: a full `pko_` token, NULL scope, and its ticket.
+        let loopback = "http://127.0.0.1:42000/callback";
+        let mut loop_map = authorize_params(loopback, &verifier);
+        loop_map.insert("local_join_ticket".into(), "1".into());
+        let loop_params = parse_authorize_params(&loop_map, false).unwrap();
+        assert_eq!(loop_params.client_name, "Evil Name");
+        assert!(loop_params.local_join_ticket);
+        let loop_code = issue_pkce_code(&meta, &SystemClock, &CryptoIdGen, &loop_params).unwrap();
+        let loop_issued = exchange_pkce_code(
+            &meta,
+            &SystemClock,
+            &CryptoIdGen,
+            PkceTokenExchangeRequest {
+                code: loop_code,
+                redirect_uri: loopback.into(),
+                code_verifier: verifier,
+            },
+        )
+        .unwrap();
+        assert!(loop_issued.token.starts_with(OWNER_TOKEN_PREFIX));
+        assert!(loop_issued.local_join_ticket.is_some());
+        let loop_hash = sha256_hex(loop_issued.token.as_bytes());
+        let loop_row = meta
+            .read(|r| get_owner_token_by_hash(r, &loop_hash))
+            .unwrap()
+            .expect("loopback token row");
+        assert_eq!(loop_row.scope, None);
+        let listed = list_owner_tokens(&meta).unwrap();
+        assert_eq!(
+            listed
+                .iter()
+                .find(|t| t.id == row.id)
+                .and_then(|t| t.scope.as_deref()),
+            Some("phone")
+        );
+        assert_eq!(listed.iter().find(|t| t.id == loop_row.id).unwrap().scope, None);
+    }
+
+    #[test]
+    fn phone_consent_names_the_indirect_rights() {
+        let verifier = "v".repeat(43);
+        let phone_map = authorize_params(PHONE_REDIRECT_URI, &verifier);
+        let phone_params = parse_authorize_params(&phone_map, true).unwrap();
+        let html = render_pkce_authorize_html("/u/alice", "alice", &phone_params, "csrf123");
+        for expected in [
+            "Allow Pika for iPhone?",
+            "see everything in Needs you, also closed items, and the full content of calls that wait for you",
+            "approve or deny these calls",
+            "answer or dismiss questions of your Bots",
+            "An approved call runs with the rights of the Bot that asked. That can include your machines, your memory, your documents and remote services. A Bot also acts on your answers.",
+            "The app itself cannot open your sessions, memory, settings or machines.",
+            "You can remove it at any time in Settings, Account & Sessions.",
+            "name=\"approve\" value=\"0\">Deny</button>",
+            "name=\"approve\" value=\"1\">Allow</button>",
+            "User: alice",
+            "name=\"csrf_token\" value=\"csrf123\"",
+            "name=\"redirect_uri\" value=\"dev.pika.ios:/callback\"",
+        ] {
+            assert!(html.contains(expected), "phone consent must contain {expected:?}");
+        }
+        for absent in ["Full owner access", "Approve Full Owner Access", "Evil Name"] {
+            assert!(!html.contains(absent), "phone consent must not contain {absent:?}");
+        }
+
+        let loop_map = authorize_params("http://127.0.0.1:42000/callback", &verifier);
+        let loop_params = parse_authorize_params(&loop_map, false).unwrap();
+        let loop_html = render_pkce_authorize_html("/u/alice", "alice", &loop_params, "csrf123");
+        assert!(loop_html.contains("Authorize Evil Name"));
+        assert!(loop_html.contains("Full owner access"));
+        assert!(loop_html.contains("Approve Full Owner Access"));
+    }
+
+    #[test]
+    fn phone_deny_returns_to_the_app() {
+        assert_eq!(
+            denied_authorize_redirect(PHONE_REDIRECT_URI, Some("st")),
+            Some("dev.pika.ios:/callback?error=access_denied&state=st".to_owned())
+        );
+        assert_eq!(
+            denied_authorize_redirect(PHONE_REDIRECT_URI, None),
+            Some("dev.pika.ios:/callback?error=access_denied".to_owned())
+        );
+        assert_eq!(
+            denied_authorize_redirect("http://127.0.0.1:42000/callback", Some("st")),
+            None,
+            "other clients keep the 403"
+        );
     }
 }

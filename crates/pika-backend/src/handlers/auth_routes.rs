@@ -8,10 +8,11 @@ use url::form_urlencoded;
 use crate::auth::{
     AUTHORIZE_CSP, AuthMode, LoginRequest, OwnerPrincipal, PkceTokenExchangeRequest,
     TurnHttpClient, authenticate_owner, build_callback_redirect_url, build_set_session_cookie,
-    delete_auth_session, exchange_pkce_code, generate_authorize_csrf_token, handle_login,
-    handle_logout, issue_pkce_code, list_auth_sessions, list_owner_tokens, mint_owner_token,
-    parse_authorize_params, render_pkce_authorize_html, revoke_all_auth_sessions,
-    revoke_owner_token, session_cookie_path, verify_authorize_csrf_token,
+    delete_auth_session, denied_authorize_redirect, exchange_pkce_code,
+    generate_authorize_csrf_token, handle_login, handle_logout, issue_pkce_code,
+    list_auth_sessions, list_owner_tokens, mint_owner_token, parse_authorize_params,
+    render_pkce_authorize_html, revoke_all_auth_sessions, revoke_owner_token,
+    session_cookie_path, verify_authorize_csrf_token,
 };
 use crate::ui::user_mount_base;
 use crate::ws_hub::{WS_CLOSE_UNAUTHORIZED, WsTransport, close_conns_by_tag};
@@ -160,7 +161,10 @@ where
 
     if req.method == "GET" {
         let q = req.query_params();
-        let params = or_ret!(parse_authorize_params(&q).map_err(|e| map_auth_err(e).with_no_store()));
+        let params = or_ret!(
+            parse_authorize_params(&q, env.worker_cfg.cloud_conv_bound)
+                .map_err(|e| map_auth_err(e).with_no_store())
+        );
         let csrf_token = or_ret!(
             generate_authorize_csrf_token(
                 env.meta,
@@ -236,7 +240,8 @@ where
         };
 
         let params = or_ret!(
-            parse_authorize_params(&param_map).map_err(|e| map_auth_err(e).with_no_store())
+            parse_authorize_params(&param_map, env.worker_cfg.cloud_conv_bound)
+                .map_err(|e| map_auth_err(e).with_no_store())
         );
         let csrf_submitted = param_map.get("csrf_token").map(String::as_str);
         if let Err(e) = verify_authorize_csrf_token(
@@ -250,6 +255,11 @@ where
             return map_auth_err(e).with_no_store();
         }
         if !approved {
+            if let Some(location) =
+                denied_authorize_redirect(&params.redirect_uri, params.state.as_deref())
+            {
+                return redirect_302(location);
+            }
             return HttpResponse::err(403, "access_denied").with_no_store();
         }
         let code = or_ret!(
