@@ -1,7 +1,7 @@
 import { execFileSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { pathToFileURL } from "node:url";
-import { CursorVisualStyle, VtModes } from "@gkoreli/ghostty-vt-js";
+import type { HeadlessTerminal } from "@gkoreli/ghostty-vt-js/headless";
 import { afterAll, afterEach, describe, expect, it } from "vitest";
 import {
     buildApprovalResolutionEntryData,
@@ -12,86 +12,56 @@ import {
     summarizeAskUserAnswers,
 } from "../src/agent-host.ts";
 import { Daemon, type Peer } from "../src/daemon.ts";
-import { GhosttyHeadless } from "../src/ghostty.ts";
+import { createScreen, PtyScreen } from "../src/ghostty.ts";
 import { ensureDirs } from "../src/paths.ts";
 import { LIMITS, utf8Length, type NodeMessage, type Snapshot, type TerminalInfo } from "@pika/protocol/protocol";
-import { checkInternals, formatScreenVt, restoreSuffix, serializeScreen } from "../src/snapshot.ts";
+import { fitsSnapshotLimits, serializeScreen } from "../src/snapshot.ts";
 import { spawnCommand, spawnEnv } from "../src/spawn.ts";
 import { addPending, allowPending, readClients, readPending, removeClient, saveConfig } from "../src/store.ts";
 import { chunks } from "../src/terminal.ts";
-import { UNICODE_VERSION, applyWidths } from "../src/widths.ts";
+import { UNICODE_VERSION } from "../src/widths.ts";
 import { tempHome, until } from "./support.ts";
 
-const createdScreens: GhosttyHeadless[] = [];
+const createdScreens: { dispose(): void }[] = [];
 afterEach(() => {
     while (createdScreens.length > 0) createdScreens.pop()!.dispose();
 });
 
 function screen(cols = 80, rows = 24, widths = true) {
-    const terminal = new GhosttyHeadless({
-        cols,
-        rows,
-        scrollback: 1_000,
-        graphemeWidthMethod: widths ? "unicode" : "legacy",
-    });
+    const terminal = createScreen(cols, rows, widths ? "unicode" : "legacy");
     createdScreens.push(terminal);
-    if (widths) applyWidths(terminal);
-    checkInternals(terminal);
-    const write = (data: string) => terminal.write(data);
-    return { terminal, write };
+    return { terminal, write: (data: string) => terminal.write(data) };
 }
 
-/** Visible row text with trailing spaces trimmed. */
-function visibleRow(terminal: GhosttyHeadless, y: number): string {
-    terminal.vt.update();
-    const row = terminal.vt.renderState.getRow(y) ?? [];
-    const graphemes = terminal.vt.renderState.getRowGraphemes(y);
-    let out = "";
-    for (let x = 0; x < row.length; x++) {
-        const cell = row[x]!;
-        if (cell.width === 0) continue;
-        if (cell.graphemeLen > 0) out += graphemes[x] ?? String.fromCodePoint(cell.codepoint);
-        else out += cell.codepoint ? String.fromCodePoint(cell.codepoint) : " ";
+function visibleRow(terminal: HeadlessTerminal, y: number): string {
+    return terminal.screen().lines[y]!.text.trimEnd();
+}
+
+/** Ask the terminal exactly as a PTY would. Each of the modes must return an explicit answer. */
+function query(terminal: HeadlessTerminal, data: string): string[] {
+    const replies: string[] = [];
+    const sub = terminal.onReply(bytes => replies.push(Buffer.from(bytes).toString()));
+    try {
+        terminal.write(data);
+        return replies;
+    } finally {
+        sub.dispose();
     }
-    return out.trimEnd();
 }
 
-/** The state that decides what keys send and how output lands. */
-function state(terminal: GhosttyHeadless) {
-    terminal.vt.update();
-    const cursor = terminal.vt.renderState.cursor;
-    return {
-        modes: {
-            cursorKeys: terminal.getMode(1, false),
-            insert: terminal.getMode(4, true),
-            origin: terminal.getMode(6, false),
-            wraparound: terminal.getMode(7, false),
-            cursorBlink: terminal.getMode(12, false),
-            cursorVisible: terminal.getMode(25, false),
-            reverseWrap: terminal.getMode(45, false),
-            applicationKeypad: terminal.getMode(66, false),
-            mouseX10: terminal.getMode(9, false),
-            mouseNormal: terminal.getMode(1000, false),
-            mouseButton: terminal.getMode(1002, false),
-            mouseAny: terminal.getMode(1003, false),
-            focusEvents: terminal.getMode(1004, false),
-            mouseSgr: terminal.getMode(1006, false),
-            mouseSgrPixels: terminal.getMode(1016, false),
-            bracketedPaste: terminal.getMode(2004, false),
-            graphemeCluster: terminal.getMode(VtModes.GRAPHEME_CLUSTER, false),
-        },
-        kittyKeyboardFlags: terminal.getKittyKeyboardFlags(),
-        cursor: {
-            x: cursor.x,
-            y: cursor.y,
-            visible: cursor.visible,
-            blinking: cursor.blinking,
-            visualStyle: cursor.visualStyle,
-            pendingWrap: terminal.isCursorPendingWrap(),
-        },
-        alternate: terminal.isAlternateScreen(),
-        scrollbackRows: terminal.scrollbackRows(),
-    };
+function state(terminal: HeadlessTerminal) {
+    const { cursor, buffer, history } = terminal.screen();
+    const modes = [1, 4, 6, 7, 12, 25, 45, 66, 9, 1000, 1002, 1003, 1004, 1006, 1016, 2004, 2027];
+    const names = modes.map(mode => mode === 4 ? "4" : "?" + mode);
+    const reports = query(terminal, names.map(name => "\x1b[" + name + "$p").join("") + "\x1b[?u");
+    expect(reports).toHaveLength(names.length + 1);
+    names.forEach((name, i) => expect(["\x1b[" + name + ";1$y", "\x1b[" + name + ";2$y"]).toContain(reports[i]));
+    expect(reports.at(-1)).toMatch(/^\x1b\[\?\d+u$/);
+    return { cursor, buffer, history, reports };
+}
+
+function cells(terminal: HeadlessTerminal) {
+    return terminal.screen({ scrollback: Infinity }).lines;
 }
 
 describe("snapshots", () => {
@@ -124,76 +94,119 @@ describe("snapshots", () => {
         expect(visibleRow(target.terminal, 20)).toBe("");
     });
 
-    it("needs the suffix for DECSCUSR cursor shape while the formatter restores modes and scroll regions", () => {
-        const source = screen();
-        source.write("x\x1b[?1006h\x1b[?25l\x1b[3;20r\x1b[5 q");
-        const withoutSuffix = screen();
-        withoutSuffix.write(formatScreenVt(source.terminal));
-        const before = state(withoutSuffix.terminal);
-        expect(before.modes.mouseSgr).toBe(true);
-        expect(before.cursor.visible).toBe(false);
-        expect(before.cursor.visualStyle).toBe(CursorVisualStyle.BLOCK);
-        expect(restoreSuffix(source.terminal)).toBe("\x1b[5 q");
-
-        const withSuffix = screen();
-        withSuffix.write(serializeScreen(source.terminal));
-        expect(state(withSuffix.terminal)).toEqual(state(source.terminal));
-        expect(state(withSuffix.terminal).cursor.visualStyle).toBe(CursorVisualStyle.BAR);
-        expect(state(withSuffix.terminal).cursor.blinking).toBe(true);
-
-        // Verify DECSCUSR mapping for default and every explicit shape/blink pair.
-        const shapeCases: [string, string][] = [
-            ["", ""],
-            ["\x1b[0 q", ""],
-            ["\x1b[1 q", "\x1b[1 q"],
-            ["\x1b[2 q", ""],
-            ["\x1b[3 q", "\x1b[3 q"],
-            ["\x1b[4 q", "\x1b[4 q"],
-            ["\x1b[5 q", "\x1b[5 q"],
-            ["\x1b[6 q", "\x1b[6 q"],
-        ];
-        for (const [input, expected] of shapeCases) {
-            const s = screen();
-            s.write(input);
-            expect(restoreSuffix(s.terminal)).toBe(expected);
+    it("restores cursor shape and blink alongside modes and scroll regions", () => {
+        for (const [suffix, shape, blinking] of [
+            ["", "block", false], ["\x1b[0 q", "block", false],
+            ["\x1b[1 q", "block", true], ["\x1b[2 q", "block", false],
+            ["\x1b[3 q", "underline", true], ["\x1b[4 q", "underline", false],
+            ["\x1b[5 q", "bar", true], ["\x1b[6 q", "bar", false],
+        ] as const) {
+            const source = screen(), target = screen();
+            source.write("x\x1b[?1006h\x1b[?25l\x1b[3;20r" + suffix);
+            target.write(serializeScreen(source.terminal));
+            expect(state(target.terminal)).toEqual(state(source.terminal));
+            expect(target.terminal.screen().cursor).toMatchObject({ visible: false, shape, blinking });
+            expect(query(target.terminal, "\x1b[?1006$p")).toEqual(["\x1b[?1006;1$y"]);
         }
     });
 
     it("round-trips kitty keyboard flags in snapshots and answers CSI ? u", () => {
-        const source = screen();
-        const replies: string[] = [];
-        source.terminal.onData(data => replies.push(data));
-        source.write("\x1b[>5u\x1b[?u\x1b[c");
-        expect(replies).toEqual(["\x1b[?5u", "\x1b[?62;22c"]);
-        expect(source.terminal.getKittyKeyboardFlags()).toBe(5);
-
-        const target = screen();
-        const targetReplies: string[] = [];
-        target.terminal.onData(data => targetReplies.push(data));
-        target.write(serializeScreen(source.terminal));
-        expect(target.terminal.getKittyKeyboardFlags()).toBe(5);
-        expect(targetReplies).toEqual([]);
-        target.write("\x1b[?u");
-        expect(targetReplies).toEqual(["\x1b[?5u"]);
+        const source = screen(), target = screen();
+        expect(query(source.terminal, "\x1b[>5u\x1b[?u\x1b[c")).toEqual(["\x1b[?5u", "\x1b[?62;22c"]);
+        expect(query(target.terminal, serializeScreen(source.terminal))).toEqual([]);
+        expect(query(target.terminal, "\x1b[?u")).toEqual(["\x1b[?5u"]);
     });
 
-    it("answers DA1, CPR, DECRQM, and CSI 18 t queries after write() returns, tracks OSC titles, and refuses CSI 21 t", () => {
-        const source = screen(80, 24);
+    it("publishes the parsed sequence before replies and titles and refuses CSI 21 t", () => {
         const events: string[] = [];
-        source.terminal.onData(data => events.push(`reply:${data}`));
-        source.terminal.onTitle(title => events.push(`title:${title}`));
-        source.terminal.write("\x1b]0;my-title\x07\x1b[c\x1b[6n\x1b[?2027$p\x1b[18t\x1b[21t", () => {
-            events.push("applied");
+        const source = new PtyScreen(80, 24, {
+            reply: bytes => {
+                if (!events.length) {
+                    const snapshot = source.snapshot();
+                    const receiver = screen();
+                    receiver.write(snapshot.data);
+                    expect(receiver.terminal.screen().title).toBe("my-title");
+                    events.push("applied:" + snapshot.outputSequence);
+                }
+                events.push("reply:" + Buffer.from(bytes).toString());
+            },
+            title: title => events.push("title:" + title),
         });
+        createdScreens.push(source);
+        source.write(1, "\x1b]0;my-title\x07\x1b[c\x1b[6n\x1b[?2027$p\x1b[18t\x1b[21t");
         expect(events).toEqual([
-            "applied",
+            "applied:1",
             "reply:\x1b[?62;22c",
             "reply:\x1b[1;1R",
             "reply:\x1b[?2027;1$y",
             "reply:\x1b[8;24;80t",
             "title:my-title",
         ]);
-        expect(source.terminal.getTitle()).toBe("my-title");
+        source.write(2, "\x1b[?2048h");
+        source.resize(90, 30);
+        expect(events.at(-1)).toBe("reply:\x1b[48;30;90;0;0t");
+    });
+
+    it("stops replies and titles on disposal during delivery", () => {
+        const events: string[] = [];
+        const source = new PtyScreen(20, 4, {
+            reply: () => { events.push("reply"); source.dispose(); },
+            title: () => events.push("title"),
+        });
+        source.write(1, "\x1b[c\x1b[c\x1b]0;title\x07");
+        source.write(2, "\x1b[c");
+        expect(events).toEqual(["reply"]);
+        expect(source.applied).toBe(1);
+        expect(() => source.snapshot()).toThrow("disposed");
+        source.dispose();
+    });
+
+    it("continues a split SGR without printing its tail as text", () => {
+        const live = screen(), target = screen();
+        live.write("X\x1b[3");
+        target.write(serializeScreen(live.terminal));
+        for (const side of [live, target]) side.write("1mY");
+        expect(visibleRow(target.terminal, 0)).toBe("XY");
+        expect(target.terminal.screen().lines[0]!.spans[1]).toMatchObject({ text: "Y", style: { foreground: 1 } });
+        expect(cells(target.terminal)).toEqual(cells(live.terminal));
+        expect(query(target.terminal, "\x1b[6n")).toEqual(["\x1b[1;3R"]);
+    });
+
+    it("keeps soft wraps through reattach and the next resize", () => {
+        const live = screen(10, 3), target = screen(10, 3);
+        live.write("1234567890ABC");
+        target.write(serializeScreen(live.terminal));
+        for (const side of [live, target]) side.terminal.resize(20, 3);
+        expect(visibleRow(target.terminal, 0)).toBe("1234567890ABC");
+        expect(cells(target.terminal)).toEqual(cells(live.terminal));
+        expect(query(target.terminal, "\x1b[6n")).toEqual(["\x1b[1;14R"]);
+    });
+
+    it("reserves the JSON envelope even when the visible screen fits the raw limit", () => {
+        const source = screen(20, 3);
+        source.write("full\r\nscreen\r\nwith quotes \"\\");
+        const data = serializeScreen(source.terminal);
+        const bytes = utf8Length(JSON.stringify(data));
+        expect(fitsSnapshotLimits(data, { maxJsonBytes: bytes + 16, envelopeBytes: 16 })).toBe(true);
+        expect(() => serializeScreen(source.terminal, { maxJsonBytes: bytes + 15, envelopeBytes: 16 })).toThrow("visible screen");
+    });
+
+    it("matches the exact UTF-8 and JSON costs at both sides of each limit", () => {
+        const terminalInfo = { argv: ["🐚", "\"\n"] };
+        const overhead = utf8Length(JSON.stringify(terminalInfo)) + 1_024;
+        for (const data of ["", "\x00", "\"\\\n", "\x1b".repeat(2_000), "文📁\ud800", "é".repeat(LIMITS.maxSnapshotBytes / 2)]) {
+            const cost = utf8Length(JSON.stringify(data)) + overhead;
+            expect(fitsSnapshotLimits(data, { terminalInfo, maxJsonBytes: cost })).toBe(true);
+            expect(fitsSnapshotLimits(data, { terminalInfo, maxJsonBytes: cost - 1 })).toBe(false);
+        }
+        expect(fitsSnapshotLimits("é".repeat(LIMITS.maxSnapshotBytes / 2) + "X")).toBe(false);
+    });
+
+    it("rejects an oversized visible screen without retrying smaller histories", () => {
+        let calls = 0;
+        const source = { replay: () => { calls++; return "x".repeat(LIMITS.maxSnapshotBytes + 1); } };
+        expect(() => serializeScreen(source)).toThrow("visible screen");
+        expect(calls).toBe(1);
     });
 
     it("drops scrollback until the snapshot fits 512 KiB and one record", () => {
@@ -203,9 +216,14 @@ describe("snapshots", () => {
         const line = `${pair.repeat(95)}\x1b[0m\r\n`;
         for (let i = 0; i < 600; i++) source.write(line);
         source.write("BOTTOM-MARKER\r\n");
-        const full = formatScreenVt(source.terminal);
+        const full = source.terminal.replay();
         expect(utf8Length(full)).toBeGreaterThan(LIMITS.maxSnapshotBytes);
+        const bounded = source.terminal.replay({ scrollback: 1_000, maxBytes: LIMITS.maxSnapshotBytes });
+        expect(utf8Length(bounded)).toBeLessThanOrEqual(LIMITS.maxSnapshotBytes);
+        expect(fitsSnapshotLimits(bounded)).toBe(false);
         const data = serializeScreen(source.terminal);
+        expect(fitsSnapshotLimits(data)).toBe(true);
+        expect(data).toBe(source.terminal.replay({ scrollback: 50 }));
         expect(utf8Length(data)).toBeLessThanOrEqual(LIMITS.maxSnapshotBytes);
         expect(utf8Length(JSON.stringify(data))).toBeLessThan(LIMITS.maxRecordBytes);
         const target = screen(200, 50);
@@ -213,58 +231,6 @@ describe("snapshots", () => {
         expect(visibleRow(target.terminal, 48)).toBe("BOTTOM-MARKER");
     });
 });
-
-/** Every cell of the buffer (scrollback + visible rows, characters and width) and the cursor. */
-function cells(terminal: GhosttyHeadless): string {
-    const rows: string[] = [];
-    const sbRows = terminal.scrollbackRows();
-    for (let y = 0; y < sbRows; y++) {
-        const line = terminal.vt.getScrollbackLine(y) ?? [];
-        const row: string[] = [];
-        for (let x = 0; x < terminal.cols; x++) {
-            const cell = line[x];
-            if (!cell) {
-                row.push("/1");
-                continue;
-            }
-            const chars =
-                cell.width === 0
-                    ? ""
-                    : cell.grapheme_len > 0
-                        ? terminal.vt.getScrollbackGraphemeString(y, x)
-                        : cell.codepoint
-                            ? String.fromCodePoint(cell.codepoint)
-                            : "";
-            row.push(`${chars}/${cell.width}`);
-        }
-        rows.push(row.join(" "));
-    }
-    terminal.vt.update();
-    for (let y = 0; y < terminal.rows; y++) {
-        const line = terminal.vt.renderState.getRow(y) ?? [];
-        const graphemes = terminal.vt.renderState.getRowGraphemes(y);
-        const row: string[] = [];
-        for (let x = 0; x < terminal.cols; x++) {
-            const cell = line[x];
-            if (!cell) {
-                row.push("/1");
-                continue;
-            }
-            const chars =
-                cell.width === 0
-                    ? ""
-                    : cell.graphemeLen > 0
-                        ? (graphemes[x] ?? String.fromCodePoint(cell.codepoint))
-                        : cell.codepoint
-                            ? String.fromCodePoint(cell.codepoint)
-                            : "";
-            row.push(`${chars}/${cell.width}`);
-        }
-        rows.push(row.join(" "));
-    }
-    const cursor = terminal.vt.renderState.cursor;
-    return `${rows.join("\n")}\ncursor ${cursor.x},${cursor.y}${terminal.isCursorPendingWrap() ? "*" : ""}`;
-}
 
 describe("widths", () => {
     // pi-tui 1.5.2's `visibleWidth` for each string (RGI emoji 2, VS16 and ZWJ sequences one emoji, East Asian Wide 2).
@@ -280,27 +246,24 @@ describe("widths", () => {
         for (const [text] of PI_WIDTHS) {
             const source = screen(40, 3);
             source.write(text);
-            source.terminal.vt.update();
-            actual.push([text, source.terminal.vt.renderState.cursor.x]);
+            actual.push([text, source.terminal.screen().cursor!.x]);
         }
         expect(actual).toEqual(PI_WIDTHS);
         expect(UNICODE_VERSION).toBe("unicode");
-        expect(screen().terminal.getMode(VtModes.GRAPHEME_CLUSTER)).toBe(true);
+        expect(query(screen().terminal, "\x1b[?2027$p")).toEqual(["\x1b[?2027;1$y"]);
     });
 
     it("are not pi's in legacy mode (mode 2027 off): grapheme clusters split across extra cells", () => {
         const source = screen(40, 3, false);
-        expect(source.terminal.getMode(VtModes.GRAPHEME_CLUSTER)).toBe(false);
+        expect(query(source.terminal, "\x1b[?2027$p")).toEqual(["\x1b[?2027;2$y"]);
         source.write("👨\u200D👩\u200D👧");
-        source.terminal.vt.update();
-        expect(source.terminal.vt.renderState.cursor.x).toBe(6);
+        expect(source.terminal.screen().cursor!.x).toBe(6);
 
-        // applyWidths enables mode 2027 as both current and reset default (survives RIS).
-        applyWidths(source.terminal);
-        source.write("\x1bc👨\u200D👩\u200D👧");
-        source.terminal.vt.update();
-        expect(source.terminal.getMode(VtModes.GRAPHEME_CLUSTER)).toBe(true);
-        expect(source.terminal.vt.renderState.cursor.x).toBe(2);
+        // A protocol reset must preserve the configured width method.
+        const unicode = screen(40, 3);
+        unicode.write("\x1b[?2027l\x1bc👨\u200D👩\u200D👧");
+        expect(query(unicode.terminal, "\x1b[?2027$p")).toEqual(["\x1b[?2027;1$y"]);
+        expect(unicode.terminal.screen().cursor!.x).toBe(2);
     });
 
     it("right-align pi's footer: the line ends at the right edge", () => {
@@ -308,11 +271,16 @@ describe("widths", () => {
         const line = `🐝 swarm  \u{F0615} 0×${" ".repeat(40 - 14 - 10)}▉▉▉▉  0.0%`;
         const source = screen(40, 3);
         source.write(line);
-        source.terminal.vt.update();
-        expect(source.terminal.vt.renderState.cursor.x).toBe(39);
-        expect(source.terminal.vt.renderState.cursor.y).toBe(0);
-        expect(source.terminal.isCursorPendingWrap()).toBe(true);
+        expect(source.terminal.screen().cursor!.x).toBe(39);
+        expect(source.terminal.screen().cursor!.y).toBe(0);
         expect(visibleRow(source.terminal, 0)).toBe(line);
+        const target = screen(40, 3);
+        target.write(serializeScreen(source.terminal));
+        for (const side of [source, target]) {
+            side.write("!");
+            expect(side.terminal.screen().cursor).toMatchObject({ x: 1, y: 1 });
+            expect(visibleRow(side.terminal, 1)).toBe("!");
+        }
     });
 
     it("survive a snapshot: emoji, sequences and CJK restore cell for cell", () => {
@@ -331,8 +299,7 @@ describe("widths", () => {
         target.write(serializeScreen(live.terminal));
         for (const side of [live, target]) side.write("\u200D👩 y");
         expect(cells(target.terminal)).toEqual(cells(live.terminal));
-        live.terminal.vt.update();
-        expect(live.terminal.vt.renderState.cursor.x).toBe(5);
+        expect(live.terminal.screen().cursor!.x).toBe(5);
     });
 
     it("resolves ghostty-vt.wasm relative to import.meta.url regardless of process.cwd()", () => {
@@ -343,7 +310,7 @@ describe("widths", () => {
             [
                 "--input-type=module",
                 "-e",
-                `const { GhosttyHeadless } = await import(${JSON.stringify(ghosttyUrl)}); const { UNICODE_VERSION, applyWidths } = await import(${JSON.stringify(widthsUrl)}); const s = new GhosttyHeadless({ cols: 40, rows: 3 }); applyWidths(s); s.write("🐝"); s.vt.update(); process.stdout.write(UNICODE_VERSION + ":" + s.vt.renderState.cursor.x); s.dispose();`,
+                `const { createScreen } = await import(${JSON.stringify(ghosttyUrl)}); const { UNICODE_VERSION } = await import(${JSON.stringify(widthsUrl)}); const s = createScreen(40, 3); s.write("🐝"); process.stdout.write(UNICODE_VERSION + ":" + s.screen().cursor.x); s.dispose();`,
             ],
             { cwd: tmpdir(), encoding: "utf8" },
         );

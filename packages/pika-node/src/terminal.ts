@@ -10,15 +10,11 @@ import { createRequire } from "node:module";
 import { constants } from "node:os";
 import { LIMITS, timing, type Signal, type Snapshot } from "@pika/protocol/protocol";
 import type { IPty } from "node-pty";
-import { GhosttyHeadless } from "./ghostty.ts";
+import { PtyScreen } from "./ghostty.ts";
 import { LogFile } from "./logfile.ts";
-import { checkInternals, serializeScreen } from "./snapshot.ts";
-import { applyWidths } from "./widths.ts";
 
 const require = createRequire(import.meta.url);
 const pty = require("node-pty") as typeof import("node-pty");
-
-const SCROLLBACK = 1_000;
 
 /**
  * A process's working directory: `/proc/<pid>/cwd` on Linux, `lsof` on macOS (which has no procfs). Undefined when
@@ -111,10 +107,8 @@ export class Terminal {
 	title = "";
 	exited: { code: number | null; signal: string | null } | undefined;
 	seqIn = 0;
-	seqApplied = 0;
 	#pty: IPty;
-	#screen: GhosttyHeadless;
-	#screenDisposed = false;
+	readonly #screen: PtyScreen;
 	#frozenSnapshot: Snapshot | undefined;
 	#hooks: TerminalHooks;
 	#log: LogFile;
@@ -128,13 +122,15 @@ export class Terminal {
 		this.rows = options.rows;
 		this.#hooks = options.hooks;
 		this.#log = new LogFile(options.logPath, LOG_BYTES);
-		// Reply-affecting options and widths must match the web UI's libghostty-vt terminal (title reports stay off).
-		this.#screen = new GhosttyHeadless({ cols: options.cols, rows: options.rows, scrollback: SCROLLBACK });
-		applyWidths(this.#screen);
-		checkInternals(this.#screen);
-		this.#screen.onTitle((title) => {
-			this.title = title;
-			this.#hooks.title(title);
+		// The daemon is the sole query responder. Forward the original bytes directly to its PTY.
+		this.#screen = new PtyScreen(options.cols, options.rows, {
+			reply: (bytes) => {
+				if (!this.exited) this.#pty.write(Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength));
+			},
+			title: (title) => {
+				this.title = title;
+				this.#hooks.title(title);
+			},
 		});
 		this.#pty = pty.spawn(options.file, options.args, {
 			name: "xterm-256color",
@@ -145,10 +141,6 @@ export class Terminal {
 			encoding: "utf8",
 		});
 		this.pid = this.#pty.pid;
-		// The headless terminal's replies to queries (DA1, CPR, DECRQM, Kitty ?u, …) go to the PTY, never user input.
-		this.#screen.onData((reply) => {
-			if (!this.exited) this.#pty.write(reply);
-		});
 		this.#pty.onData((data) => {
 			this.#pending += data;
 			this.#pendingBytes += Buffer.byteLength(data, "utf8");
@@ -165,23 +157,21 @@ export class Terminal {
 			this.#flush();
 			const name = signal ? (SIGNAL_NAMES.get(signal) ?? `SIG${signal}`) : null;
 			this.exited = { code: name ? null : exitCode, signal: name };
-			if (!this.#disposed && !this.#screenDisposed) {
+			if (!this.#disposed && !this.#screen.disposed) {
 				try {
-					this.#frozenSnapshot = this.#serialize(this.seqApplied);
+					this.#frozenSnapshot = this.#screen.snapshot();
 				} catch {
 					// Keep undefined if serialization fails (e.g. snapshot too large); snapshot() will report error.
 				}
-				this.#disposeScreen();
+				this.#screen.dispose();
 			}
 			this.#log.close();
 			this.#hooks.exit(this.exited.code, this.exited.signal);
 		});
 	}
 
-	#disposeScreen(): void {
-		if (this.#screenDisposed) return;
-		this.#screenDisposed = true;
-		this.#screen.dispose();
+	get seqApplied(): number {
+		return this.#screen.applied;
 	}
 
 	#flush(): void {
@@ -190,20 +180,14 @@ export class Terminal {
 		const text = this.#pending;
 		this.#pending = "";
 		this.#pendingBytes = 0;
-		if (!text || this.#disposed || this.#screenDisposed) return;
+		if (!text || this.#disposed || this.#screen.disposed) return;
 		for (const piece of chunks(text, LIMITS.maxOutputChunkBytes)) {
-			if (this.#disposed || this.#screenDisposed) return;
+			if (this.#disposed || this.#screen.disposed) return;
 			const seq = ++this.seqIn;
 			this.#log.append(Buffer.from(piece, "utf8"));
-			this.#screen.write(piece, () => {
-				this.seqApplied = seq;
-			});
+			this.#screen.write(seq, piece);
 			this.#hooks.output(seq, piece);
 		}
-	}
-
-	#serialize(seq: number): Snapshot {
-		return { data: serializeScreen(this.#screen), cols: this.#screen.cols, rows: this.#screen.rows, outputSequence: seq };
 	}
 
 	/** The screen once the headless terminal has parsed every chunk read so far. */
@@ -212,9 +196,8 @@ export class Terminal {
 		this.#flush();
 		if (this.#disposed) return Promise.reject(new Error("terminal removed"));
 		if (this.#frozenSnapshot) return Promise.resolve(this.#frozenSnapshot);
-		if (this.#screenDisposed) return Promise.reject(new Error("terminal screen disposed"));
 		try {
-			return Promise.resolve(this.#serialize(this.seqApplied));
+			return Promise.resolve(this.#screen.snapshot());
 		} catch (error) {
 			return Promise.reject(error);
 		}
@@ -227,7 +210,7 @@ export class Terminal {
 	resize(cols: number, rows: number): void {
 		this.cols = cols;
 		this.rows = rows;
-		if (!this.#screenDisposed) this.#screen.resize(cols, rows);
+		if (!this.#screen.disposed) this.#screen.resize(cols, rows);
 		if (!this.exited) this.#pty.resize(cols, rows);
 	}
 
@@ -243,7 +226,7 @@ export class Terminal {
 			clearTimeout(this.#flushing);
 			this.#flushing = undefined;
 		}
-		this.#disposeScreen();
+		this.#screen.dispose();
 		this.#log.remove();
 	}
 }

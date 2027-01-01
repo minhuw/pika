@@ -8,7 +8,7 @@ import { mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { connect } from "node:net";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { PointTag, StyleColorTag } from "@gkoreli/ghostty-vt-js";
+import { cellsOf } from "@gkoreli/ghostty-vt-js/headless";
 import { encodeLine, LineDecoder, PROTOCOL_VERSION, type Checkout, type Snapshot, type TerminalInfo } from "@pika/protocol/protocol";
 import { BIN, cli, Inbox, outputAfter, ROOT, Screen, settle, socketClient, tempHome, tempWorkspace, until } from "./support.ts";
 
@@ -81,15 +81,8 @@ describe("pika-node daemon over the unix socket", () => {
         // The snapshot restores colours, not only text.
         const rowY = restored.lines().findIndex(line => line.startsWith("green after"));
         expect(rowY).toBeGreaterThanOrEqual(0);
-        const ref = restored.terminal.vt.gridRef({ tag: PointTag.VIEWPORT, x: 0, y: rowY });
-        expect(ref).not.toBeNull();
-        try {
-            const style = ref!.style();
-            expect(style?.fgColor).toEqual({ tag: StyleColorTag.PALETTE, palette: 2 });
-            expect(style?.bold).toBe(true);
-        } finally {
-            ref!.dispose();
-        }
+        const cell = cellsOf(restored.terminal.screen().lines[rowY]!)[0];
+        expect(cell).toMatchObject({ x: 0, text: "g", style: { foreground: 2, bold: true } });
 
         await a.request("term.kill", { terminalId: id, signal: "SIGKILL" });
         const exit = await b2.inbox.waitFor(m => m.type === "term.exit" && m.terminalId === id);

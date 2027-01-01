@@ -61,7 +61,7 @@ Node ≥ 22.19 runs the TypeScript directly (no build step). `$PIKA_NODE_HOME` (
 - `src/browser.ts`: ownership-verified loopback CDP `Page.startScreencast` (`<= 256 KiB` frames, multi-viewer non-blocking ack) and full-surface `Human Browser Lease`.
 - `src/rtc.ts`: parent-channel-bound `rtc.*` manager (`0 s` revocation fence, single-fingerprint DTLS pinning, `pika-term/1`, `Human Input Lease`) supervising `crates/pika-rtc-helper`.
 - `src/join.ts`, `src/service.ts`, `src/upgrade.ts`, `src/auto-upgrade.ts`, `src/drain-probe.ts`, `src/diagnostics.ts`: `pkt_` SHA-256-pinned enrollment (`POST /api/node/join`), OS service installation (`launchd`/`systemd --user` + `Linger` check/`schtasks`), Ed25519 monotonic upgrades, idle auto-upgrade scheduler (`node.upgrade_status` / `node.upgrade_config`), fail-closed idle probes, and redacted `<= 64 KiB` diagnostics.
-- `src/terminal.ts` & `src/snapshot.ts`: auxiliary PTY + headless `libghostty-vt` (`@gkoreli/ghostty-vt-js` WASM) screen (sole query answerer, seq/snapshot).
+- `src/terminal.ts` owns the PTY. `src/ghostty.ts` pairs the applied output sequence with a private `@gkoreli/ghostty-vt-js/headless` terminal, the sole query responder. `src/snapshot.ts` checks the size of its VT replay and the enclosing JSON record.
 - `src/socket.ts`: unix socket (`attach` and local idle-probe clients); `src/files.ts`: files (denying `$PIKA_NODE_HOME` except `uploads/`, and `~/.pi/agent`); `src/checkouts.ts` & `src/repository.ts`: checkouts, hardened `checkout.clone`/`create`, and worktrees; `src/store.ts`: `config.json` (`version: 1`), `identity.json`, and `node.sqlite`-backed allowlist (`PRAGMA data_version` live reload + `onClientsChanged`) and pending enrolments.
 
 ## Tests

@@ -17,11 +17,10 @@ import {
 } from "@pika/protocol/protocol";
 import { Daemon, type DaemonOptions, type Peer } from "../src/daemon.ts";
 import { asNodeError } from "../src/errors.ts";
-import { GhosttyHeadless } from "../src/ghostty.ts";
+import { createScreen } from "../src/ghostty.ts";
 import { openNodeDb, runInTransaction } from "../src/node-db.ts";
 import { ensureDirs, paths, type Paths } from "../src/paths.ts";
 import { saveConfig, type Config } from "../src/store.ts";
-import { applyWidths } from "../src/widths.ts";
 
 export const ROOT = fileURLToPath(new URL("..", import.meta.url));
 export const BIN = join(ROOT, "bin", "pika-node");
@@ -142,11 +141,10 @@ export async function socketClient(p: Paths): Promise<InnerClient & { socket: So
 
 /** A client-side screen: a snapshot, then `term.output` from `outputSequence + 1`, as the web UI does. */
 export class Screen {
-    terminal: GhosttyHeadless;
+    terminal: ReturnType<typeof createScreen>;
     seq: number;
     constructor(snapshot: Snapshot) {
-        this.terminal = new GhosttyHeadless({ cols: snapshot.cols, rows: snapshot.rows, scrollback: 1_000 });
-        applyWidths(this.terminal);
+        this.terminal = createScreen(snapshot.cols, snapshot.rows);
         this.terminal.write(snapshot.data);
         this.seq = snapshot.outputSequence;
     }
@@ -162,21 +160,7 @@ export class Screen {
     }
     /** The visible rows, trailing spaces trimmed. */
     lines(): string[] {
-        this.terminal.vt.update();
-        const rows: string[] = [];
-        for (let y = 0; y < this.terminal.rows; y++) {
-            const cells = this.terminal.vt.renderState.getRow(y) ?? [];
-            const graphemes = this.terminal.vt.renderState.getRowGraphemes(y);
-            let line = "";
-            for (let x = 0; x < cells.length; x++) {
-                const cell = cells[x]!;
-                if (cell.width === 0) continue;
-                if (cell.graphemeLen > 0) line += graphemes[x] ?? String.fromCodePoint(cell.codepoint);
-                else line += cell.codepoint ? String.fromCodePoint(cell.codepoint) : " ";
-            }
-            rows.push(line.trimEnd());
-        }
-        return rows;
+        return this.terminal.screen().lines.map(line => line.text.trimEnd());
     }
     /** The visible rows, trailing spaces trimmed. */
     async text(): Promise<string> {
