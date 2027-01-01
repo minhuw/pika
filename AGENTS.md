@@ -1,5 +1,7 @@
 # Agent execution guide
 
+Pika is in alpha with one user, its owner: releases are forward-only, and self-hosted `pika-server` stays in step with the shared backend.
+
 ## What this repo is
 
 Standalone **Pika** monorepo (`pnpm` workspaces + Cargo workspace): shared storage core (`pika-core`) and runtime-neutral backend (`pika-backend`), primary Cloudflare Worker (`workers/pika-edge`), thin standalone native adapter (`crates/pika-server`), zero-dep node protocol (`packages/protocol`), local `pika-node` daemon (`packages/pika-node`), 20 headless Pi agent modules (`packages/agent-modules`), unified Dashboard + Workspace web app (`apps/web`), hardened Electron desktop shell (`apps/desktop`), and real-stack E2E/perf suites (`e2e/`, `scripts/`).
@@ -8,7 +10,7 @@ Read [README.md](README.md), [COMPATIBILITY.md](COMPATIBILITY.md), and the targe
 
 ## Layout
 
-- `COMPATIBILITY.md` — Backward/forward compatibility invariants across Server, Web, Desktop, and `pika-node`, plus the SemVer & `BUILD_NUMBER` bumping policy (agents must read before changing any protocol, API, storage schema, or version).
+- `COMPATIBILITY.md` — Alpha compatibility rules (one release, forward-only, last-release data survival, remote node upgrade) and the SemVer & `BUILD_NUMBER` bumping policy (agents must read before changing any protocol, API, storage schema, or version).
 - `Cargo.toml` — Native Rust workspace (`members = ["crates/edge-store", "crates/pika-core", "crates/pika-backend", "crates/pika-server"]`, `resolver = "3"`).
 - `crates/edge-store/` — Zero-SQL, domain-blind storage primitives (`io`, `mem_cap`, `object_writer`, `util`, `archive::pjl`, `search::{tokenizer,codec}`, `redact`) targeting native and `wasm32-unknown-unknown`.
 - `crates/pika-core/` — Shared storage engine, zstd blob store, derived trajectory projections, redaction, and `ObjectSearchIndex` (embeds `docs/specs/project-names.json`).
@@ -49,7 +51,7 @@ Run from the repository root with Node `>=22.19.0`, `pnpm` `>=10`, and stable Ru
 ## Conventions
 
 - Use conventional commits with a scope (`feat(server): ...`, `fix(node): ...`, `test(e2e): ...`).
-- Follow [COMPATIBILITY.md](COMPATIBILITY.md) for every HTTP API, WebSocket frame, E2E RPC, SQLite schema, R2 object format, and `$PIKA_NODE_HOME` state change (additive-only Expand & Contract, tolerant readers, capability negotiation). **Never bump SemVer versions or `BUILD_NUMBER` silently** — propose the bump level to the user and wait for explicit confirmation.
+- Follow [COMPATIBILITY.md](COMPATIBILITY.md) for every HTTP API, WebSocket frame, E2E RPC, SQLite schema, R2 object format, and `$PIKA_NODE_HOME` state change (forward-only, update every caller, old peer gets "update Pika", last-release data survives, remote node upgrade works). **Never bump SemVer versions or `BUILD_NUMBER` silently** — propose the bump level to the user and wait for explicit confirmation.
 - Canonical domain & ownership: [`docs/specs/DOMAIN.md`](docs/specs/DOMAIN.md) is the single source of truth for Pika's core nouns, cardinalities, forbidden aliases, and authoritative writers (with [`docs/specs/DOCUMENTS.md`](docs/specs/DOCUMENTS.md) for `Document` backings). Any PR that adds or renames a core noun, changes a fact's authoritative writer, or adds a cross-worker binding MUST update `docs/specs/DOMAIN.md` in the same commit.
 - Web UI: `docs/specs/DESIGN_SYSTEM.md` says how it looks and behaves.
   - Use only the closed scales: text `12 / 13 / 15 / 18 / 24px` without letter spacing, icons `14 / 16px` (`uiIcon`), radii `4 / 6 / 12px`, controls `24 / 28px`, bars `44px`.
@@ -101,10 +103,10 @@ Before proposing or marking any RFC in `docs/rfcs/` ready for sign-off:
 - **Isolate fault domains by RFC or independent Step:** Never tangle unrelated structural refactors, data-plane/ingest changes, breaking wire cutovers, and upgrade state machines in one coupled delivery. Separate internal refactors from breaking contract cutovers into distinct RFCs or strictly isolated Steps that each land, verify, and roll back independently.
 - **Pin one baseline commit and verify every symbol in code:** Measure LOC, file lists, error enums, and lockfile dependency versions from one committed `HEAD` (never mix `HEAD` with uncommitted edits). Never invent traits, methods, or variants without verifying dyn-compatibility (`E0038`), orphan rules, and independent Cargo feature builds (`--no-default-features` and single features).
 - **Trace symmetric pairs end-to-end:** Never alter one side of a paired invariant without checking the other — prepare vs. commit (`crates/pika-core/src/ingest.rs`), streaming vs. DOM redaction (`crates/edge-store/src/redact/` and `crates/pika-core/src/redact.rs`), `crates/pika-backend/` vs. `workers/pika-edge/` pre-dispatch and query parsing, and `package.json` vs. `.github/workflows/ci.yml`, `Dockerfile`, and `.github/workflows/release.yml`.
-- **Design from shipped-binary physics, not clean-room steady state:** Either declare an explicit clean-slate cutover (no mixed-version support) or trace actual already-shipped peers — Cloudflare Worker/DO rolling deploy skew, published `pika-node` supervisor/CLI/ingest behavior, OS installers (`apps/desktop/scripts/install-mac.mjs`), and release workflows (`.github/workflows/release.yml`).
+- **Design from shipped-binary physics:** Pika is alpha, one user, forward-only (`COMPATIBILITY.md`); trace the deployed Cloudflare Worker/DO deployment window, the published `pika-node` remote-upgrade path, OS installers (`apps/desktop/scripts/install-mac.mjs`), and release workflows (`.github/workflows/release.yml`) where the change touches them.
 - **Verify physical resource and RPC limits on the full path:** Check actual object formats, GC/intent ownership, `DO_MAX_SQL_LIMIT` bounds, per-RPC response caps (`ingest-heads` vs. `commit-batch`), and already-held `IsolateMemoryPool` permits (`crates/pika-core/src/mem_cap.rs`) against worst-case incompressible inputs before claiming bounded memory.
 - **Keep RFC claims grounded:** Use relative Markdown links (never local `file://` URIs), cite only real test suites/scripts, and never claim `verified`, `zero regression`, or `0 remaining P1 findings` from static analysis or author-guided spot checks.
-- **Self-review with unanchored counterexamples, not patch spot checks:** Before handing an RFC for sign-off, run fresh read-only reviewers with no edit-focused prompt anchoring, and force 5 concrete falsification checks: (1) cross-stage boundary truth tables (`N-1`, `N`, `N+1` × delimiter variants), (2) whole-batch / whole-page / whole-session multiplicity (`N × medium` inputs that bypass single-line caps), (3) worst-case encoding/duplication amplification (base64 `4/3×`, JSON escaping `6×`, cloned `facts`/`drafts`), (4) every GC & lifecycle exit path (orphan GC, TTL `expire_intents_to_retired` → `sweep_gc`, commit consumption), and (5) algebraic invariant counterexamples (overlapping + gapped intervals breaking `SUM == diff`).
+- **Self-review with unanchored counterexamples, not patch spot checks:** Before handing an RFC for sign-off, run fresh read-only reviewers with no edit-focused prompt anchoring, and force 5 concrete falsification checks: (1) cross-stage boundary truth tables (empty, one, many × delimiter variants), (2) whole-batch / whole-page / whole-session multiplicity (`N × medium` inputs that bypass single-line caps), (3) worst-case encoding/duplication amplification (base64 `4/3×`, JSON escaping `6×`, cloned `facts`/`drafts`), (4) every GC & lifecycle exit path (orphan GC, TTL `expire_intents_to_retired` → `sweep_gc`, commit consumption), and (5) algebraic invariant counterexamples (overlapping + gapped intervals breaking `SUM == diff`).
 
 ## Do not touch
 

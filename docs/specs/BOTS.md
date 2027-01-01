@@ -5,7 +5,7 @@ Single source of truth for **Pika Bots** in `0.11.0` across the control plane (`
 Per [`DOMAIN.md`](./DOMAIN.md), a **`Bot`** is a Delegated **Actor** (`actor:bot:<botId>`), not a node runtime kind. `pika-node` runs only core `kind: "agent"` processes; every Bot execution is a Cloud **`Conversation`** on `ConversationDO`. Cloud is strictly two layers (`PikaDO ↔ ConversationDO`) plus `DocumentDO` — there is no separate `BotDO` class and zero cross-DO Bot projections.
 
 - **Availability:** Cloud Bots and Cloud Conversations are **always on whenever `PIKA_CONV` is bound**. Standalone `pika-server` without `PIKA_CONV` omits the `"cloud_bots"` health capability and returns `404 bots_cloud_required` on `/api/v1/bots*` and `/api/public/webhooks/*`.
-- **Protocol:** all additive wire/HTTP/WS changes remain under `PROTOCOL_VERSION = 1` ([`COMPATIBILITY.md`](../../COMPATIBILITY.md)); `0.11.0` itself is a forward-only cutover (`COMPATIBILITY.md` §1.4).
+- **Protocol:** wire/HTTP/WS changes ship with all components under `PROTOCOL_VERSION = 1` ([`COMPATIBILITY.md`](../../COMPATIBILITY.md)); releases are forward-only.
 - **Formal models:** [`docs/specs/bots/tla/README.md`](./bots/tla/README.md) (`ApprovalToolPark.tla`, `BotPauseFence.tla`, `NodeControlTakeover.tla`, `InternalAdmissionInbox.tla`, `WaitLifecycle.tla`).
 
 ---
@@ -22,7 +22,7 @@ Bot v1 (node-hosted Bots, per-node `SOUL.md`/`MEMORY.md`, `bot_*` local tables, 
 - `kind: "bot"` from `AGENT_KINDS`; local node conversations (`profile: { kind: "conversation" }`, `conversation.updateTools`) also return `unsupported` and general Conversations run exclusively in Cloud.
 - Legacy `selfdrive` module and `agent.spawn.selfdrive` field (retired earlier) remain absent.
 
-`node.sqlite` keeps the legacy local Bot tables at `user_version = 1` **only** for `0.10.0` rollback safety; the first affirmative Cloud controller commit atomically drops them together with raising `user_version = 2` (see [`NODE.md`](./NODE.md) §8).
+`node.sqlite` keeps the legacy local Bot tables at `user_version = 1` until the first affirmative Cloud controller commit atomically drops them together with raising `user_version = 2` (see [`NODE.md`](./NODE.md) §8).
 
 ---
 
@@ -238,4 +238,4 @@ A Bot Conversation runs in `ConversationDO` with the `RFC-014` tool inventory (`
 
 - **Append-only budget ledger:** optional owner-only `budget_cap_usd_micros` / `budget_cap_tokens` per Bot (`budget_period` `daily | monthly`, default `monthly`; default unset relying on `max_turns`). `INSERT OR IGNORE` into `bot_usage_sources` (`cloud:<convId>:<turnId>` or `node:<nodeId>:<sessionId>:<turnUuid>`) increments `bot_budget_ledger` only when a row is actually inserted, including stale-epoch callbacks. `pricing_status` is `priced | unpriced` with `price_source_version`; unpriced turns warn by default, and `block_unpriced_models = 1` blocks unpriced automated turns. There are no in-flight budget reservations.
 - **Retired protocol surface:** Bot v1 node RPCs (`bot.*`), `bot.chat.spawn`, `bot_sync`/`bot_webhook` outer frames, and `/api/node/sync/bots*` are removed or return `410 bot_v1_retired`. `PROTOCOL_VERSION` remains `1`; `"cloud_agent_v1"` is the explicit `hello` capability for control-capable nodes.
-- **Forward-only migration:** `Migration 1` (`migration:bots_v2_cutover`) runs once in `init_schema` on both `PikaDO` and native `rusqlite`, dropping legacy Bot v1 tables before creating v2 tables. Per [`COMPATIBILITY.md`](../../COMPATIBILITY.md) §1.4, `0.11.0` Edge/`PikaDO` and standalone `pika-server` migrations are forward-only (back up `pika-server` SQLite before upgrading; `scripts/deploy-edge.sh` refuses Edge downgrade below `0.11.0` once migrated). `< 0.11.0` `pika-node` peers are never rejected at `hello`: they keep relaying opaque E2E frames, receive no `cloud_agent.*`/`bot_epoch_*`/provider sync, and display `"needs upgrade"`.
+- **Forward-only migration:** `Migration 1` (`migration:bots_v2_cutover`) runs once in `init_schema` on both `PikaDO` and native `rusqlite`, dropping legacy Bot v1 tables before creating v2 tables. Per [`COMPATIBILITY.md`](../../COMPATIBILITY.md) §1.4, `0.11.0` Edge/`PikaDO` and standalone `pika-server` migrations are forward-only (back up `pika-server` SQLite before upgrading; `scripts/deploy-edge.sh` refuses Edge downgrade below `0.11.0` once migrated). A `pika-node` from an older release gets a clear `"update Pika"` error while remote upgrade keeps working: `PikaDO` keeps relaying opaque E2E frames so remote `"upgrade node"` reaches it, sends no `cloud_agent.*`/`bot_epoch_*`/provider sync, and displays `"needs upgrade"`.
