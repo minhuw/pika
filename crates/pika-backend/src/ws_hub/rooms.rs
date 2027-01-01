@@ -93,17 +93,16 @@ pub(crate) fn check_room_member_tx(
     if room_row.get_opt_i64(0)?.is_some() {
         return Ok(Err(RoomMemberError::UnknownRoom));
     }
-    let Some(mem_row) = tx.query_opt(
-        "SELECT node_id FROM relay_room_members WHERE room = ?1 AND session_id = ?2",
-        sql_params!(room, session_id),
-    )?
-    else {
-        return Ok(Err(RoomMemberError::NotMember));
-    };
-    let member_dev = mem_row.get_opt_str(0)?.map(str::to_owned);
-    if resolve_session_owner_tx(tx, session_id, member_dev.as_deref(), now_ms)?.as_deref()
-        != Some(device_id)
+    if tx
+        .query_opt(
+            "SELECT 1 FROM relay_room_members WHERE room = ?1 AND session_id = ?2",
+            sql_params!(room, session_id),
+        )?
+        .is_none()
     {
+        return Ok(Err(RoomMemberError::NotMember));
+    }
+    if resolve_session_owner_tx(tx, session_id, now_ms)?.as_deref() != Some(device_id) {
         return Ok(Err(RoomMemberError::NotOwner));
     }
     Ok(Ok(()))
@@ -119,7 +118,7 @@ pub(crate) fn member_rooms_tx(
     now_ms: i64,
 ) -> anyhow::Result<Result<Vec<String>, RoomMemberError>> {
     let rows = tx.query(
-        "SELECT m.room, m.node_id \
+        "SELECT m.room \
          FROM relay_room_members m \
          JOIN relay_rooms r ON r.name = m.room \
          WHERE m.session_id = ?1 AND r.archived_at IS NULL \
@@ -128,13 +127,10 @@ pub(crate) fn member_rooms_tx(
     )?;
     let mut rooms = Vec::new();
     let mut refused = false;
+    let owned = resolve_session_owner_tx(tx, session_id, now_ms)?.as_deref() == Some(device_id);
     for r in rows {
-        let room_name = r.get_str(0)?.to_owned();
-        let member_dev = r.get_opt_str(1)?.map(str::to_owned);
-        if resolve_session_owner_tx(tx, session_id, member_dev.as_deref(), now_ms)?.as_deref()
-            == Some(device_id)
-        {
-            rooms.push(room_name);
+        if owned {
+            rooms.push(r.get_str(0)?.to_owned());
         } else {
             refused = true;
         }
@@ -643,7 +639,7 @@ pub fn http_relay_room_create<M: Meta>(
     input: CreateRelayRoomInput,
 ) -> Result<Value, HubHttpError> {
     let clean = normalize_room_name(&input.name).to_owned();
-    if !valid_room_name(&clean) {
+    if !valid_room_name(&clean) || clean == "." || clean == ".." {
         return Err(HubHttpError::new(400, "invalid"));
     }
     if input.members.len() > 200 {
@@ -690,7 +686,7 @@ pub fn http_relay_room_create<M: Meta>(
             }
         } else {
             if is_reserved_room_prefix(&clean) {
-                return Ok(Err(HubHttpError::new(400, "reserved_room_prefix")));
+                return Ok(Err(HubHttpError::new(403, "reserved_room_prefix")));
             }
             if tx.query_count("SELECT COUNT(*) FROM relay_rooms WHERE kind = 'custom'", &[])?
                 >= MAX_ROOMS_PER_KIND
@@ -900,6 +896,45 @@ pub fn http_relay_room_member_apply<M: Meta>(
     room: &str,
     input: RoomMemberActionInput,
 ) -> Result<Value, HubHttpError> {
+    room_member_apply_inner(meta, transport, clock, id_gen, room, input, None, None)
+}
+
+/// Node-authenticated room action (`POST /api/node/relay/rooms`): acts only for a session the
+/// authenticated node owns, and optionally sets a custom room's topic on join/represent.
+#[allow(clippy::too_many_arguments)]
+pub fn http_relay_node_room_action<M: Meta>(
+    meta: &M,
+    transport: &dyn WsTransport,
+    clock: &dyn Clock,
+    id_gen: &dyn IdGen,
+    node_id: &str,
+    room: &str,
+    input: RoomMemberActionInput,
+    topic: Option<String>,
+) -> Result<Value, HubHttpError> {
+    room_member_apply_inner(
+        meta,
+        transport,
+        clock,
+        id_gen,
+        room,
+        input,
+        Some(node_id),
+        topic,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn room_member_apply_inner<M: Meta>(
+    meta: &M,
+    transport: &dyn WsTransport,
+    clock: &dyn Clock,
+    id_gen: &dyn IdGen,
+    room: &str,
+    input: RoomMemberActionInput,
+    acting_node: Option<&str>,
+    topic: Option<String>,
+) -> Result<Value, HubHttpError> {
     let clean_room = normalize_room_name(room).to_owned();
     let sid = input.session_id.trim().to_owned();
     if !valid_room_name(&clean_room) || !valid_session_id(&sid) {
@@ -912,18 +947,30 @@ pub fn http_relay_room_member_apply<M: Meta>(
         Some("unrepresent") => WorkerRoomAction::Unrepresent,
         Some(_) => return Err(HubHttpError::new(400, "invalid")),
     };
+    let clean_topic = topic
+        .map(|t| t.trim().chars().take(200).collect::<String>())
+        .filter(|t| !t.is_empty());
     let now = clock.now_ms();
 
     type MemberApplyOutcome = Result<(Value, Option<Option<String>>, Vec<String>), HubHttpError>;
     let (detail, rep_changed, notify_conns) = meta
         .tx(|tx| -> anyhow::Result<MemberApplyOutcome> {
-            let member_row = tx.query_opt(
-                "SELECT node_id FROM relay_room_members WHERE room = ?1 AND session_id = ?2",
-                sql_params!(&clean_room, &sid),
-            )?;
-            let already_member = member_row.is_some();
-            let member_device =
-                member_row.and_then(|r| r.get_opt_str(0).ok().flatten().map(str::to_owned));
+            let already_member = tx
+                .query_opt(
+                    "SELECT 1 FROM relay_room_members WHERE room = ?1 AND session_id = ?2",
+                    sql_params!(&clean_room, &sid),
+                )?
+                .is_some();
+
+            if let Some(dev) = acting_node {
+                match resolve_session_owner_tx(tx, &sid, now)? {
+                    None => return Ok(Err(HubHttpError::new(400, "unknown_session"))),
+                    Some(owner) if owner != dev => {
+                        return Ok(Err(HubHttpError::new(403, "not_owner")));
+                    }
+                    Some(_) => {}
+                }
+            }
 
             let room_row = tx.query_opt(
                 "SELECT representative, kind, archived_at FROM relay_rooms WHERE name = ?1",
@@ -949,16 +996,33 @@ pub fn http_relay_room_member_apply<M: Meta>(
                     parsed_action,
                     WorkerRoomAction::Join | WorkerRoomAction::Leave
                 ) || !already_member
-                    || existing_archived)
+                    || existing_archived
+                    || clean_topic.is_some())
             {
                 return Ok(Err(HubHttpError::new(403, "managed_room")));
+            }
+            if acting_node.is_some()
+                && matches!(
+                    parsed_action,
+                    WorkerRoomAction::Leave | WorkerRoomAction::Unrepresent
+                )
+            {
+                if room_row.is_none() {
+                    return Ok(Err(HubHttpError::new(400, "invalid")));
+                }
+                if !already_member {
+                    return Ok(Err(HubHttpError::new(403, "not_member")));
+                }
             }
 
             match parsed_action {
                 WorkerRoomAction::Join | WorkerRoomAction::Represent => {
                     if room_row.is_none() {
+                        if clean_room == "." || clean_room == ".." {
+                            return Ok(Err(HubHttpError::new(400, "invalid")));
+                        }
                         if is_reserved_room_prefix(&clean_room) {
-                            return Ok(Err(HubHttpError::new(400, "reserved_room_prefix")));
+                            return Ok(Err(HubHttpError::new(403, "reserved_room_prefix")));
                         }
                         if tx.query_count(
                             "SELECT COUNT(*) FROM relay_rooms WHERE kind = 'custom'",
@@ -971,7 +1035,7 @@ pub fn http_relay_room_member_apply<M: Meta>(
 
                     let lookup = lookup_online_or_session_tx(tx, &sid, false)?;
                     let remembered_owner = if lookup.is_none() && !already_member {
-                        resolve_session_owner_tx(tx, &sid, member_device.as_deref(), now)?
+                        resolve_session_owner_tx(tx, &sid, now)?
                     } else {
                         None
                     };
@@ -1010,8 +1074,13 @@ pub fn http_relay_room_member_apply<M: Meta>(
                     if room_row.is_none() {
                         tx.execute(
                             "INSERT INTO relay_rooms (name, topic, created_at, updated_at, representative, next_seq, kind) \
-                             VALUES (?1, NULL, ?2, ?2, NULL, 1, 'custom')",
-                            sql_params!(&clean_room, now),
+                             VALUES (?1, ?2, ?3, ?3, NULL, 1, 'custom')",
+                            sql_params!(&clean_room, clean_topic.as_deref(), now),
+                        )?;
+                    } else if let Some(ref t) = clean_topic {
+                        tx.execute(
+                            "UPDATE relay_rooms SET topic = ?1 WHERE name = ?2",
+                            sql_params!(t, &clean_room),
                         )?;
                     }
                     if !is_managed {
@@ -1085,8 +1154,13 @@ pub fn http_relay_room_member_apply<M: Meta>(
                 (None, Vec::new())
             };
 
-            let Some(detail) = read_room_detail_tx(tx, &clean_room, NEWEST_ROOM_PAGE)? else {
-                return Ok(Err(HubHttpError::new(500, "internal_error")));
+            let detail = if acting_node.is_some() && parsed_action == WorkerRoomAction::Leave {
+                json!({"room": {"name": &clean_room, "members": []}, "messages": []})
+            } else {
+                let Some(detail) = read_room_detail_tx(tx, &clean_room, NEWEST_ROOM_PAGE)? else {
+                    return Ok(Err(HubHttpError::new(500, "internal_error")));
+                };
+                detail
             };
             Ok(Ok((detail, rep_changed, notify_conns)))
         })

@@ -85,7 +85,7 @@ export function createTools(pi: ExtensionAPI, state: RelayState, deps: ToolDeps)
 		});
 		pi.registerTool({
 			name: "relay_room", label: "Relay Room",
-			description: 'List multi-agent chatrooms, read their history, or post to one. Only your user adds this session to rooms (/relay join <room>); if asked to join one, ask your user. `action: "list"` lists active rooms and their members. `action: "history"` reads recent messages in `room` (even those where this session was not @mentioned). `action: "send"` posts `text` to `room` and notifies only the `@mentioned` members (via `@name`/`@sessionId` in `text` or `mentions`); a send to a room this session is not a member of is refused.',
+			description: 'List multi-agent chatrooms, read their history, or post to one. Only your user adds this session to rooms (/relay join <room>); if asked to join one, ask your user. `action: "list"` lists active rooms and their members. `action: "history"` reads recent messages in a room this session is a member of (even those where this session was not @mentioned); pass `before` to page back. `action: "send"` posts `text` to `room` and notifies only the `@mentioned` members (via `@name`/`@sessionId` in `text` or `mentions`); a send to a room this session is not a member of is refused.',
 			promptSnippet: "List chatrooms, read room history, or post to a room this session is in",
 			parameters: Type.Object({
 				action: Type.Union([Type.Literal("list"), Type.Literal("history"), Type.Literal("send")], { description: "Operation: list, history, or send" }),
@@ -94,8 +94,9 @@ export function createTools(pi: ExtensionAPI, state: RelayState, deps: ToolDeps)
 				mentions: Type.Optional(Type.Array(Type.String(), { description: "Members' names or session ids (or 'all') to notify when action is 'send'" })),
 				urgent: Type.Optional(Type.Boolean({ description: "Steer into mentioned members' active turns when action is 'send', even when it would otherwise wait until those turns end" })),
 				replyTo: Type.Optional(Type.String({ description: "Message id being answered when action is 'send'" })),
-				limit: Type.Optional(Type.Integer({ minimum: 0, maximum: 200, description: "Max messages to read in 'history' (default 50, max 200)" })),
+				limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 200, description: "Max messages to read in 'history' (default 50, max 200)" })),
 				after: Type.Optional(Type.Integer({ minimum: 0, description: "Only return messages with seq > after in 'history'" })),
+				before: Type.Optional(Type.Integer({ minimum: 0, description: "Only return messages with seq < before in 'history'; pass the previous page's nextBefore to page back" })),
 			}),
 			async execute(_id, params, signal) {
 				if (params.action === "list") {
@@ -107,9 +108,24 @@ export function createTools(pi: ExtensionAPI, state: RelayState, deps: ToolDeps)
 				const room = params.room ? roomKey(params.room) : "";
 				if (!room) throw new Error(`relay_room (${params.action}) requires a \`room\` name.`);
 				if (params.action === "history") {
-					const detail = await deps.roomDetail(room, params.limit && params.limit > 0 ? Math.min(200, params.limit) : 50, params.after && params.after > 0 ? params.after : 0);
+					const limit = params.limit === undefined ? 50 : params.limit;
+					if (!Number.isInteger(limit) || limit < 1 || limit > 200) {
+						throw new Error("relay_room (history) limit must be an integer from 1 to 200.");
+					}
+					if (params.before !== undefined && (!Number.isInteger(params.before) || params.before < 0)) {
+						throw new Error("relay_room (history) before must be a non-negative integer.");
+					}
+					const detail = await deps.roomDetail(
+						room,
+						limit,
+						params.after && params.after > 0 ? params.after : 0,
+						params.before,
+					);
 					const body = detail.messages.length ? detail.messages.map(roomMessageLine).join("\n") : "No messages in this room yet.";
-					return textResult(`${roomHeader(detail.room)}\n\n${body}`, { detail } as RoomToolDetails);
+					const paging = detail.hasMore && typeof detail.nextBefore === "number"
+						? `\n\nMore messages are kept: call relay_room with action "history", room "${room}", and before ${detail.nextBefore} to read the previous page.`
+						: "";
+					return textResult(`${roomHeader(detail.room)}\n\n${body}${paging}`, { detail } as RoomToolDetails);
 				}
 				if (!params.text) throw new Error("relay_room (send) requires `text`.");
 				const { text, answer } = await sendFromTool("", room, { ...params, text: params.text }, signal);

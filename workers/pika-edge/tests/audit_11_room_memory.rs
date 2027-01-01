@@ -21,7 +21,7 @@ async fn connect_node(h: &mut WorkerHarness) -> Node {
     let (_node_id, token) = h.create_node("builder", true, None).await;
     let auth = format!("Bearer {token}");
     let cid = h.ws_connect("/api/node/ws", &auth).await;
-    let _ = h.send_ws(
+    let frames = h.send_ws(
         &cid,
         json!({
             "type": "hello",
@@ -31,6 +31,13 @@ async fn connect_node(h: &mut WorkerHarness) -> Node {
             "publicKey": "pk_builder",
         }),
     );
+    assert_eq!(frames[0]["type"], "welcome");
+    let sessions: Vec<Value> = PEERS
+        .iter()
+        .map(|(_, session_id)| json!({"sessionId": session_id, "cwd": "/work/kernel", "name": session_id}))
+        .collect();
+    let frames = h.send_ws(&cid, json!({"type": "session.upsert", "sessions": sessions}));
+    assert!(frames.iter().any(|f| f["type"] == "session.upsert.ok"));
     Node { auth, cid }
 }
 

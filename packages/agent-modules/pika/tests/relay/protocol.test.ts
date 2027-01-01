@@ -85,8 +85,14 @@ it("maps daemon relay HTTP responses and errors in relayHttpFetch with optional 
 	expect(await relayHttpFetch<{ items: number[] }>(bridge, { path: "/api/node/relay/sessions" })).toEqual({ items: [1, 2] });
 	const cases: [DaemonAgentHttpResponse<unknown>, string, Record<string, unknown>, string][] = [
 		[{ ok: false, status: 401, code: "unauthorized", body: { error: "unauthorized" } }, "/api/node/relay/sessions", {}, "the server rejected this device's token (HTTP 401)"],
-		[{ ok: false, status: 404, code: "not_found", body: { error: "not_found" } }, "/api/node/relay/rooms/missing", {}, "no such chatroom exists yet"],
+		[{ ok: false, status: 404, code: "not_found", body: { error: "not_found" } }, "/api/node/relay/rooms/missing", {}, "no such chatroom exists yet; the pika server may be too old to support room history"],
 		[{ ok: false, status: 404, code: "not_found", body: { error: "not_found" } }, "/api/node/relay/rooms/missing", { notFoundMessage: "custom missing room" }, "custom missing room"],
+		[{ ok: false, status: 409, code: "node_upgrade_required", body: { error: "node_upgrade_required", message: "Pika on that machine is too old for relay chatrooms; update Pika on that machine and try again" } }, "/api/node/relay/rooms", {}, "Pika on that machine is too old for relay chatrooms; update Pika on that machine and try again"],
+		[{ ok: false, status: 409, code: "node_upgrade_required", body: { error: "node_upgrade_required" } }, "/api/node/relay/rooms", {}, "Pika on that machine is too old for relay chatrooms; update Pika on that machine and try again"],
+		[{ ok: false, status: 403, code: "bot_controlled", body: { error: "bot_controlled" } }, "/api/node/relay/rooms", {}, `relay error (bot_controlled): ${BASE_REJECTIONS.bot_controlled}`],
+		[{ ok: false, status: 404, code: "not_found", body: { error: "not_found" } }, "/api/node/relay/rooms", {}, "the pika server has no relay HTTP route (HTTP 404)"],
+		[{ ok: false, status: 404, code: "not_found", body: { error: "not_found" } }, "/api/node/relay/sessions", {}, "the pika server has no relay HTTP route (HTTP 404)"],
+		[{ ok: false, status: 404, code: "relay_disabled", body: { error: "relay_disabled" } }, "/api/node/relay/rooms", {}, "relay is turned off on the pika server (PIKA_RELAY=off)"],
 		[{ ok: false, status: 404 }, "/api/node/relay/rooms", {}, "the pika server has no relay HTTP route (HTTP 404)"],
 		[{ ok: false, status: 403, code: "not_owner", body: { error: "not_owner" } }, "/api/node/relay/rooms", {}, `relay error (not_owner): ${BASE_REJECTIONS.not_owner}`],
 		[{ ok: false, status: 403, code: "not_member", body: { error: "not_member" } }, "/api/node/relay/rooms", { rejections: { not_member: "codex custom not_member" } }, "relay error (not_member): codex custom not_member"],

@@ -62,6 +62,7 @@ export class FakeRelay {
 	readonly connections: Connection[] = [];
 	readonly routed: Routed[] = [];
 	readonly sessionRequests: { path: string }[] = [];
+	readonly httpRequests: { path: string; method: string; body?: unknown }[] = [];
 	readonly mailbox = new Map<string, { sessionId: string; frame: Frame }>();
 	readonly rooms = new Map<string, RoomState>();
 	readonly roomFrames: { sessionId: string; frame: Frame }[] = [];
@@ -86,6 +87,7 @@ export class FakeRelay {
 
 	handleHttp<T = unknown>(options: Parameters<DaemonRelayIpcBridge["http"]>[0]): DaemonAgentHttpResponse<T> {
 		const { path, method = "GET", body } = options;
+		this.httpRequests.push({ path, method, body });
 		const [pathname, search = ""] = path.split("?");
 		const sub = pathname?.startsWith("/api/relay/v1/")
 			? pathname.slice(14)
@@ -128,8 +130,16 @@ export class FakeRelay {
 			if (!room) return err(404, "not_found");
 			const q = new URLSearchParams(search);
 			const [after, limit] = [Number(q.get("after") ?? 0), Number(q.get("limit") ?? 50)];
-			if (!Number.isInteger(limit) || limit < 1 || !Number.isInteger(after) || after < 0) return err(400, "invalid");
-			return { ok: true, status: 200, data: { room: this.roomSummary(name), messages: room.messages.filter((m) => m.seq > after).slice(-limit) } as T };
+			const beforeRaw = q.get("before");
+			const before = beforeRaw === null ? undefined : Number(beforeRaw);
+			if (!Number.isInteger(limit) || limit < 1 || !Number.isInteger(after) || after < 0 || (before !== undefined && (!Number.isInteger(before) || before < 0))) {
+				return err(400, "invalid");
+			}
+			const inRange = room.messages.filter((m) => m.seq > after && (before === undefined || m.seq < before));
+			const messages = inRange.slice(-limit);
+			const oldest = messages[0];
+			const hasMore = oldest !== undefined && inRange.some((m) => m.seq < oldest.seq);
+			return { ok: true, status: 200, data: { room: this.roomSummary(name), messages, hasMore, ...(hasMore && oldest ? { nextBefore: oldest.seq } : {}) } as T };
 		}
 		return err(404, "not_found");
 	}

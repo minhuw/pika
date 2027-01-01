@@ -124,6 +124,75 @@ it("supports explicit chatrooms: only @mentioned members wake up, and any agent 
 	for (const part of ["#auth-sync — Coordinate token changes · 2 msgs", "Started backend migration.", "Please review the schema."]) expect(history).toContain(part);
 });
 
+it("pages room history with before/limit and keeps hasMore and nextBefore in relay_room results", async () => {
+	const a = await s.online();
+	await a.ask("/relay join ops");
+	for (let n = 1; n <= 5; n++) await room(a, { action: "send", room: "ops", text: `note ${n}` }, `post ${n}`);
+	const detailOf = (message: unknown) => ((message as { details?: { detail?: { hasMore?: boolean; nextBefore?: number } } }).details?.detail ?? {});
+	const lastToolDetails = () => detailOf(a.session.messages.filter((m) => m.role === "toolResult" && (m as { toolName?: string }).toolName === "relay_room").at(-1));
+	const first = await room(a, { action: "history", room: "ops", limit: 2 }, "history page 1");
+	const firstDetail = lastToolDetails();
+	expect([firstDetail.hasMore, firstDetail.nextBefore, first.text.split("\n").at(-1)]).toEqual([
+		true, 4, 'More messages are kept: call relay_room with action "history", room "ops", and before 4 to read the previous page.',
+	]);
+	const second = await room(a, { action: "history", room: "ops", limit: 2, before: 4 }, "history page 2");
+	const secondDetail = lastToolDetails();
+	expect([secondDetail.hasMore, secondDetail.nextBefore, second.text.includes("note 2"), second.text.includes("note 3"), second.text.includes("note 4")]).toEqual([true, 2, true, true, false]);
+	const third = await room(a, { action: "history", room: "ops", limit: 2, before: 2 }, "history page 3");
+	const thirdDetail = lastToolDetails();
+	expect([thirdDetail.hasMore, thirdDetail.nextBefore, third.text.includes("note 1"), third.text.includes("before")]).toEqual([false, undefined, true, false]);
+});
+
+it("rejects limit=0 and passes before=0 through to the history request", async () => {
+	const a = await s.online();
+	await a.ask("/relay join ops");
+	const zeroLimit = await room(a, { action: "history", room: "ops", limit: 0 }, "zero limit");
+	expect([zeroLimit.isError, zeroLimit.text]).toEqual([true, expect.stringContaining("limit")]);
+	const ok = await room(a, { action: "history", room: "ops", limit: 5, before: 0 }, "zero before");
+	expect(ok.isError).toBe(false);
+	expect(s.relay.httpRequests.at(-1)?.path).toContain("before=0");
+});
+
+it("reports a malformed room list or session list as an error instead of an empty list", async () => {
+	const a = await s.online();
+	const original = s.relay.handleHttp.bind(s.relay);
+	s.relay.handleHttp = ((options) => {
+		const path = String(options.path ?? "");
+		if (path === "/api/node/relay/rooms") return { ok: true, status: 200, data: { items: "not-an-array" } };
+		if (path === "/api/node/relay/sessions") return { ok: true, status: 200, data: {} };
+		if (path.startsWith("/api/node/relay/rooms/ops")) return { ok: true, status: 200, data: { room: { name: "ops" } } };
+		return original(options);
+	}) as typeof s.relay.handleHttp;
+	try {
+		const rooms = await room(a, { action: "list" }, "bad rooms");
+		expect([rooms.isError, rooms.text]).toEqual([true, expect.stringContaining("malformed")]);
+		const listResult = await list(a, {}, "bad sessions");
+		expect([listResult.isError, listResult.text]).toEqual([true, expect.stringContaining("malformed")]);
+		const history = await room(a, { action: "history", room: "ops" }, "bad history");
+		expect([history.isError, history.text]).toEqual([true, expect.stringContaining("malformed")]);
+	} finally {
+		s.relay.handleHttp = original;
+	}
+});
+
+it("reads a room whose name contains two dots", async () => {
+	const a = await s.online();
+	await a.ask("/relay join a..b");
+	const hist = await room(a, { action: "history", room: "a..b" }, "dotted room");
+	expect([hist.isError, hist.text]).toEqual([false, expect.stringContaining("#a..b")]);
+});
+
+it("refuses to create rooms named . or ..", async () => {
+	const a = await s.noted();
+	const before = s.relay.httpRequests.length;
+	const results = [await a.note("/relay join ."), await a.note("/relay join ..")];
+	expect(results).toEqual([
+		{ type: "error", message: "room names `.` and `..` are not allowed" },
+		{ type: "error", message: "room names `.` and `..` are not allowed" },
+	]);
+	expect([s.relay.rooms.has("."), s.relay.rooms.has(".."), s.relay.httpRequests.length]).toEqual([false, false, before]);
+});
+
 it("gives the model no way to join or leave a room: relay_room only lists, reads, and sends", async () => {
 	const a = await s.online();
 	const props = (a.session.extensionRunner.getToolDefinition("relay_room")!.parameters as { properties: Record<string, { anyOf?: { const: string }[] }> }).properties;
@@ -169,7 +238,7 @@ it("treats blank or zero placeholder optional arguments as omitted across relay 
 	const viaTo = await send(a, { to: "#ops", room: "   ", replyTo: "", mentions: [], urgent: false, text: "room via to" }, "room via to");
 	const before = s.relay.frames(a.id, "send").length;
 	const blank = await send(a, { to: "  ", room: " # ", text: "nowhere" }, "blank");
-	const hist = await room(b, { action: "history", room: "ops", limit: 0, after: 0, mentions: [], replyTo: "", text: "", urgent: false }, "history");
+	const hist = await room(b, { action: "history", room: "ops", after: 0, mentions: [], replyTo: "", text: "", urgent: false }, "history");
 	expect([viaTo.isError, viaTo.text, blank, s.relay.frames(a.id, "send").length, hist.isError, hist.text, (await list(a, { device: " ", project: "", query: " " })).text.split("\n")[0], (await runTool(a, "relay_status", { id: " " }, "status")).text]).toEqual([
 		false, expect.stringContaining("Posted message msg-2 to room #ops"), { text: "relay_send requires either `to` (a name or session id) or `room` (a chatroom name).", isError: true },
 		before, false, expect.stringContaining("room via to"), "1 online pi session:", expect.stringContaining("msg-2 to room #ops: delivered"),

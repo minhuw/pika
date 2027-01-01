@@ -68,6 +68,11 @@ const DEFAULT_WELCOME: Welcome = {
 	limits: { ttlSeconds: 300, heartbeatSeconds: 20, maxTextBytes: 32 * 1024 },
 };
 
+const isRoomDetailPath = (path: string): boolean => {
+	const pathname = path.split("?")[0] ?? "";
+	return pathname.startsWith("/api/node/relay/rooms/") && pathname.length > "/api/node/relay/rooms/".length;
+};
+
 /** Proxies relay HTTP calls strictly over the daemon IPC bridge (zero direct server HTTP or `pkn_` tokens in workers). */
 export async function relayHttpFetch<T>(bridge: DaemonRelayIpcBridge, options: RelayHttpFetchOptions): Promise<T> {
 	const {
@@ -77,14 +82,19 @@ export async function relayHttpFetch<T>(bridge: DaemonRelayIpcBridge, options: R
 		timeoutMs = timing.httpTimeoutMs,
 		signal,
 		rejections = BASE_REJECTIONS,
-		notFoundMessage = "no such chatroom exists yet",
+		notFoundMessage = "no such chatroom exists yet; the pika server may be too old to support room history",
 	} = options;
 	const res = await bridge.http<T>({ path, method, body, timeoutMs, signal });
 	if (res.ok) return res.data as T;
 	if (res.status === 0) throw new Error(res.error ?? "could not reach relay through pika-node");
 	if (res.status === 401) throw new Error("the server rejected this device's token (HTTP 401)");
 	const code = res.code ?? (typeof res.body?.error === "string" ? res.body.error : undefined);
-	if (res.status === 404 && code === "not_found") throw new Error(notFoundMessage);
+	if (res.status === 404 && code === "relay_disabled") throw new Error("relay is turned off on the pika server (PIKA_RELAY=off)");
+	if (res.status === 409 && code === "node_upgrade_required") {
+		const serverMessage = typeof res.body?.message === "string" ? res.body.message.trim() : "";
+		throw new Error(serverMessage || "Pika on that machine is too old for relay chatrooms; update Pika on that machine and try again");
+	}
+	if (res.status === 404 && code === "not_found" && isRoomDetailPath(path)) throw new Error(notFoundMessage);
 	if (res.status === 404) throw new Error("the pika server has no relay HTTP route (HTTP 404)");
 	if (code) throw new Error(`relay error (${code}): ${rejections[code] ?? code}`);
 	throw new Error(res.error ?? `unexpected HTTP ${res.status} from relay`);

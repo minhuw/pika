@@ -81,6 +81,9 @@ pub enum RouteId {
     NodeSyncBotRun,
     NodeSyncBotNeeds,
     NodeSyncBotNeed,
+    NodeRelaySessions,
+    NodeRelayRooms,
+    NodeRelayRoom,
     AgentSessions,
     AgentSession,
     AgentSessionEntries,
@@ -335,6 +338,9 @@ fn build_router() -> matchit::Router<RouteId> {
             "/api/node/sync/bots/:botId/needs/:needId",
             RouteId::NodeSyncBotNeed,
         ),
+        ("/api/node/relay/sessions", RouteId::NodeRelaySessions),
+        ("/api/node/relay/rooms", RouteId::NodeRelayRooms),
+        ("/api/node/relay/rooms/:name", RouteId::NodeRelayRoom),
         ("/api/node/agent/sessions", RouteId::AgentSessions),
         ("/api/node/agent/sessions/:sid", RouteId::AgentSession),
         (
@@ -789,6 +795,8 @@ impl RouteId {
             | Self::NodeWs
             | Self::NodeSyncProviders
             | Self::NodeSyncBots
+            | Self::NodeRelaySessions
+            | Self::NodeRelayRoom
             | Self::AgentSessions
             | Self::AgentSession
             | Self::AgentSessionEntries
@@ -876,6 +884,7 @@ impl RouteId {
             | Self::OwnerBotAutomations
             | Self::OwnerBotWebhooks
             | Self::OwnerRelayRooms
+            | Self::NodeRelayRooms
             | Self::OwnerRelayRoomMembers
             | Self::OwnerWorkspaces
             | Self::OwnerDocuments
@@ -1133,6 +1142,9 @@ impl RouteId {
             | Self::NodeSyncBotRun
             | Self::NodeSyncBotNeeds
             | Self::NodeSyncBotNeed
+            | Self::NodeRelaySessions
+            | Self::NodeRelayRooms
+            | Self::NodeRelayRoom
             | Self::AgentSessions
             | Self::AgentSession
             | Self::AgentSessionEntries
@@ -1202,6 +1214,9 @@ impl RouteId {
             | Self::NodeSyncBotRun
             | Self::NodeSyncBotNeeds
             | Self::NodeSyncBotNeed
+            | Self::NodeRelaySessions
+            | Self::NodeRelayRooms
+            | Self::NodeRelayRoom
             | Self::AgentSessions
             | Self::AgentSession
             | Self::AgentSessionEntries
@@ -1443,6 +1458,9 @@ impl RouteId {
                 | Self::OwnerRelayRoomMembers
                 | Self::OwnerRelayRoomBoards
                 | Self::OwnerRelayBoard
+                | Self::NodeRelaySessions
+                | Self::NodeRelayRooms
+                | Self::NodeRelayRoom
         )
     }
 
@@ -1636,6 +1654,7 @@ impl RouteId {
             (Self::OwnerAttention, "GET") => parse_attention_list_query(&qp).map(|_| ()),
             (Self::OwnerRelayRooms, "GET") => parse_relay_rooms_include_archived(&qp).map(|_| ()),
             (Self::OwnerRelayRoom, "GET") => parse_relay_room_detail_query(&qp).map(|_| ()),
+            (Self::NodeRelayRoom, "GET") => parse_relay_room_detail_query(&qp).map(|_| ()),
             (Self::OwnerRelayEvents, "GET") => parse_relay_events_limit(&qp).map(|_| ()),
             (Self::OwnerCloudConversations, "GET" | "HEAD") => {
                 parse_cloud_conversations_list_query(&qp).map(|_| ())

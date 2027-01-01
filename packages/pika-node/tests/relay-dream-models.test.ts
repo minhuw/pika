@@ -275,6 +275,9 @@ describe("RelayV2Client daemon-owned Swarm Board publishing", () => {
 			"/api/v1/nodes",
 			"/api/node/relay/../sync/providers",
 			"/api/node/relay/%2e%2e/sync/providers",
+			"/api/node/relay/rooms/..",
+			"/api/node/relay/rooms/%2e%2e",
+			"/api/node/relay/rooms/.",
 			"/api/node/relay/rooms\\..\\sync",
 			"/api/node/relay//evil",
 			"/api/node/relay/rooms\r\nX-Injected: 1",
@@ -290,12 +293,68 @@ describe("RelayV2Client daemon-owned Swarm Board publishing", () => {
 		const okRes = await bridge.onHttp!({ path: "/api/node/relay/rooms", method: "GET" });
 		expect(okRes.ok).toBe(true);
 		expect(okRes.status).toBe(200);
+		const dottedRes = await bridge.onHttp!({ path: "/api/node/relay/rooms/a..b", method: "GET" });
+		expect(dottedRes.ok).toBe(true);
 		expect(fetched).toEqual([
 			{
 				url: "https://pika.example/u/alice/api/node/relay/rooms",
 				auth: `Bearer pkn_${"a".repeat(43)}`,
 			},
+			{
+				url: "https://pika.example/u/alice/api/node/relay/rooms/a..b",
+				auth: `Bearer pkn_${"a".repeat(43)}`,
+			},
 		]);
+		relay.stop();
+	});
+
+	it("sends only the daemon session header on relay HTTP calls and refuses Bot-controlled sessions before fetch", async () => {
+		const home = tempHome();
+		cleanups.push(() => home.cleanup());
+		ensureDirs(home);
+		const seen: Record<string, string>[] = [];
+		const relay = new RelayV2Client({
+			paths: home,
+			getServer: () => ({ url: "https://pika.example/u/alice", credential: `pkn_${"a".repeat(43)}` }),
+			getCatalog: () => [],
+			deliverMessage: async () => {},
+			fetchFn: (async (_input, init) => {
+				const headers: Record<string, string> = {};
+				new Headers(init?.headers).forEach((value, key) => {
+					headers[key] = value;
+				});
+				seen.push(headers);
+				return new Response(JSON.stringify({ items: [] }), { status: 200, headers: { "content-type": "application/json" } });
+			}) as typeof fetch,
+		});
+		const bridge = relay.createWorkerBridge();
+		const res = await bridge.onHttp!(
+			{
+				path: "/api/node/relay/rooms",
+				method: "GET",
+				headers: { "X-Pika-Controller-Gen": "2", "X-Evil": "drop-me" },
+			},
+			"sess-1",
+			false,
+		);
+		expect(res.ok).toBe(true);
+		expect(seen).toEqual([
+			expect.objectContaining({
+				authorization: `Bearer pkn_${"a".repeat(43)}`,
+				"x-pika-session-id": "sess-1",
+			}),
+		]);
+		expect(seen[0]).not.toHaveProperty("x-pika-controller-gen");
+		expect(seen[0]).not.toHaveProperty("x-evil");
+
+		// A Bot-controlled session is refused at once, before any fetch, and works after takeover.
+		const refused = await bridge.onHttp!({ path: "/api/node/relay/rooms", method: "GET" }, "sess-1", true);
+		expect([refused.ok, refused.code]).toEqual([false, "bot_controlled"]);
+		expect(String(refused.error)).toContain("controlled by a Bot");
+		expect(seen).toHaveLength(1);
+		const allowed = await bridge.onHttp!({ path: "/api/node/relay/rooms", method: "GET" }, "sess-1", false);
+		expect(allowed.ok).toBe(true);
+		expect(seen).toHaveLength(2);
 		relay.stop();
 	});
 });

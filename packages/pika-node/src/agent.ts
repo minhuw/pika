@@ -363,7 +363,7 @@ export interface RelayWorkerBridge {
 	): void;
 	onSend(handleId: string, frame: Record<string, unknown>): void;
 	onDisconnect(handleId: string): void;
-	onHttp?(options: Record<string, unknown>, sessionId?: string): Promise<DaemonAgentHttpResponse>;
+	onHttp?(options: Record<string, unknown>, sessionId?: string, botControlled?: boolean): Promise<DaemonAgentHttpResponse>;
 	onCatalogChanged?(): void;
 	onAgentUpsert?(record: CatalogAgentRecord): void;
 	onAgentRemoved?(agentId: string): void;
@@ -713,6 +713,8 @@ interface ManagedSession {
 function normalizeAgentKind(kind: unknown): AgentKind {
 	return kind === "conversation" ? "conversation" : "agent";
 }
+
+type SessionLinkResult = "rotated" | "unchanged" | "rejected";
 
 const safeRealpath = (p: string): string => {
 	try {
@@ -1832,9 +1834,29 @@ export class AgentManager {
 		}
 	}
 
-	#recordSessionLink(session: ManagedSession, nextSessionId: string, nextSessionFile?: string): boolean {
+	#acceptWorkerSessionId(session: ManagedSession, nextSessionId: string): boolean {
+		if (session.cloud && nextSessionId !== session.cloud.sessionId) return false;
+		const indexed = this.#sessionIndex.get(nextSessionId);
+		if (indexed && indexed.agentId !== session.record.agentId) return false;
+		const byId = this.#bySessionId.get(nextSessionId);
+		if (byId && byId !== session) return false;
+		return true;
+	}
+
+	#recordSessionLink(session: ManagedSession, nextSessionId: string, nextSessionFile?: string): SessionLinkResult {
 		const r = session.record;
 		const prevSessionId = r.sessionId;
+		const requestedSessionId = nextSessionId || prevSessionId;
+		if (
+			requestedSessionId &&
+			requestedSessionId !== prevSessionId &&
+			!this.#acceptWorkerSessionId(session, requestedSessionId)
+		) {
+			this.#options.log(
+				`ignored session id ${requestedSessionId} reported for ${r.agentId}: belongs to another session`,
+			);
+			return "rejected";
+		}
 		const kind: AgentKind = normalizeAgentKind(r.kind);
 		// Preserve prior session's file in sessionIndex before rotating away from it.
 		if (prevSessionId) {
@@ -1859,7 +1881,7 @@ export class AgentManager {
 			}
 			this.#options.relayBridge?.onSessionRotated?.(prevSessionId, targetSessionId);
 		}
-		return rotated;
+		return rotated ? "rotated" : "unchanged";
 	}
 
 	residentConversation(tree: string): string | undefined {
@@ -3464,8 +3486,9 @@ export class AgentManager {
 		switch (msg.type) {
 			case "ready": {
 				clearTimeout(readyTimer);
-				const rotated = this.#recordSessionLink(session, msg.sessionId || session.record.sessionId, msg.sessionFile);
-				session.record.leafId = msg.leafId ?? session.record.leafId;
+				const link = this.#recordSessionLink(session, msg.sessionId || session.record.sessionId, msg.sessionFile);
+				if (link !== "rejected") session.record.leafId = msg.leafId ?? session.record.leafId;
+				const rotated = link === "rotated";
 				const { nameChanged, sandboxChanged } = this.#applyWorkerMetadata(session, worker, msg);
 				if (!this.#cutOffNow(session)) session.record.runState = worker.pendingInitialPrompt ? "running" : "idle";
 				worker.resolveReady();
@@ -3580,11 +3603,16 @@ export class AgentManager {
 					this.#countTurn(session, msg.turnEnd);
 				}
 				session.record.runState = next;
-				session.record.leafId = msg.leafId;
-				const rotated = msg.sessionId ? this.#recordSessionLink(session, msg.sessionId, msg.sessionFile) : false;
-				if (!msg.sessionId && msg.sessionFile) {
-					this.#recordSessionLink(session, session.record.sessionId, msg.sessionFile);
+				const link: SessionLinkResult = msg.sessionId
+					? this.#recordSessionLink(session, msg.sessionId, msg.sessionFile)
+					: "unchanged";
+				if (link !== "rejected") {
+					session.record.leafId = msg.leafId;
+					if (!msg.sessionId && msg.sessionFile) {
+						this.#recordSessionLink(session, session.record.sessionId, msg.sessionFile);
+					}
 				}
+				const rotated = link === "rotated";
 				const { nameChanged, sandboxChanged } = this.#applyWorkerMetadata(session, worker, msg);
 				if (next === "running") {
 					this.#notifyRunWaitersRunning(session.record.agentId);
@@ -3650,36 +3678,51 @@ export class AgentManager {
 				if (msg.data) {
 					const nextSid = typeof msg.data.sessionId === "string" ? msg.data.sessionId : undefined;
 					const nextFile = typeof msg.data.sessionFile === "string" ? msg.data.sessionFile : undefined;
-					const rotated = nextSid ? this.#recordSessionLink(session, nextSid, nextFile) : false;
-					if (!nextSid && nextFile) this.#recordSessionLink(session, session.record.sessionId, nextFile);
-					if (typeof msg.data.leafId === "string" || msg.data.leafId === null) session.record.leafId = msg.data.leafId;
-					if (typeof msg.data.provider === "string") session.record.provider = msg.data.provider;
-					if (typeof msg.data.model === "string") {
-						session.record.model = msg.data.model;
-						session.telemetry = withActiveTelemetryModel(session.telemetry, msg.data.model);
+					const link: SessionLinkResult = nextSid
+						? this.#recordSessionLink(session, nextSid, nextFile)
+						: "unchanged";
+					if (link === "rejected") {
+						// A rejected identity report changes nothing at all, including the leaf and the
+						// identity metadata returned to the caller.
+						const { sessionFile: _discardedFile, ...rest } = msg.data;
+						replyData = {
+							...rest,
+							sessionId: session.record.sessionId,
+							...(session.record.sessionFile ? { sessionFile: session.record.sessionFile } : {}),
+							...("leafId" in msg.data ? { leafId: session.record.leafId } : {}),
+						};
+					} else {
+						const rotated = link === "rotated";
+						if (!nextSid && nextFile) this.#recordSessionLink(session, session.record.sessionId, nextFile);
+						if (typeof msg.data.leafId === "string" || msg.data.leafId === null) session.record.leafId = msg.data.leafId;
+						if (typeof msg.data.provider === "string") session.record.provider = msg.data.provider;
+						if (typeof msg.data.model === "string") {
+							session.record.model = msg.data.model;
+							session.telemetry = withActiveTelemetryModel(session.telemetry, msg.data.model);
+						}
+						if (typeof msg.data.thinking === "string") session.record.thinking = msg.data.thinking;
+						if (isServiceTier(msg.data.serviceTier)) session.record.serviceTier = msg.data.serviceTier;
+						if (
+							pending.command === "set_sandbox" &&
+							typeof msg.data.enabled === "boolean" &&
+							typeof msg.data.source === "string" &&
+							typeof msg.data.backend === "string"
+						) {
+							this.#applyWorkerSandbox(session, {
+								enabled: msg.data.enabled,
+								source: msg.data.source as WorkerSandboxSnapshot["source"],
+								backend: msg.data.backend as WorkerSandboxSnapshot["backend"],
+								...(msg.data.locked === true ? { locked: true } : {}),
+								...(msg.data.blocked === true ? { blocked: true } : {}),
+								...(typeof msg.data.reason === "string" ? { reason: msg.data.reason } : {}),
+								...(typeof msg.data.persistedOnDisk === "boolean" ? { persistedOnDisk: msg.data.persistedOnDisk } : {}),
+							});
+							const { persistedOnDisk: _internalPersistedOnDisk, ...publicData } = msg.data;
+							replyData = publicData;
+						}
+						this.#persistSessionNow(session);
+						if (rotated) this.#notifyRelayUpsert(session, true);
 					}
-					if (typeof msg.data.thinking === "string") session.record.thinking = msg.data.thinking;
-					if (isServiceTier(msg.data.serviceTier)) session.record.serviceTier = msg.data.serviceTier;
-					if (
-						pending.command === "set_sandbox" &&
-						typeof msg.data.enabled === "boolean" &&
-						typeof msg.data.source === "string" &&
-						typeof msg.data.backend === "string"
-					) {
-						this.#applyWorkerSandbox(session, {
-							enabled: msg.data.enabled,
-							source: msg.data.source as WorkerSandboxSnapshot["source"],
-							backend: msg.data.backend as WorkerSandboxSnapshot["backend"],
-							...(msg.data.locked === true ? { locked: true } : {}),
-							...(msg.data.blocked === true ? { blocked: true } : {}),
-							...(typeof msg.data.reason === "string" ? { reason: msg.data.reason } : {}),
-							...(typeof msg.data.persistedOnDisk === "boolean" ? { persistedOnDisk: msg.data.persistedOnDisk } : {}),
-						});
-						const { persistedOnDisk: _internalPersistedOnDisk, ...publicData } = msg.data;
-						replyData = publicData;
-					}
-					this.#persistSessionNow(session);
-					if (rotated) this.#notifyRelayUpsert(session, true);
 				}
 				pending.resolve({ command: pending.command ?? "", ...(replyData ? { data: replyData } : {}) });
 				return;
@@ -3809,7 +3852,7 @@ export class AgentManager {
 					});
 					return;
 				}
-				void bridge.onHttp(msg.options, session.record.sessionId).then(
+				void bridge.onHttp(msg.options, session.cloud?.sessionId ?? session.record.sessionId, this.#isBotControlled(session)).then(
 					(response) => this.#sendToWorker(worker, { type: "relay.http_reply", callId: msg.callId, response }),
 					(error) =>
 						this.#sendToWorker(worker, {
@@ -4549,6 +4592,11 @@ export class AgentManager {
 
 	getCloudBinding(agentId: string): CloudAgentSessionBinding | undefined {
 		return this.#sessions.get(agentId)?.cloud;
+	}
+
+	/** The daemon is the sole authority on whether a Bot currently controls this session. */
+	#isBotControlled(session: ManagedSession): boolean {
+		return Boolean(session.cloud?.botId || session.cloud?.controllerActor?.startsWith("actor:bot:"));
 	}
 
 	findByAgentId(agentId: string): { agentId: string; sessionId: string; runState: AgentRunState; cloud?: CloudAgentSessionBinding } | undefined {

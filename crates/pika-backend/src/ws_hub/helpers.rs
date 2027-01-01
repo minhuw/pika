@@ -151,7 +151,7 @@ pub(super) fn slugify_ascii(raw: &str, max_len: usize) -> String {
     out.trim_matches('-').to_owned()
 }
 
-pub(super) fn valid_session_id(id: &str) -> bool {
+pub(crate) fn valid_session_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 128
         && id
@@ -316,12 +316,20 @@ pub(super) fn lookup_online_or_session_tx(
     Ok(None)
 }
 
-pub(super) fn resolve_session_owner_tx(
+pub(crate) fn resolve_session_owner_tx(
     tx: &dyn MetaRead,
     sid: &str,
-    member_device: Option<&str>,
     now_ms: i64,
 ) -> anyhow::Result<Option<String>> {
+    // RELAY.md ownership order: transcript record, live presence, then remembered presence (TTL
+    // or queued mailbox). A room-membership row is never evidence of ownership.
+    if let Some(dev) = tx
+        .query_scalar::<Option<String>>("SELECT node_id FROM sessions WHERE id = ?1", sql_params!(sid))?
+        .flatten()
+        .filter(|d| !d.is_empty())
+    {
+        return Ok(Some(dev));
+    }
     let presence = tx.query_opt(
         "SELECT node_id, conn_id, remembered_until_ms FROM relay_presence WHERE session_id = ?1",
         sql_params!(sid),
@@ -332,16 +340,6 @@ pub(super) fn resolve_session_owner_tx(
         if !dev.is_empty() && is_online {
             return Ok(Some(dev.to_owned()));
         }
-    }
-    if let Some(dev) = tx
-        .query_scalar::<Option<String>>("SELECT node_id FROM sessions WHERE id = ?1", sql_params!(sid))?
-        .flatten()
-        .filter(|d| !d.is_empty())
-    {
-        return Ok(Some(dev));
-    }
-    if let Some(mdev) = member_device.filter(|d| !d.is_empty()) {
-        return Ok(Some(mdev.to_owned()));
     }
     if let Some(row) = presence {
         let dev = row.get_str(0)?.to_owned();

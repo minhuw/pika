@@ -8,7 +8,11 @@ import { blocked, errorText, guard, isMember, learnHandle, ownHandle, type Relay
 
 export type RoomManager = ReturnType<typeof createRoomManager>;
 
-const cleanRoom = (room: string): string => room.trim().replace(/^#/, "");
+const cleanRoom = (room: string): string => {
+	const name = room.trim().replace(/^#/, "");
+	if (name === "." || name === "..") throw new Error("room names `.` and `..` are not allowed");
+	return name;
+};
 
 export function createRoomManager(state: RelayState) {
 	async function relayFetch<T>(path: string, options: { method?: "GET" | "POST" | "PUT" | "DELETE"; body?: unknown } = {}): Promise<T> {
@@ -18,9 +22,23 @@ export function createRoomManager(state: RelayState) {
 		return relayHttpFetch<T>(bridge, { path, ...options });
 	}
 
-	const fetchItems = async <T>(path: string): Promise<T[]> => {
-		const { items } = await relayFetch<{ items?: unknown }>(path);
-		return Array.isArray(items) ? (items as T[]) : [];
+	const fetchItems = async <T>(path: string, label: string): Promise<T[]> => {
+		const payload = await relayFetch<unknown>(path);
+		const items =
+			payload && typeof payload === "object" && !Array.isArray(payload)
+				? (payload as { items?: unknown }).items
+				: undefined;
+		const validItem = (item: unknown): boolean => {
+			if (!item || typeof item !== "object" || Array.isArray(item)) return false;
+			const rec = item as Record<string, unknown>;
+			return label === "room"
+				? typeof rec.name === "string" && Array.isArray(rec.members)
+				: typeof rec.id === "string" && typeof rec.device === "string";
+		};
+		if (!Array.isArray(items) || !items.every(validItem)) {
+			throw new Error(`the pika server returned a malformed ${label} list`);
+		}
+		return items as T[];
 	};
 
 	function learnMembers(room: RelayRoom): void {
@@ -28,7 +46,7 @@ export function createRoomManager(state: RelayState) {
 	}
 
 	async function onlineSessions(): Promise<OnlineSession[]> {
-		const items = await fetchItems<OnlineSession>("/api/node/relay/sessions");
+		const items = await fetchItems<OnlineSession>("/api/node/relay/sessions", "session");
 		for (const session of items) learnHandle(state, session.id, session.handle);
 		const self = selfPeer(state);
 		if (self) state.peers = sameCwdPeersFromSessions(items, self);
@@ -36,16 +54,31 @@ export function createRoomManager(state: RelayState) {
 	}
 
 	async function relayRooms(): Promise<RelayRoom[]> {
-		const items = await fetchItems<RelayRoom>("/api/node/relay/rooms");
+		const items = await fetchItems<RelayRoom>("/api/node/relay/rooms", "room");
 		items.forEach(learnMembers);
 		return items;
 	}
 
-	async function roomDetail(room: string, limit = 50, after = 0): Promise<RelayRoomDetail> {
-		const params = new URLSearchParams({ limit: String(limit), ...(after > 0 ? { after: String(after) } : {}) });
-		const detail = await relayFetch<RelayRoomDetail>(`/api/node/relay/rooms/${encodeURIComponent(cleanRoom(room))}?${params}`);
-		learnMembers(detail.room);
-		return detail;
+	async function roomDetail(room: string, limit = 50, after = 0, before?: number): Promise<RelayRoomDetail> {
+		if (!Number.isInteger(limit) || limit < 1 || limit > 200) {
+			throw new Error("relay_room (history) limit must be an integer from 1 to 200");
+		}
+		if (before !== undefined && (!Number.isInteger(before) || before < 0)) {
+			throw new Error("relay_room (history) before must be a non-negative integer");
+		}
+		const params = new URLSearchParams({
+			limit: String(limit),
+			...(after > 0 ? { after: String(after) } : {}),
+			...(before !== undefined ? { before: String(before) } : {}),
+		});
+		const detail = await relayFetch<unknown>(`/api/node/relay/rooms/${encodeURIComponent(cleanRoom(room))}?${params}`);
+		const record = detail && typeof detail === "object" && !Array.isArray(detail) ? (detail as Record<string, unknown>) : undefined;
+		if (!record || !record.room || typeof record.room !== "object" || Array.isArray(record.room) || !Array.isArray(record.messages)) {
+			throw new Error("the pika server returned a malformed room history response");
+		}
+		const typed = detail as RelayRoomDetail;
+		learnMembers(typed.room);
+		return typed;
 	}
 
 	async function updateRoomMembership(room: string, action: "join" | "leave" | "represent" | "unrepresent", topic?: string): Promise<RelayRoomDetail> {

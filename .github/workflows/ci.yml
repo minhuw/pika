@@ -204,6 +204,13 @@ jobs:
       - name: Install dependencies
         run: pnpm --filter @pika/node... --filter @pika/web... install --frozen-lockfile
 
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build pika server for node relay E2E
+        run: cargo build --locked -p pika --bin pika
+
       - name: Check node-pty spawns a PTY
         run: node --experimental-strip-types --no-warnings=ExperimentalWarning packages/pika-node/scripts/preflight.ts
 

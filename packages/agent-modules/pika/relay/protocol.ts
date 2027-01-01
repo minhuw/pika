@@ -58,7 +58,7 @@ export interface RoomMember extends Target { cwd?: string; model?: string; state
 export interface RoomMessage extends BaseMessage { seq: number; room: string; mentions: string[]; notified: Target[]; at: string | number }
 export interface RelayRoom { name: string; topic?: string; createdAt: string | number; updatedAt: string | number; messageCount: number; members: RoomMember[]; lastMessage?: RoomMessage; representative?: string }
 export interface RoomFrame { type: "room"; room: string; representative?: string; at: string | number }
-export interface RelayRoomDetail { room: RelayRoom; messages: RoomMessage[] }
+export interface RelayRoomDetail { room: RelayRoom; messages: RoomMessage[]; hasMore?: boolean; nextBefore?: number }
 
 export function wsUrl(base: string, path: string): string {
 	const url = new URL(`${base.replace(/\/+$/, "")}${path}`);
@@ -163,6 +163,7 @@ export const BASE_REJECTIONS: Readonly<Record<string, string>> = {
 	not_owner: "that session belongs to another device, so only that device may act for it in rooms",
 	unknown_room: "no such chatroom; your user creates rooms with /relay join",
 	not_member: "this session is not a member of that room; only your user can add it, with /relay join <room>",
+	bot_controlled: "this session is controlled by a Bot; relay rooms are not available to it",
 };
 
 export const preview = (text: string): string => clip(foldSpaces(text), 60);

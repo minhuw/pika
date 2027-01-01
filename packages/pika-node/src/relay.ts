@@ -38,6 +38,30 @@ export const BOARD_UPDATE_THROTTLE_MS = 1_000;
 const MAX_CHATROOM_SENDER_CHARS = 128;
 const MAX_CHATROOM_PREVIEW_CHARS = 160;
 const MANAGED_ROOM_RE = /^#?(?:ws|proj)-/i;
+const RELAY_HTTP_PREFIX = "/api/node/relay/";
+
+/** Rejects complete dot segments and encoded separators while allowing room names such as `a..b`. */
+function hasInvalidPathSegments(pathname: string): boolean {
+	for (const segment of pathname.split("/")) {
+		let decoded: string;
+		try {
+			decoded = decodeURIComponent(segment);
+		} catch {
+			return true;
+		}
+		if (decoded === "." || decoded === "..") return true;
+		if (decoded.includes("/") || decoded.includes("\\")) return true;
+	}
+	return false;
+}
+
+function invalidRelayHttpPath(path: string): boolean {
+	if (!path.startsWith(RELAY_HTTP_PREFIX) || path.includes("\\") || /[\u0000-\u001f\u007f]/.test(path)) return true;
+	const pathname = path.split("?")[0] ?? "";
+	if (pathname.includes("//")) return true;
+	return hasInvalidPathSegments(pathname);
+}
+
 const TERMINAL_WS_CODES = new Set([4401, 4403, 4410]);
 
 function clampUtf8(text: string, maxBytes: number): string {
@@ -822,21 +846,22 @@ export class RelayV2Client {
 			onDisconnect: (handleId) => {
 				this.#handles.delete(handleId);
 			},
-			onHttp: async (options, sessionId): Promise<DaemonAgentHttpResponse> => {
+			onHttp: async (options, sessionId, botControlled): Promise<DaemonAgentHttpResponse> => {
+				if (botControlled) {
+					return {
+						ok: false,
+						status: 403,
+						error: "this session is controlled by a Bot; relay rooms are not available to it",
+						code: "bot_controlled",
+						errorKind: "http",
+					};
+				}
 				const server = this.#options.getServer();
 				if (!server?.url || !server.credential) {
 					return { ok: false, status: 0, error: "relay server not configured", errorKind: "network" };
 				}
-				const RELAY_HTTP_PREFIX = "/api/node/relay/";
 				const path = typeof options.path === "string" ? options.path : "";
-				if (
-					!path.startsWith(RELAY_HTTP_PREFIX) ||
-					path.includes("..") ||
-					/%2e/i.test(path) ||
-					path.includes("\\") ||
-					path.includes("//") ||
-					/[\u0000-\u001f\u007f]/.test(path)
-				) {
+				if (invalidRelayHttpPath(path)) {
 					return { ok: false, status: 400, error: "invalid relay HTTP path", code: "invalid", errorKind: "http" };
 				}
 				let baseUrl: URL;
@@ -852,7 +877,7 @@ export class RelayV2Client {
 				if (
 					targetUrl.origin !== baseUrl.origin ||
 					!targetUrl.pathname.startsWith(expectedPrefix) ||
-					targetUrl.pathname.includes("..")
+					hasInvalidPathSegments(targetUrl.pathname)
 				) {
 					return { ok: false, status: 400, error: "invalid relay HTTP path", code: "invalid", errorKind: "http" };
 				}
@@ -864,6 +889,13 @@ export class RelayV2Client {
 				const headers: Record<string, string> = {
 					Authorization: `Bearer ${server.credential}`,
 				};
+				// The daemon names the calling session; workers cannot set request headers.
+				if (typeof sessionId === "string" && sessionId.length > 0) {
+					if (!/^[A-Za-z0-9._-]{1,128}$/.test(sessionId)) {
+						return { ok: false, status: 400, error: "invalid session id", code: "invalid", errorKind: "http" };
+					}
+					headers["X-Pika-Session-Id"] = sessionId;
+				}
 				let bodyText: string | undefined;
 				if (options.body !== undefined) {
 					headers["Content-Type"] = "application/json";

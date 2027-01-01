@@ -519,8 +519,8 @@ async fn rfc008_workspaces_legacy_collision_atomic_move_rotation_and_all_ingress
     let ws2_mem_path = format!("/api/v1/relay/rooms/{ws2_room}/members");
     let ws2_room_path = format!("/api/v1/relay/rooms/{ws2_room}");
     for (method, path, body, exp_status, exp_err) in [
-        ("POST", "/api/v1/relay/rooms", Some(json!({ "name": "ws-hack" })), 400, "reserved_room_prefix"),
-        ("POST", "/api/v1/relay/rooms", Some(json!({ "name": "proj-hack" })), 400, "reserved_room_prefix"),
+        ("POST", "/api/v1/relay/rooms", Some(json!({ "name": "ws-hack" })), 403, "reserved_room_prefix"),
+        ("POST", "/api/v1/relay/rooms", Some(json!({ "name": "proj-hack" })), 403, "reserved_room_prefix"),
         ("POST", "/api/v1/relay/rooms", Some(json!({ "name": ws2_room })), 403, "managed_room"),
         ("DELETE", ws2_room_path.as_str(), None, 403, "managed_room"),
         ("POST", ws1_mem_path.as_str(), Some(json!({ "action": "join", "sessionId": "S4" })), 403, "managed_room"),

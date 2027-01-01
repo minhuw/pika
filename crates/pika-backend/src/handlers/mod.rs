@@ -7,6 +7,7 @@ pub mod cloud;
 mod http;
 mod ingest;
 mod memory_routes;
+mod node_relay;
 mod read_routes;
 mod ws_routes;
 
@@ -211,6 +212,19 @@ pub fn preflight_http_request<M: Meta>(
             if !worker_cfg.nodes_enabled {
                 return PreflightOutcome::ShortCircuit(
                     ApiError::new(404, "nodes_disabled")
+                        .with_no_store()
+                        .into_http_response(),
+                );
+            }
+            match authenticate_node_pkn(meta, auth_hdr) {
+                Ok(node) => PreflightAuth::Node(node),
+                Err(e) => return PreflightOutcome::ShortCircuit(map_auth_err(e).with_no_store()),
+            }
+        }
+        RouteId::NodeRelaySessions | RouteId::NodeRelayRooms | RouteId::NodeRelayRoom => {
+            if !worker_cfg.relay_enabled {
+                return PreflightOutcome::ShortCircuit(
+                    ApiError::new(404, "relay_disabled")
                         .with_no_store()
                         .into_http_response(),
                 );
@@ -845,6 +859,36 @@ where
                 return (HttpResponse::err(401, "unauthorized").with_no_store(), effects);
             };
             (bot_routes::handle_node_bot_sync_routes(req, path), effects)
+        }
+        RouteId::NodeRelaySessions => {
+            let PreflightAuth::Node(ref node) = passed.auth else {
+                return (HttpResponse::err(401, "unauthorized").with_no_store(), effects);
+            };
+            (
+                node_relay::handle_node_relay_sessions(env, node, req),
+                effects,
+            )
+        }
+        RouteId::NodeRelayRooms => {
+            let PreflightAuth::Node(ref node) = passed.auth else {
+                return (HttpResponse::err(401, "unauthorized").with_no_store(), effects);
+            };
+            let resp = if req.method == "POST" {
+                node_relay::handle_node_relay_room_action(env, node, req)
+            } else {
+                node_relay::handle_node_relay_rooms(env, node, req)
+            };
+            (resp, effects)
+        }
+        RouteId::NodeRelayRoom => {
+            let PreflightAuth::Node(ref node) = passed.auth else {
+                return (HttpResponse::err(401, "unauthorized").with_no_store(), effects);
+            };
+            let name = passed.route.param_decoded("name");
+            (
+                node_relay::handle_node_relay_room(env, node, req, qp, &name),
+                effects,
+            )
         }
         RouteId::AgentSessions
         | RouteId::AgentSession
