@@ -112,6 +112,33 @@ function mockStreamGeometry(initialScrollHeight: number, clientHeight = 400) {
 	};
 }
 
+function mockGrowingStreamGeometry() {
+	const proto = HTMLElement.prototype;
+	const saved = {
+		scrollHeight: Object.getOwnPropertyDescriptor(proto, "scrollHeight"),
+		clientHeight: Object.getOwnPropertyDescriptor(proto, "clientHeight"),
+	};
+	Object.defineProperty(proto, "scrollHeight", {
+		configurable: true,
+		get(this: HTMLElement) {
+			if (!this.hasAttribute("data-imessage-stream")) return 0;
+			return 400 + 24 * this.querySelectorAll("[data-imessage-bubble]").length;
+		},
+	});
+	Object.defineProperty(proto, "clientHeight", {
+		configurable: true,
+		get(this: HTMLElement) {
+			return this.hasAttribute("data-imessage-stream") ? 400 : 0;
+		},
+	});
+	return () => {
+		for (const [k, desc] of Object.entries(saved)) {
+			if (desc) Object.defineProperty(proto, k, desc);
+			else delete (proto as unknown as Record<string, unknown>)[k];
+		}
+	};
+}
+
 async function withNoUnhandled(run: () => Promise<void>) {
 	const reasons: unknown[] = [];
 	const onUnhandled = (reason: unknown) => reasons.push(reason);
@@ -222,6 +249,314 @@ describe("Messenger auto-scroll at the 150-message cap", () => {
 			stream.querySelectorAll("[data-imessage-bubble]").length,
 			stream.scrollTop,
 		]).toEqual([null, DM_CAP, 2_520]);
+	});
+});
+
+describe("Messenger room scrollback", () => {
+	it("loads older pages when scrolling up, keeps the place, merges by seq, keeps them on refresh, and shows the start", async () => {
+		vi.useFakeTimers({ shouldAdvanceTime: true });
+		restoreGeometry = mockGrowingStreamGeometry();
+		const server = opsServer({
+			online: [onlineSession("s-lead", { name: "Lead" })],
+			members: [member("s-lead", "Lead")],
+			messages: Array.from({ length: 420 }, (_, i) => roomMessage("ops", i + 1)),
+		});
+		renderApp("/chatrooms/ops", server.fetch);
+		const stream = await waitFor(() => {
+			const node = $("[data-imessage-stream]");
+			expect(node?.querySelectorAll("[data-imessage-bubble]").length).toBe(150);
+			return node!;
+		}, firstRender);
+		expect([
+			Boolean(stream.querySelector('[data-imessage-bubble="m-271"]')),
+			Boolean(stream.querySelector('[data-imessage-bubble="m-270"]')),
+			Boolean($("[data-room-start]")),
+		]).toEqual([true, false, false]);
+
+		const beforeHeight = stream.scrollHeight;
+		stream.scrollTop = 120;
+		fireEvent.scroll(stream);
+		await waitFor(
+			() => expect(stream.querySelectorAll("[data-imessage-bubble]").length).toBe(300),
+			firstRender,
+		);
+		expect([
+			Boolean(stream.querySelector('[data-imessage-bubble="m-121"]')),
+			Boolean(stream.querySelector('[data-imessage-bubble="m-270"]')),
+			server.calls.some((c) => c.includes("before=271")),
+		]).toEqual([true, true, true]);
+		const delta = stream.scrollHeight - beforeHeight;
+		expect(stream.scrollTop).toBe(120 + delta);
+
+		stream.scrollTop = 0;
+		fireEvent.scroll(stream);
+		await waitFor(
+			() => expect(stream.querySelectorAll("[data-imessage-bubble]").length).toBe(420),
+			firstRender,
+		);
+		expect([
+			Boolean(stream.querySelector('[data-imessage-bubble="m-1"]')),
+			Boolean(stream.querySelector('[data-imessage-bubble="m-270"]')),
+			Boolean(stream.querySelector('[data-imessage-bubble="m-421"]')),
+			$("[data-room-start]")?.textContent?.trim(),
+		]).toEqual([true, true, false, "Start of #ops"]);
+
+		const entry = server.state.relayRooms[0]!;
+		await advancePoll();
+		expect([
+			stream.querySelectorAll("[data-imessage-bubble]").length,
+			Boolean(stream.querySelector('[data-imessage-bubble="m-1"]')),
+		]).toEqual([420, true]);
+
+		const next = roomMessage("ops", 421);
+		entry.messages.push(next);
+		entry.room.lastMessage = next;
+		entry.room.messageCount = 421;
+		await advancePoll();
+		await waitFor(
+			() => expect(stream.querySelector('[data-imessage-bubble="m-421"]')).toBeTruthy(),
+			firstRender,
+		);
+		expect([
+			stream.querySelectorAll("[data-imessage-bubble]").length,
+			Boolean(stream.querySelector('[data-imessage-bubble="m-271"]')),
+			Boolean(stream.querySelector('[data-imessage-bubble="m-1"]')),
+		]).toEqual([421, true, true]);
+	});
+
+	it("restarts from the newest page when many messages arrive after a hidden tab", async () => {
+		vi.useFakeTimers({ shouldAdvanceTime: true });
+		restoreGeometry = mockGrowingStreamGeometry();
+		const server = opsServer({
+			members: [member("s-lead", "Lead")],
+			messages: Array.from({ length: 420 }, (_, i) => roomMessage("ops", i + 1)),
+		});
+		renderApp("/chatrooms/ops", server.fetch);
+		const stream = await waitFor(() => {
+			const node = $("[data-imessage-stream]");
+			expect(node?.querySelectorAll("[data-imessage-bubble]").length).toBe(150);
+			return node!;
+		}, firstRender);
+		stream.scrollTop = 120;
+		fireEvent.scroll(stream);
+		await waitFor(() => expect(stream.querySelectorAll("[data-imessage-bubble]").length).toBe(300), firstRender);
+
+		const entry = server.state.relayRooms[0]!;
+		for (let seq = 421; seq <= 620; seq++) entry.messages.push(roomMessage("ops", seq));
+		entry.room.lastMessage = entry.messages.at(-1);
+		entry.room.messageCount = 620;
+		await advancePoll();
+		await waitFor(() => expect(stream.querySelector('[data-imessage-bubble="m-620"]')).toBeTruthy(), firstRender);
+		expect([
+			stream.querySelectorAll("[data-imessage-bubble]").length,
+			Boolean(stream.querySelector('[data-imessage-bubble="m-471"]')),
+			Boolean(stream.querySelector('[data-imessage-bubble="m-121"]')),
+		]).toEqual([150, true, false]);
+		stream.scrollTop = 0;
+		fireEvent.scroll(stream);
+		await waitFor(() => expect(stream.querySelectorAll("[data-imessage-bubble]").length).toBe(300), firstRender);
+		expect([
+			server.calls.some((c) => c.includes("before=471")),
+			Boolean(stream.querySelector('[data-imessage-bubble="m-470"]')),
+			Boolean(stream.querySelector('[data-imessage-bubble="m-271"]')),
+		]).toEqual([true, true, false]);
+	});
+
+	it("merges the newest page while an older page is loading so no messages are skipped", async () => {
+		vi.useFakeTimers({ shouldAdvanceTime: true });
+		restoreGeometry = mockGrowingStreamGeometry();
+		const server = opsServer({
+			members: [member("s-lead", "Lead")],
+			messages: Array.from({ length: 420 }, (_, i) => roomMessage("ops", i + 1)),
+		});
+		const older = createDeferred<Response>();
+		let olderRequests = 0;
+		renderApp(
+			"/chatrooms/ops",
+			interceptFetch(server, (m, u) => {
+				if (m !== "GET" || !u.includes("/api/v1/relay/rooms/ops") || !u.includes("before=271")) return null;
+				olderRequests += 1;
+				return older.promise;
+			}),
+		);
+		const stream = await waitFor(() => {
+			const node = $("[data-imessage-stream]");
+			expect(node?.querySelectorAll("[data-imessage-bubble]").length).toBe(150);
+			return node!;
+		}, firstRender);
+		stream.scrollTop = 120;
+		fireEvent.scroll(stream);
+		await waitFor(() => expect(olderRequests).toBe(1));
+
+		const entry = server.state.relayRooms[0]!;
+		for (const seq of [421, 422]) entry.messages.push(roomMessage("ops", seq));
+		entry.room.lastMessage = entry.messages.at(-1);
+		entry.room.messageCount = 422;
+		await advancePoll();
+		await waitFor(() => expect(stream.querySelector('[data-imessage-bubble="m-422"]')).toBeTruthy(), firstRender);
+		expect([
+			stream.querySelectorAll("[data-imessage-bubble]").length,
+			Boolean(stream.querySelector('[data-imessage-bubble="m-271"]')),
+			Boolean(stream.querySelector('[data-imessage-bubble="m-272"]')),
+		]).toEqual([152, true, true]);
+
+		await act(async () => {
+			older.resolve(
+				jsonResponse({
+					room: entry.room,
+					messages: Array.from({ length: 150 }, (_, i) => roomMessage("ops", i + 121)),
+					hasMore: true,
+					nextBefore: 121,
+				}),
+			);
+			await Promise.resolve();
+		});
+		expect([
+			stream.querySelectorAll("[data-imessage-bubble]").length,
+			Boolean(stream.querySelector('[data-imessage-bubble="m-121"]')),
+			Boolean(stream.querySelector('[data-imessage-bubble="m-270"]')),
+			Boolean(stream.querySelector('[data-imessage-bubble="m-271"]')),
+			Boolean(stream.querySelector('[data-imessage-bubble="m-272"]')),
+			Boolean(stream.querySelector('[data-imessage-bubble="m-422"]')),
+		]).toEqual([302, true, true, true, true, true]);
+	});
+
+	it("loads older again only from the Retry button after a failed older page", async () => {
+		vi.useFakeTimers({ shouldAdvanceTime: true });
+		restoreGeometry = mockGrowingStreamGeometry();
+		const server = opsServer({
+			members: [member("s-lead", "Lead")],
+			messages: Array.from({ length: 420 }, (_, i) => roomMessage("ops", i + 1)),
+		});
+		let fail = true;
+		let olderRequests = 0;
+		renderApp(
+			"/chatrooms/ops",
+			interceptFetch(server, (m, u) => {
+				if (m !== "GET" || !u.includes("/api/v1/relay/rooms/ops") || !u.includes("before=271")) return null;
+				olderRequests += 1;
+				return fail ? jsonResponse({ error: "temporary" }, 500) : null;
+			}),
+		);
+		const stream = await waitFor(() => {
+			const node = $("[data-imessage-stream]");
+			expect(node?.querySelectorAll("[data-imessage-bubble]").length).toBe(150);
+			return node!;
+		}, firstRender);
+		stream.scrollTop = 120;
+		fireEvent.scroll(stream);
+		const alert = await waitSel("[data-imessage-room-error]");
+		expect(alert.textContent).toContain("temporary");
+		const beforeCalls = olderRequests;
+		stream.scrollTop = 80;
+		fireEvent.scroll(stream);
+		await act(async () => {
+			await Promise.resolve();
+		});
+		expect(olderRequests).toBe(beforeCalls);
+
+		fail = false;
+		fireEvent.click(within(alert).getByRole("button", { name: "Retry" }));
+		await waitFor(() => expect(stream.querySelectorAll("[data-imessage-bubble]").length).toBe(300), firstRender);
+		expect($("[data-imessage-room-error]")).toBeNull();
+	});
+
+	it("discards an older page answer after switching away and back", async () => {
+		vi.useFakeTimers({ shouldAdvanceTime: true });
+		restoreGeometry = mockGrowingStreamGeometry();
+		const at = iso(0);
+		const room = (name: string) => ({
+			room: {
+				name,
+				createdAt: at,
+				updatedAt: at,
+				messageCount: name === "ops" ? 420 : 1,
+				members: [member("s-lead", "Lead")],
+				lastMessage: roomMessage(name, name === "ops" ? 420 : 1),
+			},
+			messages:
+				name === "ops"
+					? Array.from({ length: 420 }, (_, i) => roomMessage("ops", i + 1))
+					: [roomMessage("beta", 1)],
+		});
+		const server = createFakeServer({ relayRooms: [room("ops"), room("beta")] });
+		const older = createDeferred<Response>();
+		let olderRequests = 0;
+		renderApp(
+			"/chatrooms/ops",
+			interceptFetch(server, (m, u) => {
+				if (m !== "GET" || !u.includes("/api/v1/relay/rooms/ops") || !u.includes("before=271")) return null;
+				olderRequests += 1;
+				return older.promise;
+			}),
+		);
+		const stream = await waitFor(() => {
+			const node = $("[data-imessage-stream]");
+			expect(node?.querySelectorAll("[data-imessage-bubble]").length).toBe(150);
+			return node!;
+		}, firstRender);
+		stream.scrollTop = 120;
+		fireEvent.scroll(stream);
+		await waitFor(() => expect(olderRequests).toBe(1));
+		fireEvent.click($('[data-imessage-thread="room:beta"]')!);
+		await waitFor(() => expect($("[data-imessage-active-title]")?.textContent).toBe("#beta"), firstRender);
+		fireEvent.click($('[data-imessage-thread="room:ops"]')!);
+		await waitFor(() => expect($("[data-imessage-active-title]")?.textContent).toBe("#ops"), firstRender);
+		await act(async () => {
+			older.resolve(
+				jsonResponse({
+					room: server.state.relayRooms[0]!.room,
+					messages: Array.from({ length: 150 }, (_, i) => roomMessage("ops", i + 121)),
+					hasMore: true,
+					nextBefore: 121,
+				}),
+			);
+			await Promise.resolve();
+		});
+		const current = $("[data-imessage-stream]")!;
+		expect([
+			current.querySelectorAll("[data-imessage-bubble]").length,
+			Boolean(current.querySelector('[data-imessage-bubble="m-270"]')),
+		]).toEqual([150, false]);
+	});
+
+	it("starts fresh for a recreated room and is empty after a 404", async () => {
+		vi.useFakeTimers({ shouldAdvanceTime: true });
+		restoreGeometry = mockGrowingStreamGeometry();
+		const server = opsServer({
+			members: [member("s-lead", "Lead")],
+			messages: Array.from({ length: 420 }, (_, i) => roomMessage("ops", i + 1)),
+		});
+		renderApp("/chatrooms/ops", server.fetch);
+		const stream = await waitFor(() => {
+			const node = $("[data-imessage-stream]");
+			expect(node?.querySelectorAll("[data-imessage-bubble]").length).toBe(150);
+			return node!;
+		}, firstRender);
+		stream.scrollTop = 120;
+		fireEvent.scroll(stream);
+		await waitFor(() => expect(stream.querySelectorAll("[data-imessage-bubble]").length).toBe(300), firstRender);
+
+		const entry = server.state.relayRooms[0]!;
+		const recreatedAt = iso(999_000);
+		const fresh: RelayRoomMessage = { ...roomMessage("ops", 1, "new room"), id: "new-1", at: recreatedAt };
+		entry.room.createdAt = recreatedAt;
+		entry.room.updatedAt = recreatedAt;
+		entry.room.messageCount = 1;
+		entry.room.lastMessage = fresh;
+		entry.messages = [fresh];
+		await advancePoll();
+		await waitFor(() => expect(stream.querySelector('[data-imessage-bubble="new-1"]')).toBeTruthy(), firstRender);
+		expect([
+			stream.querySelectorAll("[data-imessage-bubble]").length,
+			Boolean(stream.querySelector('[data-imessage-bubble="m-271"]')),
+			$("[data-room-start]")?.textContent?.trim(),
+		]).toEqual([1, false, "Start of #ops"]);
+
+		server.state.relayRooms = [];
+		await advancePoll();
+		await waitFor(() => expect($("[data-imessage-stream]")).toBeNull(), firstRender);
+		expect($('[data-imessage-bubble="new-1"]')).toBeNull();
 	});
 });
 

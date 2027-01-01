@@ -316,8 +316,8 @@ function MessengerCanvas({ ctrl, embeddedInShell = false, documents, onOpenAgent
 									expanded={ctrl.expanded}
 									scrolledUp={ctrl.scrolledUp}
 									roomLoadError={data.roomLoadError}
-									retryingRoom={data.roomDetailQuery.isFetching}
-									onRetryRoom={() => void data.roomDetailQuery.refetch()}
+									retryingRoom={data.roomDetailQuery.isFetching || data.loadingOlderRoom}
+									onRetryRoom={() => void (data.olderRoomError ? data.loadOlderRoom() : data.roomDetailQuery.refetch())}
 									dmLoadError={data.dmLoadError}
 									retryingDm={data.dmSessionQuery.isFetching}
 									onRetryDm={() => void data.dmSessionQuery.refetch()}
@@ -325,6 +325,12 @@ function MessengerCanvas({ ctrl, embeddedInShell = false, documents, onOpenAgent
 									faceOf={ctrl.faceOf}
 									bots={data.bots}
 									newAfterSeq={ctrl.newAfterSeq}
+									hasOlder={data.hasOlderRoom}
+									loadingOlder={data.loadingOlderRoom}
+									onLoadOlder={data.olderRoomError ? undefined : () => void data.loadOlderRoom()}
+									atRoomStart={resolvedSelection?.kind === "room" && data.hasOlderRoom === false}
+									roomName={activeRoom?.name}
+									threadKey={data.resolvedKey}
 									onAtBottomChange={(atBottom) => {
 										ctrl.stickToBottom.current = atBottom;
 										ctrl.setScrolledUp(!atBottom);

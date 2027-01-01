@@ -30,6 +30,7 @@ import { uiIcon } from "../icons";
 import { cn } from "../ui";
 import { Button, IconButton } from "../ui/button";
 import { Pressable } from "../ui/pressable";
+import { useLoadMoreScrollAnchor } from "../../nodes/workspace/useStickyScroll";
 import { formatError, isBotTarget, STICK_PX, senderName } from "./helpers";
 import { agentFace, botFace, type MemberFace } from "./memberFace";
 import { clockOf, estimateMessageRow, type MessageReceipt, messageExceptions, messageReceipt, messageRows } from "./messageRows";
@@ -149,6 +150,7 @@ function MessageRecord({
 	grouped,
 	day,
 	isNew,
+	roomStart,
 	face,
 	bots,
 	canLinkSender,
@@ -170,6 +172,7 @@ function MessageRecord({
 	grouped: boolean;
 	day?: string;
 	isNew: boolean;
+	roomStart?: string;
 	face: MemberFace | null;
 	bots: readonly CloudBotRecord[];
 	canLinkSender: boolean;
@@ -220,6 +223,13 @@ function MessageRecord({
 			className={cn("min-w-0 px-5 pb-0 max-sm:px-4", grouped && !isNew ? "pt-1" : "pt-3", rowClassName)}
 		>
 			<div className="mx-auto w-full max-w-[720px]">
+				{roomStart && (
+					<div data-room-start="" className="mb-3 flex items-center gap-2 text-meta font-medium text-subtle">
+						<span aria-hidden="true" className="h-px flex-1 bg-line" />
+						<span>Start of #{roomStart}</span>
+						<span aria-hidden="true" className="h-px flex-1 bg-line" />
+					</div>
+				)}
 				{day && (
 					<div data-day-label="" className="mb-3 text-center text-meta font-medium text-subtle">
 						{day}
@@ -426,6 +436,12 @@ export function MessageList({
 	faceOf = faceOfSender,
 	bots = NO_BOTS,
 	newAfterSeq,
+	hasOlder = false,
+	loadingOlder = false,
+	onLoadOlder,
+	atRoomStart = false,
+	roomName,
+	threadKey = null,
 	onAtBottomChange,
 	onJumpLatest,
 	onRead,
@@ -456,6 +472,14 @@ export function MessageList({
 	bots?: readonly CloudBotRecord[];
 	/** Up to which message the room was read when it was opened; the `New` line stands after it. */
 	newAfterSeq?: number | null;
+	/** Older messages can be fetched; reaching the top calls `onLoadOlder`. */
+	hasOlder?: boolean;
+	loadingOlder?: boolean;
+	onLoadOlder?: () => void;
+	/** Show the start-of-room line above the first message once no older messages remain. */
+	atRoomStart?: boolean;
+	roomName?: string;
+	threadKey?: string | null;
 	onAtBottomChange: (atBottom: boolean) => void;
 	onJumpLatest: () => void;
 	onRead: (id: string) => void;
@@ -516,6 +540,33 @@ export function MessageList({
 		enabled: virtualized,
 	});
 	const virtualItems = virtualized ? virtualizer.getVirtualItems() : [];
+	const prependAnchorRef = useRef<{ id: string; scrollTop: number; threadKey: string | null; attempts: number } | null>(
+		null,
+	);
+	useLoadMoreScrollAnchor(streamRef, messages[0]?.id ?? null, messages.length, threadKey);
+	// A prepend can change the height of the old first row (its day label moves to the new first row).
+	// Keep the message that was on screen at the same place after measuring the new layout.
+	useLayoutEffect(() => {
+		const anchor = prependAnchorRef.current;
+		const node = streamRef.current;
+		if (!anchor || !node) return;
+		if (anchor.threadKey !== threadKey) {
+			prependAnchorRef.current = null;
+			return;
+		}
+		if (messages[0]?.id === anchor.id) return;
+		const target = node.querySelector<HTMLElement>(`[data-imessage-bubble="${CSS.escape(anchor.id)}"]`);
+		if (!target) {
+			if (++anchor.attempts > 10) prependAnchorRef.current = null;
+			return;
+		}
+		const list = node.querySelector<HTMLElement>("[data-virtual-list]") ?? node;
+		const contentTop = target.getBoundingClientRect().top - list.getBoundingClientRect().top;
+		prependAnchorRef.current = null;
+		if (contentTop <= 0) return;
+		const nextScrollTop = anchor.scrollTop + contentTop;
+		if (Math.abs(node.scrollTop - nextScrollTop) > 0.5) node.scrollTop = nextScrollTop;
+	});
 	// While layout mode is pending (before first layout effect), size the placeholder <ol> to the
 	// estimated height so parent sticky-bottom layout effects (e.g. Messenger) read the full scrollHeight.
 	const pendingHeight = useMemo(() => {
@@ -629,6 +680,7 @@ export function MessageList({
 			grouped: row?.grouped ?? false,
 			day: row?.day,
 			isNew: row?.isNew ?? false,
+			roomStart: index === 0 && atRoomStart ? roomName : undefined,
 			face: faceOf(message.from),
 			bots,
 			canLinkSender: message.from.kind === "session" && canLinkSession(message.from.sessionId),
@@ -697,6 +749,13 @@ export function MessageList({
 					userScrolledUpRef.current = !atBottom;
 					if (atBottom) endGapRef.current = Math.max(0, gap);
 					onAtBottomChange(atBottom);
+					if (hasOlder && !loadingOlder && node.scrollTop <= 300) {
+						const firstId = messages[0]?.id;
+						if (firstId && !prependAnchorRef.current) {
+							prependAnchorRef.current = { id: firstId, scrollTop: node.scrollTop, threadKey, attempts: 0 };
+						}
+						onLoadOlder?.();
+					}
 				}}
 				className={cn("min-h-0 flex-1 overflow-y-auto scroll-stable pt-3", showJump ? "pb-1" : "pb-10")}
 			>

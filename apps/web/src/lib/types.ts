@@ -853,6 +853,9 @@ export interface RelayRoom {
 export interface RelayRoomDetail {
 	room: RelayRoom;
 	messages: RelayRoomMessage[];
+	/** Whether older messages of the range are kept; then `nextBefore` is the `before` of the next page. */
+	hasMore?: boolean;
+	nextBefore?: number;
 }
 
 export type SwarmCardStatus = OrchestrationBoardCardStatus;

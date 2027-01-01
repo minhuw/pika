@@ -525,6 +525,81 @@ async fn before_pages_back_to_the_first_message() {
     }
 }
 
+#[tokio::test]
+async fn a_room_page_stops_at_1_mib() {
+    let mut h = harness();
+    create_room(&mut h, ROOM, json!([])).await;
+    fill_room(&h, ROOM, 100, 32 * 1024);
+    let resp = h.get(&format!("/api/v1/relay/rooms/{ROOM}?limit=200")).await;
+    assert_eq!(resp.status, 200, "{}", body_str(&resp));
+    let first_page = json_body(&resp);
+    let messages = first_page["messages"].as_array().unwrap();
+    let bytes: usize = messages.iter().map(|m| m["text"].as_str().unwrap().len()).sum();
+    assert!(
+        messages.len() < 100 && bytes <= 1024 * 1024,
+        "{} messages, {bytes} bytes",
+        messages.len()
+    );
+    assert_eq!(first_page["hasMore"], json!(true));
+    let oldest = messages[0]["seq"].as_i64().unwrap();
+    assert_eq!(first_page["nextBefore"], json!(oldest));
+    let older = page(&mut h, &format!("?limit=200&before={oldest}")).await;
+    assert_eq!(older["messages"].as_array().unwrap().last().unwrap()["seq"].as_i64().unwrap(), oldest - 1);
+}
+
+#[tokio::test]
+async fn a_room_page_counts_a_long_reply_to() {
+    let mut h = harness();
+    create_room(&mut h, ROOM, json!([])).await;
+    fill_room(&h, ROOM, 100, 16);
+    let reply_to = "r".repeat(24 * 1024);
+    h.exec(
+        "UPDATE relay_room_messages SET reply_to = ?1 WHERE room = ?2",
+        sql_params!(&reply_to, ROOM),
+    );
+    let resp = h.get(&format!("/api/v1/relay/rooms/{ROOM}?limit=200")).await;
+    assert_eq!(resp.status, 200, "{}", body_str(&resp));
+    let first_page = json_body(&resp);
+    let messages = first_page["messages"].as_array().unwrap();
+    let bytes: usize = messages
+        .iter()
+        .map(|m| {
+            m["text"].as_str().unwrap().len()
+                + m["id"].as_str().unwrap().len()
+                + m["room"].as_str().unwrap().len()
+                + m["replyTo"].as_str().map_or(0, str::len)
+        })
+        .sum();
+    assert!(
+        (40..=44).contains(&messages.len()) && bytes <= 1024 * 1024,
+        "{} messages, {bytes} bytes",
+        messages.len()
+    );
+    assert_eq!(messages[0]["replyTo"].as_str().map(str::len), Some(24 * 1024));
+    assert_eq!(first_page["hasMore"], json!(true));
+}
+
+#[tokio::test]
+async fn a_room_page_keeps_one_message_larger_than_1_mib() {
+    let mut h = harness();
+    create_room(&mut h, ROOM, json!([])).await;
+    let big = "x".repeat(1024 * 1024 + 100);
+    h.exec(
+        "INSERT INTO relay_room_messages \
+         (room, seq, id, from_json, text, mentions_json, notified_json, urgent, hops, at) \
+         VALUES (?1, 1, 'big-1', '{}', ?2, '[]', '[]', 0, 0, 1)",
+        sql_params!(ROOM, &big),
+    );
+    h.exec("UPDATE relay_rooms SET next_seq = 2 WHERE name = ?1", sql_params!(ROOM));
+    let resp = h.get(&format!("/api/v1/relay/rooms/{ROOM}?limit=200")).await;
+    assert_eq!(resp.status, 200, "{}", body_str(&resp));
+    let page = json_body(&resp);
+    let messages = page["messages"].as_array().unwrap();
+    assert_eq!((messages.len(), messages[0]["id"].as_str()), (1, Some("big-1")));
+    assert_eq!(page["hasMore"], json!(false));
+    assert!(page.get("nextBefore").is_none());
+}
+
 fn plan(h: &WorkerHarness, query: &Recorded) -> Vec<String> {
     h.meta
         .read(|r| r.query_map(&format!("EXPLAIN QUERY PLAN {}", query.sql), &query.params, |row| row.col(3)))

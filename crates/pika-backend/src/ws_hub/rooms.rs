@@ -19,6 +19,8 @@ use crate::query::RoomMessagesPage;
 
 /// Most messages that one answer holds.
 const MAX_ROOM_PAGE_MESSAGES: usize = 200;
+/// Most bytes of every text column of the messages that one answer holds.
+const MAX_ROOM_PAGE_BYTES: i64 = 1024 * 1024;
 
 pub(super) struct RoomMemberUpsert<'a> {
     pub room: &'a str,
@@ -578,25 +580,44 @@ fn read_room_detail_tx(
     let bindable = |seq: u64| i64::try_from(seq).unwrap_or(MAX_SQL_INT).min(MAX_SQL_INT);
     let after = bindable(page.after);
     let before = page.before.map_or(MAX_SQL_INT, bindable);
-    let msg_rows = tx.query(
-        "SELECT id, seq, from_json, text, mentions_json, notified_json, urgent, reply_to, hops, at \
+    let size_rows = tx.query(
+        "SELECT seq, LENGTH(CAST(room AS BLOB)) + LENGTH(CAST(id AS BLOB)) + LENGTH(CAST(from_json AS BLOB)) \
+         + LENGTH(CAST(text AS BLOB)) + LENGTH(CAST(mentions_json AS BLOB)) \
+         + LENGTH(CAST(notified_json AS BLOB)) + COALESCE(LENGTH(CAST(reply_to AS BLOB)), 0) \
          FROM relay_room_messages WHERE room = ?1 AND seq > ?2 AND seq < ?3 ORDER BY seq DESC LIMIT ?4",
         sql_params!(&rname, after, before, i64::try_from(limit)?),
     )?;
-    let messages: Vec<Value> = msg_rows
-        .iter()
-        .rev()
-        .map(|mr| parse_room_message_row(mr, &rname, &dev_names, &handles))
-        .collect::<anyhow::Result<_>>()?;
-    let next_before = match msg_rows.last() {
-        Some(oldest) => {
-            let seq = oldest.get_i64(1)?;
-            tx.exists(
+    let mut included_seqs: Vec<i64> = Vec::with_capacity(size_rows.len());
+    let mut page_bytes: i64 = 0;
+    for row in &size_rows {
+        let row_bytes = row.get_i64(1)?;
+        if !included_seqs.is_empty() && page_bytes.saturating_add(row_bytes) > MAX_ROOM_PAGE_BYTES {
+            break;
+        }
+        page_bytes = page_bytes.saturating_add(row_bytes);
+        included_seqs.push(row.get_i64(0)?);
+    }
+    let messages: Vec<Value> = match (included_seqs.first(), included_seqs.last()) {
+        (Some(&newest), Some(&oldest)) => {
+            let rows = tx.query(
+                "SELECT id, seq, from_json, text, mentions_json, notified_json, urgent, reply_to, hops, at \
+                 FROM relay_room_messages WHERE room = ?1 AND seq >= ?2 AND seq <= ?3 ORDER BY seq DESC",
+                sql_params!(&rname, oldest, newest),
+            )?;
+            rows.iter()
+                .rev()
+                .map(|mr| parse_room_message_row(mr, &rname, &dev_names, &handles))
+                .collect::<anyhow::Result<_>>()?
+        }
+        _ => Vec::new(),
+    };
+    let next_before = match included_seqs.last().copied() {
+        Some(seq) => tx
+            .exists(
                 "SELECT 1 FROM relay_room_messages WHERE room = ?1 AND seq > ?2 AND seq < ?3 LIMIT 1",
                 sql_params!(&rname, after, seq),
             )?
-            .then_some(seq)
-        }
+            .then_some(seq),
         None => None,
     };
 

@@ -749,7 +749,17 @@ export function createFakeServer({
 				const clean = parts[2].replace(/^#/, "");
 				const entry = state.relayRooms.find((r) => r.room.name === clean);
 				if (!entry) return json(404, { error: "not_found" });
-				return relayJson(entry);
+				const before = Number(params.get("before") ?? Number.POSITIVE_INFINITY);
+				const limit = Math.max(1, Math.min(200, Number(params.get("limit") ?? 100) || 100));
+				const range = entry.messages.filter((m) => Number.isFinite(before) ? m.seq < before : true);
+				const messages = range.slice(-limit);
+				const hasMore = range.length > messages.length;
+				return relayJson({
+					room: entry.room,
+					messages,
+					hasMore,
+					...(hasMore && messages.length > 0 ? { nextBefore: messages[0]!.seq } : {}),
+				});
 			}
 			if (parts[1] === "rooms" && parts.length === 4 && parts[3] === "boards" && method === "GET") {
 				const entry = state.relayRooms.find((r) => r.room.name === parts[2].replace(/^#/, ""));

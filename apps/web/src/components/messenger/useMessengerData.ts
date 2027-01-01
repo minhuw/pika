@@ -1,5 +1,5 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { ApiError, type CloudBotRecord, type PikaApi, useApi } from "../../lib/api";
 import {
 	hasCloudBotsFeature,
@@ -10,7 +10,7 @@ import {
 	relayRoomKey,
 	useHealth,
 } from "../../lib/relay";
-import type { LogicalProject, OnlineSession, RelayEvent, RelayRoom } from "../../lib/types";
+import type { LogicalProject, OnlineSession, RelayEvent, RelayRoom, RelayRoomMessage } from "../../lib/types";
 import { threadPlace, useMessageDrafts } from "../../nodes/message-drafts";
 import { useSigningOut } from "../Layout";
 import {
@@ -20,6 +20,7 @@ import {
 	isActiveDmThread,
 	isProjectRoomVisible,
 	MAX_ROOM_MESSAGES,
+	mergeRoomMessages,
 	roomBotsOf,
 	threadSelectionKey,
 } from "./helpers";
@@ -179,6 +180,118 @@ export function useMessengerData({
 				? false
 				: RELAY_POLL_MS,
 	});
+	const roomDetailIs404 = roomDetailQuery.error instanceof ApiError && roomDetailQuery.error.status === 404;
+	const newestRoomPage = roomDetailIs404 ? undefined : roomDetailQuery.data;
+	const newestRoomId = newestRoomPage?.room.name === activeRoomName ? newestRoomPage.room.createdAt : undefined;
+	interface RoomHistoryState {
+		room: string;
+		createdAt: string | undefined;
+		messages: RoomRelayMessages;
+		nextBefore?: number;
+		hasMore: boolean;
+		loading: boolean;
+		error: unknown;
+	}
+	type RoomRelayMessages = RelayRoomMessage[];
+	const [roomHistory, setRoomHistory] = useState<RoomHistoryState | null>(null);
+	const loadOlderSeqRef = useRef(0);
+	const loadOlderInFlightRef = useRef<number | null>(null);
+	const activeRoomRef = useRef(activeRoomName);
+	activeRoomRef.current = activeRoomName;
+	const newestRoomIdRef = useRef(newestRoomId);
+	newestRoomIdRef.current = newestRoomId;
+	const newestMessagesRef = useRef<RoomRelayMessages>(newestRoomPage?.messages ?? []);
+	newestMessagesRef.current = newestRoomPage?.messages ?? [];
+	const historyIsStale =
+		roomHistory !== null &&
+		(!newestRoomPage ||
+			roomHistory.room !== activeRoomName ||
+			roomHistory.createdAt !== newestRoomPage.room.createdAt ||
+			(newestRoomPage.messages.length > 0 &&
+				roomHistory.messages.length > 0 &&
+				newestRoomPage.messages[0]!.seq > roomHistory.messages[roomHistory.messages.length - 1]!.seq + 1) ||
+			(newestRoomPage.messages.length === 0 && roomHistory.messages.length > 0));
+	useLayoutEffect(() => {
+		if (!historyIsStale) return;
+		loadOlderSeqRef.current += 1;
+		loadOlderInFlightRef.current = null;
+		setRoomHistory(null);
+	}, [historyIsStale]);
+	useLayoutEffect(() => {
+		if (!newestRoomPage || historyIsStale) return;
+		const incoming = newestRoomPage.messages;
+		setRoomHistory((current) => {
+			if (!current || current.room !== activeRoomName || current.createdAt !== newestRoomPage.room.createdAt) return current;
+			if (incoming.length === 0) return current;
+			const stateMin = current.messages[0]?.seq ?? Number.POSITIVE_INFINITY;
+			const stateMax = current.messages[current.messages.length - 1]?.seq ?? Number.NEGATIVE_INFINITY;
+			if (incoming[0]!.seq >= stateMin && incoming[incoming.length - 1]!.seq <= stateMax) return current;
+			return { ...current, messages: mergeRoomMessages(current.messages, incoming) };
+		});
+	}, [activeRoomName, newestRoomPage, historyIsStale]);
+	const joinedHistory = historyIsStale ? null : roomHistory;
+	const roomPageMessages = useMemo(
+		() => mergeRoomMessages(joinedHistory?.messages ?? [], newestRoomPage?.messages ?? []),
+		[joinedHistory?.messages, newestRoomPage?.messages],
+	);
+	const hasOlderRoom = joinedHistory ? joinedHistory.hasMore : Boolean(newestRoomPage?.hasMore);
+	const nextBeforeCursor = joinedHistory ? joinedHistory.nextBefore : newestRoomPage?.nextBefore;
+	const nextBeforeCursorRef = useRef<number | undefined>(nextBeforeCursor);
+	nextBeforeCursorRef.current = nextBeforeCursor;
+	const loadingOlderRoom = Boolean(joinedHistory?.loading);
+	const olderRoomError = joinedHistory?.error ?? null;
+	const loadOlderRoom = useCallback(async () => {
+		const room = activeRoomName;
+		const createdAt = newestRoomId;
+		const cursor = nextBeforeCursor;
+		if (!room || !hasOlderRoom || cursor === undefined || loadOlderInFlightRef.current !== null) return;
+		const token = ++loadOlderSeqRef.current;
+		loadOlderInFlightRef.current = token;
+		const initialMessages = newestMessagesRef.current;
+		setRoomHistory((current) => {
+			if (current && current.room === room && current.createdAt === createdAt && current.nextBefore === cursor) {
+				return { ...current, loading: true, error: null };
+			}
+			return { room, createdAt, messages: initialMessages, nextBefore: cursor, hasMore: true, loading: true, error: null };
+		});
+		try {
+			const page = await api.relayRoom(room, MAX_ROOM_MESSAGES, undefined, cursor);
+			if (
+				loadOlderSeqRef.current !== token ||
+				activeRoomRef.current !== room ||
+				newestRoomIdRef.current !== createdAt ||
+				nextBeforeCursorRef.current !== cursor
+			) {
+				return;
+			}
+			setRoomHistory((current) => {
+				if (!current || current.room !== room || current.createdAt !== createdAt || current.nextBefore !== cursor) return current;
+				return {
+					...current,
+					messages: mergeRoomMessages(current.messages, page.messages),
+					nextBefore: page.nextBefore,
+					hasMore: Boolean(page.hasMore),
+					loading: false,
+				};
+			});
+		} catch (error) {
+			if (
+				loadOlderSeqRef.current !== token ||
+				activeRoomRef.current !== room ||
+				newestRoomIdRef.current !== createdAt ||
+				nextBeforeCursorRef.current !== cursor
+			) {
+				return;
+			}
+			setRoomHistory((current) =>
+				current && current.room === room && current.createdAt === createdAt && current.nextBefore === cursor
+					? { ...current, loading: false, error }
+					: current,
+			);
+		} finally {
+			if (loadOlderInFlightRef.current === token) loadOlderInFlightRef.current = null;
+		}
+	}, [activeRoomName, api, hasOlderRoom, newestRoomId, nextBeforeCursor]);
 
 	const resolvedKey = threadSelectionKey(resolvedSelection);
 	const resolvedKeyRef = useRef(resolvedKey);
@@ -187,9 +300,9 @@ export function useMessengerData({
 	}, [resolvedKey]);
 
 	const activeRoom: RelayRoom | undefined = useMemo(() => {
-		if (resolvedSelection?.kind !== "room") return undefined;
+		if (resolvedSelection?.kind !== "room" || roomDetailIs404) return undefined;
 		return roomDetailQuery.data?.room ?? rooms.find((r) => r.name === resolvedSelection.room);
-	}, [resolvedSelection, roomDetailQuery.data, rooms]);
+	}, [resolvedSelection, roomDetailIs404, roomDetailQuery.data, rooms]);
 
 	const activeDm: DmThread | undefined = useMemo(() => {
 		if (resolvedSelection?.kind !== "dm") return undefined;
@@ -197,8 +310,8 @@ export function useMessengerData({
 	}, [resolvedSelection, threads]);
 
 	const messages = useMemo(
-		() => buildChatMessages({ selection: resolvedSelection, roomMessages: roomDetailQuery.data?.messages, events }),
-		[resolvedSelection, roomDetailQuery.data, events],
+		() => buildChatMessages({ selection: resolvedSelection, roomMessages: roomPageMessages, events }),
+		[resolvedSelection, roomPageMessages, events],
 	);
 	const messagesById = useMemo(() => new Map(messages.map((m) => [m.id, m])), [messages]);
 	const roomBots = useMemo(() => roomBotsOf(messages, bots), [messages, bots]);
@@ -238,6 +351,9 @@ export function useMessengerData({
 			onCloseDeleteDialog();
 		}
 		queryClient.removeQueries({ queryKey: relayRoomKey(roomName) });
+		loadOlderSeqRef.current += 1;
+		loadOlderInFlightRef.current = null;
+		setRoomHistory((current) => (current?.room === roomName ? null : current));
 		// The room's memory went with it.
 		for (const key of ["memory-notes", "memory-scopes"]) {
 			void queryClient.invalidateQueries({ queryKey: [key] });
@@ -258,9 +374,14 @@ export function useMessengerData({
 	};
 
 	const roomsError = roomsQuery.isError && !isRelayDisabled(roomsQuery.error) ? roomsQuery.error : null;
-	const roomDetailIs404 = roomDetailQuery.error instanceof ApiError && roomDetailQuery.error.status === 404;
 	const roomLoadError =
-		resolvedSelection?.kind === "room" && roomDetailQuery.isError && !isRelayDisabled(roomDetailQuery.error) ? roomDetailQuery.error : null;
+		resolvedSelection?.kind === "room"
+			? olderRoomError && !isRelayDisabled(olderRoomError)
+				? olderRoomError
+				: roomDetailQuery.isError && !roomDetailIs404 && !isRelayDisabled(roomDetailQuery.error)
+					? roomDetailQuery.error
+					: null
+			: null;
 	const dmLoadError =
 		resolvedSelection?.kind === "dm" &&
 		dmSessionQuery.isError &&
@@ -281,6 +402,10 @@ export function useMessengerData({
 		roomsQuery,
 		dmSessionQuery,
 		roomDetailQuery,
+		loadOlderRoom,
+		hasOlderRoom,
+		loadingOlderRoom,
+		olderRoomError,
 		rooms,
 		bots,
 		roomBots,

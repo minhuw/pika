@@ -292,6 +292,13 @@ export function filterThreads(
 	});
 }
 
+/** Merges room pages by `seq`, the newest page winning a repeated seq, oldest first. */
+export function mergeRoomMessages(...pages: readonly (readonly RelayRoomMessage[])[]): RelayRoomMessage[] {
+	const bySeq = new Map<number, RelayRoomMessage>();
+	for (const page of pages) for (const message of page) bySeq.set(message.seq, message);
+	return [...bySeq.values()].sort((a, b) => a.seq - b.seq);
+}
+
 export function buildChatMessages({
 	selection,
 	roomMessages,

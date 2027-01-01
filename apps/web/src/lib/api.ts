@@ -1036,8 +1036,8 @@ export class PikaApi {
 		});
 	}
 
-	relayRoom(name: string, limit?: number, after?: number): Promise<RelayRoomDetail> {
-		return this.request(`relay/rooms/${encodeURIComponent(name.replace(/^#/, ""))}`, { limit, after });
+	relayRoom(name: string, limit?: number, after?: number, before?: number): Promise<RelayRoomDetail> {
+		return this.request(`relay/rooms/${encodeURIComponent(name.replace(/^#/, ""))}`, { limit, after, before });
 	}
 
 	relayRoomBoards(name: string): Promise<RelayRoomBoards> {
