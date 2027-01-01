@@ -14,6 +14,8 @@ import { check, checkEqual, log, waitFor } from "./util.ts";
 
 /** The scripted chain ends itself after nine messages. */
 const CHAIN_HOPS = 9;
+/** What the server counts for a message of a local session without a cloud turn, whatever `hops` the client sends. */
+const LOCAL_HOPS = 1;
 const QUESTION = "What is the build status?";
 const ANSWER = "The build is green.";
 const LATE = "Here is a late note.";
@@ -270,14 +272,15 @@ export async function checkRelay(browser: Ui, t: RelayTargets): Promise<void> {
 		);
 		log(`relay v2: A (${sidA}) and B (${sidB}) online via session.upsert`);
 
-		// 4. 1:1 send from A -> B, ack from B, reply from B -> A.
+		// 4. 1:1 send from A -> B, ack from B, reply from B -> A. The server counts hops itself (RELAY.md): a local session
+		// without a cloud turn is always 1, whether the client claims fewer or more.
 		const sendAndReceive = async (
 			sender: RelayV2Conn,
 			fromSessionId: string,
 			receiver: RelayV2Conn,
 			toSessionId: string,
 			text: string,
-			hops: number,
+			claimedHops: number,
 			replyTo?: string,
 		): Promise<string> => {
 			const clientId = randomUUID();
@@ -289,7 +292,7 @@ export async function checkRelay(browser: Ui, t: RelayTargets): Promise<void> {
 				fromSessionId,
 				to: toSessionId,
 				text,
-				hops,
+				hops: claimedHops,
 				...(replyTo ? { replyTo } : {}),
 			});
 			const sentFrame = await sender.waitFrame(
@@ -307,17 +310,17 @@ export async function checkRelay(browser: Ui, t: RelayTargets): Promise<void> {
 				rIdx,
 			);
 			checkEqual(recv.text, text, `received text for ${msgId}`);
-			checkEqual(recv.hops, hops, `received hops for ${msgId}`);
+			checkEqual(recv.hops, LOCAL_HOPS, `received hops for ${msgId}, sent with hops ${claimedHops}`);
 			if (replyTo) checkEqual(recv.replyTo, replyTo, `received replyTo for ${msgId}`);
 			receiver.send({ type: "ack", sessionId: toSessionId, messageId: msgId, id: msgId });
 			return msgId;
 		};
 
-		const askId = await sendAndReceive(connA, sidA, connB, sidB, QUESTION, 1);
+		const askId = await sendAndReceive(connA, sidA, connB, sidB, QUESTION, 0);
 		const answerId = await sendAndReceive(connB, sidB, connA, sidA, ANSWER, 2, askId);
-		log(`relay v2: 1:1 exchange verified (${askId} hops=1 -> ${answerId} hops=2)`);
+		log(`relay v2: 1:1 exchange verified (${askId} claimed hops 0, ${answerId} claimed hops 2, both counted as ${LOCAL_HOPS})`);
 
-		// 5. Bounded 9-hop chain preserves informational hop counts without a server chain limit.
+		// 5. A 9-message reply chain with rising claimed hops: every message arrives and counts as 1, so no chain limit applies.
 		let lastChainId = "";
 		for (let hop = 1; hop <= CHAIN_HOPS; hop++) {
 			const aToB = hop % 2 === 1;
@@ -336,13 +339,13 @@ export async function checkRelay(browser: Ui, t: RelayTargets): Promise<void> {
 			chainEvents.map((ev) => ({ text: ev.text, hops: ev.hops, status: ev.status, from: ev.from.sessionId })),
 			Array.from({ length: CHAIN_HOPS }, (_, i) => ({
 				text: chainText(i + 1),
-				hops: i + 1,
+				hops: LOCAL_HOPS,
 				status: "delivered",
 				from: i % 2 === 0 ? sidA : sidB,
 			})),
 			"the 9-hop chain events",
 		);
-		log(`relay v2: ${CHAIN_HOPS}-hop chain delivered with informational hop counts intact`);
+		log(`relay v2: ${CHAIN_HOPS}-hop chain delivered; claimed hops 1 to ${CHAIN_HOPS} all counted as ${LOCAL_HOPS}`);
 
 		// 6. `session.remove` takes B offline; a message to it queues and expires after `ttlSeconds`; re-upsert does not redeliver expired message.
 		const remIdx = connB.frames.length;

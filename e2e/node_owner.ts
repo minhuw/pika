@@ -227,19 +227,20 @@ export async function checkNodeAndOwnerAuth(targets: NodeOwnerTargets): Promise<
 	check(clientsList?.items.some((c) => c.id === c1.id), "cookie GET /api/v1/auth/clients lists minted client");
 	check(!JSON.stringify(clientsList).includes(c1.token), "GET /api/v1/auth/clients never leaks raw pko_ token");
 
-	// 2. 403 non-escalation on cookie-only management endpoints & cross-token isolation (`pko_` & `pkn_`).
-	for (const [method, path, body] of [
-		["GET", "nodes", undefined],
-		["POST", "nodes/join-tickets", "{}"],
-		["GET", "auth/clients", undefined],
-		["DELETE", `auth/clients/${c1.id}`, undefined],
-		["GET", "auth/sessions", undefined],
+	// 2. Node management takes `pko_` like the cookie (SPEC.md, two-token boundary); account and credential management stays
+	// cookie-only, and `pko_` & `pkn_` do not work in each other's place.
+	for (const [method, path, want] of [
+		["GET", "nodes", 200],
+		["POST", "nodes/join-tickets", 201],
+		["GET", "auth/clients", 403],
+		["DELETE", `auth/clients/${c1.id}`, 403],
+		["GET", "auth/sessions", 403],
 	] as const) {
 		const r = await bearer1.raw(path, {
 			method,
-			...(body ? { headers: { "content-type": "application/json" }, body } : {}),
+			...(method === "POST" ? { headers: { "content-type": "application/json" }, body: "{}" } : {}),
 		});
-		checkEqual(r.status, 403, `Bearer pko_ ${method} /api/v1/${path} returns 403`);
+		checkEqual(r.status, want, `Bearer pko_ ${method} /api/v1/${path} returns ${want}`);
 	}
 	const pkoAuthorize = await fetch(
 		`${url}/auth/client/authorize?response_type=code&code_challenge=abc&code_challenge_method=S256&redirect_uri=http://127.0.0.1:4321/callback&state=s&client_name=x`,
@@ -264,6 +265,11 @@ export async function checkNodeAndOwnerAuth(targets: NodeOwnerTargets): Promise<
 	// RFC-004/006 boundary: `Bearer pkn_` is strictly rejected with 403 on all owner `/api/v1/*` routes.
 	const pknApi = ReadApi.withBearer(url, nodeCredential);
 	checkEqual((await pknApi.raw("nodes")).status, 403, "Bearer pkn_ rejected with 403 on GET /api/v1/nodes");
+	checkEqual(
+		(await pknApi.raw("nodes/join-tickets", { method: "POST", headers: { "content-type": "application/json" }, body: "{}" })).status,
+		403,
+		"Bearer pkn_ rejected with 403 on POST /api/v1/nodes/join-tickets",
+	);
 	checkEqual((await pknApi.raw("telemetry")).status, 403, "Bearer pkn_ rejected with 403 on GET /api/v1/telemetry");
 
 	// Owner telemetry endpoint returns 200 with Server-Timing & X-Pika-Req-Id headers.
