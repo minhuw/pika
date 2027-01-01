@@ -90,6 +90,7 @@ const SECRET_PATTERNS: readonly [RegExp, string][] = [
 	[/\b([a-z][a-z0-9+.-]*:\/\/)[^\s/@]+@/gi, "$1[redacted]@"],
 	[/\bpkn_[A-Za-z0-9_-]+/g, "[redacted]"],
 	[/\bpko_[A-Za-z0-9_-]+/g, "[redacted]"],
+	[/\bpkp_[A-Za-z0-9_-]+/g, "[redacted]"],
 	[/\bBearer\s+[A-Za-z0-9._~+/=-]+/gi, "Bearer [redacted]"],
 	[/\b(?:sk|pk|ghp|gho|ghs|ghu|github_pat|xox[baprs])[-_][A-Za-z0-9_-]{6,}\b/g, "[redacted]"],
 	[/\bAKIA[0-9A-Z]{16}\b/g, "[redacted]"],

@@ -283,9 +283,9 @@ pub enum RouteMatch {
     UiFallback,
 }
 
-fn build_router() -> matchit::Router<RouteId> {
-    let mut r = matchit::Router::new();
-    let entries: &[(&str, RouteId)] = &[
+/// Every pattern of the canonical route table, for the router and the tests that walk all routes.
+pub fn route_entries() -> &'static [(&'static str, RouteId)] {
+    &[
         // Internal & health
         ("/__internal/tail-ingest", RouteId::InternalTailIngest),
         (
@@ -679,9 +679,12 @@ fn build_router() -> matchit::Router<RouteId> {
         ),
         ("/api/v1/workspace/projects", RouteId::OwnerDeckProjects),
         ("/api/v1/workspace/projects/*key", RouteId::OwnerDeckProject),
-    ];
+    ]
+}
 
-    for (pattern, id) in entries {
+fn build_router() -> matchit::Router<RouteId> {
+    let mut r = matchit::Router::new();
+    for (pattern, id) in route_entries() {
         r.insert(*pattern, *id)
             .unwrap_or_else(|e| panic!("failed to insert route {pattern:?}: {e}"));
     }

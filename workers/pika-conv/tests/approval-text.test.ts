@@ -23,6 +23,7 @@ const SECRETS: Record<string, string> = {
 	jwt: `${"ey"}JhbGciOiJIUzI1.${"ey"}JzdWIiOiIxMjM0.c2lnbmF0dXJl`,
 	hex: "0123456789abcdef".repeat(4),
 	opaque: "aB3dE6gH9kLmN0pQrS7tUvWx".repeat(2),
+	phone: `${"pk"}p_${"aB3dE6gH9k".repeat(4)}XyZ9876`,
 };
 
 describe("describeApproval", () => {

@@ -22,6 +22,8 @@ sql_table_row! {
         pub created_at: i64,
         pub last_seen_at: Option<i64>,
         pub last_ip: Option<String>,
+        /// `NULL` for a full owner token, `'phone'` for a phone token.
+        pub scope: Option<String>
     }
 }
 

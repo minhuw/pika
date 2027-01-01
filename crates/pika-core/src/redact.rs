@@ -142,6 +142,12 @@ const PIKA_TOKEN_RULES: &[TokenRule] = &[
         pattern: r"pko_[A-Za-z0-9_-]{43}",
         markers: &["pko_"],
     },
+    // phone tokens (`owner_tokens.scope = 'phone'`): pkp_ and 32 random bytes in unpadded base64url
+    TokenRule {
+        kind: "API_KEY",
+        pattern: r"pkp_[A-Za-z0-9_-]{43}",
+        markers: &["pkp_"],
+    },
     // join tickets (`join_tickets`): pkt_<secret> with optional .<sha256_hex(adminSpki)>
     TokenRule {
         kind: "API_KEY",
@@ -159,7 +165,7 @@ fn pika_cut_guard(all: &str, value: &str) -> bool {
 pub static PIKA_RULES: LazyLock<RuleSet> = LazyLock::new(|| {
     RuleSet::with_extra_token_rules(
         PIKA_TOKEN_RULES,
-        &["pika_", "pkn_", "pko_", "pkt_"],
+        &["pika_", "pkn_", "pko_", "pkp_", "pkt_"],
         Some(pika_cut_guard),
     )
 });
@@ -1625,6 +1631,54 @@ mod tests {
         s_cut.maybe_cut_text(&mut is_cut, true);
         s_cut.finish();
         assert_eq!(is_cut, "prefix [REDACTED:API_KEY]");
+    }
+
+    #[test]
+    fn pkp_phone_tokens_full_cut_echo_and_negatives() {
+        const { assert!(RULES_VERSION == 21) };
+
+        let token = format!("pkp_{}", "AbCdEf0123_-".repeat(3) + "XyZ9876");
+        assert_eq!(token.len(), 47);
+
+        let input = format!("Authorization: Bearer {token} done");
+        let scrubbed = scrub_text(&input);
+        assert!(!scrubbed.contains(&token));
+        assert!(scrubbed.contains("[REDACTED:API_KEY]"));
+
+        let mut json_val =
+            serde_json::json!({ "header": format!("Bearer {token}"), "note": "ok" });
+        let mut echo_text = format!("seen {token} earlier");
+        let mut scope = PikaScope::new();
+        scope.content(&mut json_val);
+        scope.text(&mut echo_text);
+        scope.finish();
+        assert!(!json_val.to_string().contains(&token));
+        assert_eq!(echo_text, "seen [REDACTED:API_KEY] earlier");
+
+        let short = format!("pkp_{}", "A".repeat(42));
+        let long = format!("pkp_{}", "A".repeat(44));
+        let prefixed = format!("my_{token}");
+        let suffixed = format!("{token}_extra");
+        let bad_char = format!("pkp_{}+{}", "A".repeat(20), "B".repeat(22));
+        for unchanged in ["pkp_foo", &short, &long, &prefixed, &suffixed, &bad_char] {
+            assert_eq!(scrub_text(unchanged), unchanged, "should not match {unchanged}");
+        }
+
+        assert_eq!(
+            scrub_cut_text("token is pkp_AbCd0123"),
+            "token is [REDACTED:API_KEY]"
+        );
+        assert_eq!(scrub_cut_text("token is pkp_foo"), "token is pkp_foo");
+        assert_eq!(
+            scrub_cut_text("token is my_pkp_AbCd0123"),
+            "token is my_pkp_AbCd0123"
+        );
+
+        let mut cut_str = "prefix pkp_AbCd012345".to_owned();
+        let mut cut_scope = PikaScope::new();
+        cut_scope.cut_text(&mut cut_str, 18);
+        cut_scope.finish();
+        assert_eq!(cut_str, "prefix [REDACTED:API_KEY]");
     }
 
     #[test]

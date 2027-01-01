@@ -1978,6 +1978,7 @@ describe("diagnostics (RFC-006 §3.3)", () => {
 		const sampleSecrets = [
 			`node token ${VALID_CREDENTIAL}`,
 			`owner token pko_${"C".repeat(43)}`,
+			`phone token pkp_${"E".repeat(43)}`,
 			`join ticket ${VALID_SECRET}.${"a".repeat(64)}`,
 			"Authorization: Bearer superSecretJwt.Token_Value-123",
 			"openai sk-proj1234567890abcdef",
@@ -1991,6 +1992,7 @@ describe("diagnostics (RFC-006 §3.3)", () => {
 		const scrubbed = redactSecrets(sampleSecrets.join("\n"));
 		expect(scrubbed).not.toContain(VALID_CREDENTIAL);
 		expect(scrubbed).not.toContain("pko_");
+		expect(scrubbed).not.toContain("pkp_");
 		expect(scrubbed).not.toContain("pkt_");
 		expect(scrubbed).not.toContain("superSecretJwt");
 		expect(scrubbed).not.toContain("sk-proj1234567890abcdef");
@@ -2048,6 +2050,7 @@ describe("diagnostics (RFC-006 §3.3)", () => {
 			expect(combined).toContain("[REDACTED]");
 			expect(combined).not.toContain("pkn_");
 			expect(combined).not.toContain("pko_");
+			expect(combined).not.toContain("pkp_");
 			expect(combined).not.toContain("pkt_");
 			expect(combined).not.toContain("sk-secretkey");
 			expect(combined).not.toContain("secretTok");

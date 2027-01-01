@@ -25,6 +25,7 @@ const REDACT_RULES: ReadonlyArray<readonly [RegExp, string]> = [
 	[/\bpkt_[A-Za-z0-9_-]+(?:\.[0-9a-fA-F]{64})?/g, "[REDACTED]"],
 	[/\bpkn_[A-Za-z0-9_-]+/g, "[REDACTED]"],
 	[/\bpko_[A-Za-z0-9_-]+/g, "[REDACTED]"],
+	[/\bpkp_[A-Za-z0-9_-]+/g, "[REDACTED]"],
 	[/\bBearer\s+[A-Za-z0-9._~+/=-]+/gi, "Bearer [REDACTED]"],
 	[/\bsk-ant-[A-Za-z0-9_-]{12,}/g, "[REDACTED]"],
 	[/\bsk-[A-Za-z0-9_-]{12,}/g, "[REDACTED]"],

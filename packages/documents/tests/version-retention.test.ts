@@ -154,9 +154,11 @@ describe("version summaries", () => {
 		const long = cleanVersionSummary("x".repeat(500))!;
 		expect(long.length).toBe(VERSION_SUMMARY_CHARS);
 		expect(long.endsWith("…")).toBe(true);
-		const secrets = cleanVersionSummary("Use Bearer abc.def-123 and pkn_abcdefghijklmnop and sk-1234567890abcdef");
+		const secrets = cleanVersionSummary("Use Bearer abc.def-123 and pkn_abcdefghijklmnop and pko_abcdefghijklmnop and pkp_abcdefghijklmnop and sk-1234567890abcdef");
 		expect(secrets).not.toContain("abc.def-123");
 		expect(secrets).not.toContain("pkn_abcdefghijklmnop");
+		expect(secrets).not.toContain("pko_abcdefghijklmnop");
+		expect(secrets).not.toContain("pkp_abcdefghijklmnop");
 		expect(secrets).not.toContain("sk-1234567890abcdef");
 		expect(secrets).toContain("Bearer [redacted]");
 		const assignments = cleanVersionSummary("DB_PASSWORD=supersecret, api_key: abc123, Authorization: Bearer tok.en and postgres://user:urlpass@db.example.com/app");

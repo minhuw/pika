@@ -63,6 +63,8 @@ pub const SETTING_MIGRATION_CLOUD_SEAL_BARRIER_EXPIRY: &str =
 /// Set once `waits`, `cloud_agent_inbox`, and `bot_schedule_claims` have `last_attempt_at`.
 pub const SETTING_MIGRATION_DELIVERY_LAST_ATTEMPT_AT: &str =
     "migration:delivery_last_attempt_at";
+/// Set once `owner_tokens.scope` exists (`NULL` is a full token, `'phone'` a phone token).
+pub const SETTING_OWNER_TOKENS_SCOPE_ADDED: &str = "migration:owner_tokens_scope";
 
 /// Index and trigger of `streams.seal_due_ms`, the time from which maintenance seals the tail of a
 /// stream; `NULL` means at once. A build that does not know the column leaves it as it is when it
@@ -411,6 +413,20 @@ pub fn init_schema(tx: &mut dyn MetaTx) -> Result<()> {
         "CREATE INDEX IF NOT EXISTS sessions_project_id \
          ON sessions(project_id, last_at, id) WHERE project_id IS NOT NULL;",
     )?;
+
+    // Additive `owner_tokens.scope` column for phone tokens: existing rows stay NULL (full token).
+    if get_u64_setting(tx, SETTING_OWNER_TOKENS_SCOPE_ADDED)?.is_none() {
+        let owner_tokens_ddl: String = tx
+            .query_scalar(
+                "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'owner_tokens'",
+                &[],
+            )?
+            .unwrap_or_default();
+        if !owner_tokens_ddl.is_empty() && !ddl_has_column(&owner_tokens_ddl, "scope") {
+            tx.execute_batch("ALTER TABLE owner_tokens ADD COLUMN scope TEXT;")?;
+        }
+        set_u64_setting(tx, SETTING_OWNER_TOKENS_SCOPE_ADDED, 1)?;
+    }
 
     Ok(())
 }

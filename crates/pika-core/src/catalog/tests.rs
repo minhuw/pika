@@ -503,11 +503,13 @@ fn catalog_crud_roundtrips() {
             created_at: 100,
             last_seen_at: None,
             last_ip: None,
+            scope: None,
         };
         insert_owner_token(tx, &tok)?;
         touch_owner_token(tx, "tok1", 200, Some("127.0.0.1"))?;
         let got_tok = get_owner_token_by_hash(tx, "abc")?.unwrap();
         assert_eq!(got_tok.last_seen_at, Some(200));
+        assert_eq!(got_tok.scope, None);
 
         let nc = NodeChannelRow {
             channel: "ch1".into(),
@@ -1683,6 +1685,53 @@ fn cloud_agent_event_fallback_promotes_pending_binding_and_blocks_cross_node_spo
         assert_eq!(by_adm.row.conversation_id.as_deref(), Some("cc_fb_2"));
         assert!(get_pending_cloud_agent_turn_binding(tx, "node_good", "pending:op_spawn_2")?.is_none());
         assert!(get_cloud_agent_turn_binding(tx, "node_good", "sess_promoted_adm", 1)?.is_some());
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
+fn owner_token_scope_upgrades_an_old_table() {
+    let meta = RusqliteMeta::in_memory().unwrap();
+
+    // An `owner_tokens` table from before the `scope` column, with one existing full token.
+    meta.tx(|tx| {
+        tx.execute_batch(
+            "CREATE TABLE owner_tokens (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                token_hash TEXT NOT NULL UNIQUE,
+                created_at INTEGER NOT NULL,
+                last_seen_at INTEGER,
+                last_ip TEXT
+            ) WITHOUT ROWID;
+            INSERT INTO owner_tokens (id, name, token_hash, created_at)
+                VALUES ('tok_old', 'desktop', 'hash_old', 100);",
+        )?;
+        Ok(())
+    })
+    .unwrap();
+
+    // Upgrade twice: the guarded migration runs once and keeps the old row as a full token.
+    meta.tx(|tx| init_schema(tx)).unwrap();
+    meta.tx(|tx| init_schema(tx)).unwrap();
+
+    meta.read(|r| {
+        assert_eq!(
+            get_u64_setting(r, SETTING_OWNER_TOKENS_SCOPE_ADDED)?,
+            Some(1),
+            "the guarded additive migration must record its setting"
+        );
+        let ddl: String = r
+            .query_scalar(
+                "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'owner_tokens'",
+                &[],
+            )?
+            .expect("owner_tokens table must exist");
+        assert!(ddl.contains("scope TEXT"), "owner_tokens must gain scope: {ddl}");
+        let row = get_owner_token_by_hash(r, "hash_old")?.expect("old token row must survive");
+        assert_eq!(row.name, "desktop");
+        assert_eq!(row.scope, None, "an existing token stays a full token");
         Ok(())
     })
     .unwrap();

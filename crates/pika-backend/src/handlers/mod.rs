@@ -20,8 +20,9 @@ use url::form_urlencoded;
 
 use crate::api_error::ApiError;
 use crate::auth::{
-    AuthMode, NodePrincipal, OwnerPrincipal, TurnHttpClient, WorkerConfig, authenticate_node_pkn,
-    authenticate_owner, enforce_owner_token_boundary, is_same_origin_or_public, parse_bearer_token,
+    AuthMode, NodePrincipal, OwnerOperation, OwnerPrincipal, ScopeDecision, TurnHttpClient,
+    WorkerConfig, authenticate_node_pkn, authenticate_owner, authenticate_owner_for,
+    enforce_owner_token_boundary, is_same_origin_or_public, parse_bearer_token,
 };
 use crate::platform::{BundledModelCatalogProvider, IsolateCaps, ModelCatalogProvider};
 use crate::query::QueryParams;
@@ -510,15 +511,29 @@ pub fn preflight_http_request<M: Meta>(
                 );
             }
             let ip = client_ip_from_parts(req.headers, req.peer_ip, worker_cfg);
-            let principal = match authenticate_owner(
+            let op = OwnerOperation {
+                method: req.method,
+                route: Some(matched.id),
+                resolve: None,
+            };
+            let principal = match authenticate_owner_for(
                 meta,
                 worker_cfg,
                 clock,
                 auth_hdr,
                 cookie_hdr,
                 Some(&ip),
+                &op,
             ) {
-                Ok(p) => p,
+                Ok((p, ScopeDecision::Allow)) => p,
+                // The Edge answers resolve before PikaDO does, so `NeedsBody` counts as `Deny` here.
+                Ok((_, ScopeDecision::NeedsBody | ScopeDecision::Deny)) => {
+                    let mut resp = ApiError::new(403, "forbidden").into_http_response();
+                    if matched.id.is_no_store_error() {
+                        resp = resp.with_no_store();
+                    }
+                    return PreflightOutcome::ShortCircuit(resp);
+                }
                 Err(e) => {
                     let mut resp = map_auth_err(e);
                     if matched.id.is_no_store_error() {

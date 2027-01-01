@@ -18,8 +18,10 @@ use url::{Host, Url};
 
 use crate::client_addr::{VisitorSource, limiter_key, parse_addr};
 use crate::platform::MAX_BATCH_RAW_BYTES;
+use crate::route_table::RouteId;
 
 pub const OWNER_TOKEN_PREFIX: &str = "pko_";
+pub const PHONE_TOKEN_PREFIX: &str = "pkp_";
 pub const NODE_TOKEN_PREFIX: &str = "pkn_";
 pub const JOIN_TICKET_PREFIX: &str = "pkt_";
 pub const SESSION_COOKIE_NAME: &str = "pika_session";
@@ -274,12 +276,18 @@ impl Default for WorkerConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TokenScope {
+    Full,
+    Phone,
+}
+
 #[derive(Debug, Clone)]
 pub enum OwnerPrincipal {
     Cookie { session_hash: String },
     Proxy,
     None,
-    OwnerToken { id: String, name: String, token_hash: String },
+    OwnerToken { id: String, name: String, token_hash: String, scope: TokenScope },
 }
 
 impl OwnerPrincipal {
@@ -583,14 +591,22 @@ pub fn parse_bearer_token(auth_header: Option<&str>) -> Option<&str> {
     }
 }
 
-pub fn is_valid_owner_token_format(token: &str) -> bool {
-    let Some(suffix) = token.strip_prefix(OWNER_TOKEN_PREFIX) else {
+fn has_owner_token_format(token: &str, prefix: &str) -> bool {
+    let Some(suffix) = token.strip_prefix(prefix) else {
         return false;
     };
     suffix.len() == 43
         && suffix
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+pub fn is_valid_owner_token_format(token: &str) -> bool {
+    has_owner_token_format(token, OWNER_TOKEN_PREFIX)
+}
+
+pub fn is_valid_phone_token_format(token: &str) -> bool {
+    has_owner_token_format(token, PHONE_TOKEN_PREFIX)
 }
 
 pub fn generate_owner_token(id_gen: &dyn IdGen) -> String {
@@ -771,43 +787,59 @@ pub fn check_api_v1_csrf(
     Ok(())
 }
 
-pub fn authenticate_owner<M: Meta>(
+fn resolve_owner_token<M: Meta>(
+    meta: &M,
+    clock: &dyn Clock,
+    bearer: &str,
+    client_ip: Option<&str>,
+) -> Result<(OwnerPrincipal, TokenScope), AuthError> {
+    let (phone_prefix, valid_format) = if bearer.starts_with(OWNER_TOKEN_PREFIX) {
+        (false, is_valid_owner_token_format(bearer))
+    } else if bearer.starts_with(PHONE_TOKEN_PREFIX) {
+        (true, is_valid_phone_token_format(bearer))
+    } else {
+        return Err(AuthError::new(401, "unauthorized"));
+    };
+    if !valid_format {
+        return Err(AuthError::new(401, "unauthorized"));
+    }
+    let hash = sha256_hex(bearer.as_bytes());
+    let now = clock.now_ms();
+    let row = meta
+        .read(|tx| get_owner_token_by_hash(tx, &hash))
+        .map_err(|_| AuthError::new(500, "internal_error"))?;
+    let Some(row) = row else {
+        return Err(AuthError::new(401, "unauthorized"));
+    };
+    let scope = match (phone_prefix, row.scope.as_deref()) {
+        (false, None) => TokenScope::Full,
+        (true, Some("phone")) => TokenScope::Phone,
+        _ => return Err(AuthError::new(401, "unauthorized")),
+    };
+    let ip_changed = client_ip.is_some() && row.last_ip.as_deref() != client_ip;
+    let stale = row
+        .last_seen_at
+        .is_none_or(|prev| now.saturating_sub(prev) >= AUTH_LAST_SEEN_REFRESH_MS);
+    if stale || ip_changed {
+        let _ = meta.tx(|tx| touch_owner_token(tx, &row.id, now, client_ip));
+    }
+    Ok((
+        OwnerPrincipal::OwnerToken {
+            id: row.id,
+            name: row.name,
+            token_hash: hash,
+            scope,
+        },
+        scope,
+    ))
+}
+
+fn authenticate_owner_session<M: Meta>(
     meta: &M,
     cfg: &WorkerConfig,
     clock: &dyn Clock,
-    auth_header: Option<&str>,
     cookie_header: Option<&str>,
-    client_ip: Option<&str>,
 ) -> Result<OwnerPrincipal, AuthError> {
-    if let Some(bearer) = parse_bearer_token(auth_header) {
-        if bearer.starts_with(OWNER_TOKEN_PREFIX) {
-            if !is_valid_owner_token_format(bearer) {
-                return Err(AuthError::new(401, "unauthorized"));
-            }
-            let hash = sha256_hex(bearer.as_bytes());
-            let now = clock.now_ms();
-            let row = meta
-                .read(|tx| get_owner_token_by_hash(tx, &hash))
-                .map_err(|_| AuthError::new(500, "internal_error"))?;
-            let Some(row) = row else {
-                return Err(AuthError::new(401, "unauthorized"));
-            };
-            let ip_changed = client_ip.is_some() && row.last_ip.as_deref() != client_ip;
-            let stale = row
-                .last_seen_at
-                .is_none_or(|prev| now.saturating_sub(prev) >= AUTH_LAST_SEEN_REFRESH_MS);
-            if stale || ip_changed {
-                let _ = meta.tx(|tx| touch_owner_token(tx, &row.id, now, client_ip));
-            }
-            return Ok(OwnerPrincipal::OwnerToken {
-                id: row.id,
-                name: row.name,
-                token_hash: hash,
-            });
-        }
-        return Err(AuthError::new(401, "unauthorized"));
-    }
-
     match cfg.auth_mode {
         AuthMode::Proxy => Ok(OwnerPrincipal::Proxy),
         AuthMode::None => Ok(OwnerPrincipal::None),
@@ -847,6 +879,76 @@ pub fn authenticate_owner<M: Meta>(
                 });
             }
             Ok(OwnerPrincipal::Cookie { session_hash: hash })
+        }
+    }
+}
+
+pub fn authenticate_owner_for<M: Meta>(
+    meta: &M,
+    cfg: &WorkerConfig,
+    clock: &dyn Clock,
+    auth_header: Option<&str>,
+    cookie_header: Option<&str>,
+    client_ip: Option<&str>,
+    op: &OwnerOperation<'_>,
+) -> Result<(OwnerPrincipal, ScopeDecision), AuthError> {
+    if let Some(bearer) = parse_bearer_token(auth_header) {
+        let (principal, scope) = resolve_owner_token(meta, clock, bearer, client_ip)?;
+        let decision = check_token_scope(scope, op);
+        if decision == ScopeDecision::Deny {
+            return Err(AuthError::new(403, "forbidden"));
+        }
+        return Ok((principal, decision));
+    }
+    let principal = authenticate_owner_session(meta, cfg, clock, cookie_header)?;
+    Ok((principal, ScopeDecision::Allow))
+}
+
+pub fn authenticate_owner<M: Meta>(
+    meta: &M,
+    cfg: &WorkerConfig,
+    clock: &dyn Clock,
+    auth_header: Option<&str>,
+    cookie_header: Option<&str>,
+    client_ip: Option<&str>,
+) -> Result<OwnerPrincipal, AuthError> {
+    if let Some(bearer) = parse_bearer_token(auth_header) {
+        if bearer.starts_with(PHONE_TOKEN_PREFIX) {
+            return Err(AuthError::new(403, "forbidden"));
+        }
+        let (principal, _) = resolve_owner_token(meta, clock, bearer, client_ip)?;
+        return Ok(principal);
+    }
+    authenticate_owner_session(meta, cfg, clock, cookie_header)
+}
+
+/// What a phone token may do: a listed operation is allowed, anything else is refused.
+pub struct OwnerOperation<'a> {
+    pub method: &'a str,
+    /// `None` means the path is in no route table.
+    pub route: Option<RouteId>,
+    /// `(action, item kind)`, once both are known.
+    pub resolve: Option<(&'a str, &'a str)>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScopeDecision {
+    Allow,
+    NeedsBody,
+    Deny,
+}
+
+/// One policy function for owner tokens. A full token is always allowed; a phone token only does
+/// what the table lists. `NeedsBody` means the body still has to be read before the answer is known.
+pub fn check_token_scope(scope: TokenScope, op: &OwnerOperation<'_>) -> ScopeDecision {
+    match scope {
+        TokenScope::Full => ScopeDecision::Allow,
+        TokenScope::Phone => {
+            match (op.method, op.route) {
+                ("GET", Some(RouteId::OwnerAttention)) => ScopeDecision::Allow,
+                ("DELETE", Some(RouteId::OwnerAuthClientsSelf)) => ScopeDecision::Allow,
+                _ => ScopeDecision::Deny,
+            }
         }
     }
 }
@@ -1601,6 +1703,7 @@ pub fn exchange_pkce_code<M: Meta>(
                 created_at: now,
                 last_seen_at: None,
                 last_ip: None,
+                scope: None,
             };
             insert_owner_token(tx, &row)?;
             let local_join_ticket = if entry.issue_local_join_ticket {
@@ -1695,6 +1798,7 @@ pub fn mint_owner_token<M: Meta>(
                 created_at: now,
                 last_seen_at: None,
                 last_ip: None,
+                scope: None,
             },
         )
     })
@@ -2078,5 +2182,183 @@ mod tests {
                 assert_eq!((err.status, err.error), (401, "invalid_password"));
             }
         }
+    }
+
+    #[test]
+    fn phone_scope_allows_only_the_listed_operations() {
+        use crate::route_table::route_entries;
+        const METHODS: &[&str] = &[
+            "GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS", "TRACE",
+        ];
+        for &(pattern, id) in route_entries() {
+            for &method in METHODS {
+                let op = OwnerOperation {
+                    method,
+                    route: Some(id),
+                    resolve: None,
+                };
+                assert_eq!(
+                    check_token_scope(TokenScope::Full, &op),
+                    ScopeDecision::Allow,
+                    "full token {method} {pattern}"
+                );
+                let allowed = (method == "GET" && id == RouteId::OwnerAttention)
+                    || (method == "DELETE" && id == RouteId::OwnerAuthClientsSelf);
+                let expected = if allowed {
+                    ScopeDecision::Allow
+                } else {
+                    ScopeDecision::Deny
+                };
+                assert_eq!(
+                    check_token_scope(TokenScope::Phone, &op),
+                    expected,
+                    "phone token {method} {pattern}"
+                );
+            }
+        }
+        for &method in METHODS {
+            let op = OwnerOperation {
+                method,
+                route: None,
+                resolve: None,
+            };
+            assert_eq!(check_token_scope(TokenScope::Full, &op), ScopeDecision::Allow);
+            assert_eq!(
+                check_token_scope(TokenScope::Phone, &op),
+                ScopeDecision::Deny,
+                "phone token {method} unknown path"
+            );
+        }
+        for &(action, kind) in &[
+            ("deny", "host_approval"),
+            ("answer", "bot_question"),
+            ("dismiss", "bot_question"),
+            ("approve", "host_approval"),
+        ] {
+            let op = OwnerOperation {
+                method: "POST",
+                route: Some(RouteId::OwnerAttentionResolve),
+                resolve: Some((action, kind)),
+            };
+            assert_eq!(
+                check_token_scope(TokenScope::Phone, &op),
+                ScopeDecision::Deny,
+                "resolve {action} {kind}"
+            );
+        }
+    }
+
+    #[test]
+    fn token_prefix_and_scope_must_agree() {
+        let meta = pika_core::rusqlite_meta::RusqliteMeta::in_memory().unwrap();
+        meta.tx(|tx| pika_core::catalog::init_schema(tx)).unwrap();
+        let cfg = WorkerConfig {
+            auth_mode: AuthMode::Password,
+            ..WorkerConfig::default()
+        };
+        let attention_op = OwnerOperation {
+            method: "GET",
+            route: Some(RouteId::OwnerAttention),
+            resolve: None,
+        };
+        let sessions_op = OwnerOperation {
+            method: "GET",
+            route: Some(RouteId::OwnerSessions),
+            resolve: None,
+        };
+        let mut seq = 0usize;
+        let mut insert = |token: &str, scope: Option<&str>| {
+            seq += 1;
+            let hash = sha256_hex(token.as_bytes());
+            meta.tx(|tx| {
+                insert_owner_token(
+                    tx,
+                    &OwnerTokenRow {
+                        id: format!("tok_{seq}"),
+                        name: "test".into(),
+                        token_hash: hash.clone(),
+                        created_at: 1,
+                        last_seen_at: None,
+                        last_ip: None,
+                        scope: scope.map(str::to_owned),
+                    },
+                )
+            })
+            .unwrap();
+        };
+
+        let pko = format!("pko_{}", "A".repeat(43));
+        let pkp = format!("pkp_{}", "B".repeat(43));
+        insert(&pko, None);
+        insert(&pkp, Some("phone"));
+
+        // Full token: works as before on every route.
+        let auth = format!("Bearer {pko}");
+        for op in [&attention_op, &sessions_op] {
+            let (principal, decision) = authenticate_owner_for(
+                &meta, &cfg, &SystemClock, Some(&auth), None, None, op,
+            )
+            .unwrap();
+            assert_eq!(decision, ScopeDecision::Allow);
+            assert!(matches!(
+                principal,
+                OwnerPrincipal::OwnerToken { scope: TokenScope::Full, .. }
+            ));
+        }
+        assert!(matches!(
+            authenticate_owner(&meta, &cfg, &SystemClock, Some(&auth), None, None),
+            Ok(OwnerPrincipal::OwnerToken { scope: TokenScope::Full, .. })
+        ));
+
+        // Phone token: the listed route works, anything else is `403 forbidden`.
+        let auth = format!("Bearer {pkp}");
+        let (principal, decision) = authenticate_owner_for(
+            &meta, &cfg, &SystemClock, Some(&auth), None, None, &attention_op,
+        )
+        .unwrap();
+        assert_eq!(decision, ScopeDecision::Allow);
+        assert!(matches!(
+            principal,
+            OwnerPrincipal::OwnerToken { scope: TokenScope::Phone, .. }
+        ));
+        let err = authenticate_owner_for(
+            &meta, &cfg, &SystemClock, Some(&auth), None, None, &sessions_op,
+        )
+        .unwrap_err();
+        assert_eq!((err.status, err.error), (403, "forbidden"));
+        // `authenticate_owner` keeps its signature and refuses every phone token with `403`.
+        let err = authenticate_owner(&meta, &cfg, &SystemClock, Some(&auth), None, None)
+            .unwrap_err();
+        assert_eq!((err.status, err.error), (403, "forbidden"));
+
+        // Every mismatched pair is `401 unauthorized`.
+        let bad_pko_phone = format!("pko_{}", "C".repeat(43));
+        insert(&bad_pko_phone, Some("phone"));
+        let bad_pkp_full = format!("pkp_{}", "D".repeat(43));
+        insert(&bad_pkp_full, None);
+        let bad_pko_other = format!("pko_{}", "E".repeat(43));
+        insert(&bad_pko_other, Some("other"));
+        let bad_pkp_other = format!("pkp_{}", "F".repeat(43));
+        insert(&bad_pkp_other, Some("other"));
+        let short_pkp = "pkp_short";
+        insert(short_pkp, Some("phone"));
+        let missing_pkp = format!("pkp_{}", "G".repeat(43));
+        for bad in [
+            &bad_pko_phone,
+            &bad_pkp_full,
+            &bad_pko_other,
+            &bad_pkp_other,
+            &short_pkp.to_owned(),
+            &missing_pkp,
+        ] {
+            let auth = format!("Bearer {bad}");
+            let err = authenticate_owner_for(
+                &meta, &cfg, &SystemClock, Some(&auth), None, None, &attention_op,
+            )
+            .unwrap_err();
+            assert_eq!((err.status, err.error), (401, "unauthorized"), "{bad}");
+        }
+        assert!(is_valid_phone_token_format(&pkp));
+        assert!(!is_valid_phone_token_format(&pko));
     }
 }

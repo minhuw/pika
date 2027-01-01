@@ -368,7 +368,8 @@ CREATE TABLE IF NOT EXISTS owner_tokens (
     token_hash TEXT NOT NULL UNIQUE,
     created_at INTEGER NOT NULL,
     last_seen_at INTEGER,
-    last_ip TEXT
+    last_ip TEXT,
+    scope TEXT
 ) WITHOUT ROWID;
 
 CREATE TABLE IF NOT EXISTS node_channels (

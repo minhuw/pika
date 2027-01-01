@@ -28,7 +28,7 @@ const SECRET_RULES: ReadonlyArray<readonly [RegExp, string]> = [
 	[/\bhttps?:\/\/(?:hooks\.slack\.com|(?:\w+\.)?discord(?:app)?\.com\/api\/webhooks)\/\S+/gi, REDACTED],
 	[/(:\/\/[^\s?#]+)[?#]\S*/g, "$1"],
 	[
-		/\b(?:sk-|[a-z]{2,4}_sk_|gh[pousr]_|github_pat_|glpat-|AIza|xox[abposr]-|[sr]k_live_|hf_|gsk_|xai-|npm_|pypi-|dop_v1_|SG\.|whsec_|pk[no]_)(?=[\w.-]*[0-9A-Z])[\w.-]{6,}/g,
+		/\b(?:sk-|[a-z]{2,4}_sk_|gh[pousr]_|github_pat_|glpat-|AIza|xox[abposr]-|[sr]k_live_|hf_|gsk_|xai-|npm_|pypi-|dop_v1_|SG\.|whsec_|pk[nop]_)(?=[\w.-]*[0-9A-Z])[\w.-]{6,}/g,
 		REDACTED,
 	],
 	[/\b(?:AKIA|ASIA)[0-9A-Z]{12,}/g, REDACTED],

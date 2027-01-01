@@ -9,7 +9,8 @@ use pika_core::{CoreError, CoreResult};
 use serde::{Deserialize, Serialize};
 
 use crate::auth::{
-    AuthError, WorkerConfig, authenticate_node_pkn, authenticate_owner, parse_bearer_token,
+    AuthError, OwnerOperation, PHONE_TOKEN_PREFIX, TokenScope, WorkerConfig, authenticate_node_pkn,
+    authenticate_owner, authenticate_owner_for, parse_bearer_token,
 };
 use crate::handlers::{PreflightOutcome, PreflightRequest, preflight_http_request};
 use crate::route_table::{RouteId, RouteMatch, match_route};
@@ -54,6 +55,20 @@ pub fn do_auth_node<M: Meta>(meta: &M, req: &AuthNodeReq) -> Result<AuthNodeResp
 pub struct AuthOwnerReq {
     pub authorization: Option<String>,
     pub cookie: Option<String>,
+    /// Present on a new Edge; an old Edge sends none, which a phone token refuses.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation: Option<AuthOperation>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AuthOperation {
+    pub method: String,
+    /// The route: `PikaDO` runs its own `match_route` on it.
+    pub path: String,
+    /// `None` on resolve: the body is not read yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -61,6 +76,22 @@ pub struct AuthOwnerReq {
 pub struct AuthOwnerResp {
     pub ok: bool,
     pub interactive: bool,
+    /// `"phone"`, or absent for a full token (also absent from an older `PikaDO`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
+}
+
+/// `pkp_` needs `Some("phone")`, everything else needs `None`; otherwise `401`.
+pub fn owner_scope_from_reply(
+    bearer: Option<&str>,
+    resp: &AuthOwnerResp,
+) -> Result<TokenScope, AuthError> {
+    let phone_bearer = bearer.is_some_and(|b| b.starts_with(PHONE_TOKEN_PREFIX));
+    match (phone_bearer, resp.scope.as_deref()) {
+        (true, Some("phone")) => Ok(TokenScope::Phone),
+        (false, None) => Ok(TokenScope::Full),
+        _ => Err(AuthError::new(401, "unauthorized")),
+    }
 }
 
 /// Validates Owner authentication (`cookie` / `Bearer pko_` / `AuthMode::None`) inside `PikaDO`
@@ -77,6 +108,36 @@ pub fn do_auth_owner<M: Meta>(
     {
         return Err(AuthError::new(403, "forbidden"));
     }
+    if parse_bearer_token(req.authorization.as_deref())
+        .is_some_and(|tok| tok.starts_with(PHONE_TOKEN_PREFIX))
+    {
+        let Some(operation) = req.operation.as_ref() else {
+            return Err(AuthError::new(403, "operation_required"));
+        };
+        let route = match match_route(&operation.path) {
+            RouteMatch::Matched(m) => Some(m.id),
+            _ => None,
+        };
+        let op = OwnerOperation {
+            method: &operation.method,
+            route,
+            resolve: None,
+        };
+        let (principal, _) = authenticate_owner_for(
+            meta,
+            worker_cfg,
+            clock,
+            req.authorization.as_deref(),
+            req.cookie.as_deref(),
+            None,
+            &op,
+        )?;
+        return Ok(AuthOwnerResp {
+            ok: true,
+            interactive: principal.is_interactive_session(),
+            scope: Some("phone".to_owned()),
+        });
+    }
     let principal = authenticate_owner(
         meta,
         worker_cfg,
@@ -88,6 +149,7 @@ pub fn do_auth_owner<M: Meta>(
     Ok(AuthOwnerResp {
         ok: true,
         interactive: principal.is_interactive_session(),
+        scope: None,
     })
 }
 

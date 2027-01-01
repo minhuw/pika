@@ -371,7 +371,8 @@ mod entrypoints {
     use futures_util::StreamExt;
     use pika_backend::{ApiError, DoRpcError};
     use pika_backend::auth::{
-        AuthMode, WorkerConfig, check_api_v1_origin_csrf, check_cookie_ws_origin, parse_bearer_token,
+        AuthMode, TokenScope, WorkerConfig, check_api_v1_origin_csrf, check_cookie_ws_origin,
+        parse_bearer_token,
     };
     use pika_backend::cloud_auth::validate_cloud_uid;
     use pika_backend::docs_auth::DocsScope;
@@ -401,7 +402,8 @@ mod entrypoints {
     use pika_backend::serde::Serialize;
     use pika_backend::serde::de::DeserializeOwned;
     use pika_backend::split_rpc::{
-        AssembledHerderRunPlan, AuthNodeReq, AuthNodeResp, AuthOwnerReq, AuthOwnerResp,
+        AssembledHerderRunPlan, AuthNodeReq, AuthNodeResp, AuthOperation, AuthOwnerReq,
+        AuthOwnerResp,
         CommitBatchRpc, CommitBatchRpcResp, CompactTombstonesPageReq, CompactTombstonesPageResp,
         DO_MAX_HERDER_DOC_BYTES, DO_MAX_PLAN_RPC_BYTES, HerderDocKind, HerderRunDocReq,
         HerderRunPageReq, HerderRunPageResp, HerderRunPlanReq, HerderRunPlanResp, IngestHeadsReq,
@@ -413,7 +415,7 @@ mod entrypoints {
         StreamDeletedResp, StreamingSha256, UpdatesSummaryDto, filter_preflight_headers,
         session_stream_key, worker_execute_compact_splits, worker_execute_flush_hot,
         worker_execute_seal, worker_execute_search, worker_execute_sweep_gc,
-        worker_prepare_ingest_for_caller,
+        owner_scope_from_reply, worker_prepare_ingest_for_caller,
     };
     use pika_backend::telemetry_api::{ServerTimingMetrics, resolve_req_id};
     use pika_core::catalog::{ObjectIntentRow, SegmentRow};
@@ -612,13 +614,18 @@ mod entrypoints {
         req_id: &str,
         authorization: Option<String>,
         cookie: Option<String>,
+        operation: Option<AuthOperation>,
     ) -> std::result::Result<AuthOwnerResp, DoRpcError> {
         call_do_rpc(
             stub,
             uid,
             req_id,
             "/__internal/auth-owner",
-            &AuthOwnerReq { authorization, cookie },
+            &AuthOwnerReq {
+                authorization,
+                cookie,
+                operation,
+            },
             16 * 1024,
         )
         .await
@@ -2640,16 +2647,17 @@ mod entrypoints {
         stub_opt: Option<&Stub>,
         cfg: &WorkerConfig,
         uid: &str,
+        path: &str,
         method_str: &str,
         host_hdr: Option<&str>,
         is_https: bool,
         req_id: &str,
         require_cloud_auth_mode: bool,
-    ) -> Result<Option<Response>> {
+    ) -> Result<Result<TokenScope, Response>> {
         let auth_hdr = req.headers().get("authorization")?;
-        let bearer_opt = parse_bearer_token(auth_hdr.as_deref());
-        if bearer_opt.is_some_and(|b| b.starts_with("pkn_")) {
-            return Ok(Some(json_err(403, req_id, "forbidden")?));
+        let bearer_opt = parse_bearer_token(auth_hdr.as_deref()).map(str::to_owned);
+        if bearer_opt.as_deref().is_some_and(|b| b.starts_with("pkn_")) {
+            return Ok(Err(json_err(403, req_id, "forbidden")?));
         }
         let uses_bearer = bearer_opt.is_some();
         if require_cloud_auth_mode
@@ -2657,12 +2665,13 @@ mod entrypoints {
             && !uses_bearer
             && !cfg.cloud_conv_insecure
         {
-            return Ok(Some(api_err_response(
+            return Ok(Err(api_err_response(
                 ApiError::new(403, "cloud_conv_auth_required")
                     .with_message("Cloud conversations require authentication (or PIKA_CLOUD_CONV_INSECURE=true)"),
                 req_id,
             )?));
         }
+        let mut scope = TokenScope::Full;
         if cfg.auth_mode == AuthMode::Password || uses_bearer {
             let owned_stub;
             let stub_ref = match stub_opt {
@@ -2672,17 +2681,27 @@ mod entrypoints {
                     &owned_stub
                 }
             };
-            if let Err(err) = auth_owner_rpc(
+            let resp = match auth_owner_rpc(
                 stub_ref,
                 uid,
                 req_id,
                 auth_hdr,
                 req.headers().get("cookie")?,
+                Some(AuthOperation {
+                    method: method_str.to_owned(),
+                    path: path.to_owned(),
+                    action: None,
+                }),
             )
             .await
             {
-                return Ok(Some(do_rpc_err_response(&err, req_id)?));
-            }
+                Ok(resp) => resp,
+                Err(err) => return Ok(Err(do_rpc_err_response(&err, req_id)?)),
+            };
+            scope = match owner_scope_from_reply(bearer_opt.as_deref(), &resp) {
+                Ok(scope) => scope,
+                Err(e) => return Ok(Err(api_err_response(ApiError::from(e), req_id)?)),
+            };
         }
         if let Err(e) = check_api_v1_origin_csrf(
             method_str,
@@ -2693,9 +2712,9 @@ mod entrypoints {
             is_https,
             uses_bearer,
         ) {
-            return Ok(Some(api_err_response(ApiError::from(e), req_id)?));
+            return Ok(Err(api_err_response(ApiError::from(e), req_id)?));
         }
-        Ok(None)
+        Ok(Ok(scope))
     }
 
     #[event(fetch)]
@@ -2815,12 +2834,13 @@ mod entrypoints {
                         );
                     }
                     let stub = env.durable_object("PIKA_DO")?.get_by_name(&resolved.uid)?;
-                    if let Some(resp) = authenticate_edge_owner_and_csrf(
+                    let _scope = match authenticate_edge_owner_and_csrf(
                         &req,
                         &env,
                         Some(&stub),
                         &cfg,
                         &resolved.uid,
+                        &resolved.rel_path,
                         &method_str,
                         host_hdr.as_deref(),
                         is_https,
@@ -2829,8 +2849,9 @@ mod entrypoints {
                     )
                     .await?
                     {
-                        return Ok(resp);
-                    }
+                        Ok(scope) => scope,
+                        Err(resp) => return Ok(resp),
+                    };
                     if method_str != "POST" {
                         return api_err_response(ApiError::method_not_allowed("POST"), &req_id);
                     }
@@ -2910,12 +2931,13 @@ mod entrypoints {
 
         // Pre-dispatched route: `/api/v1/model-catalog` (Stage 2 auth+CSRF -> Stage 3 -> Stage 4).
         if matched.id == RouteId::OwnerModelCatalog {
-            if let Some(resp) = authenticate_edge_owner_and_csrf(
+            let _scope = match authenticate_edge_owner_and_csrf(
                 &req,
                 &env,
                 None,
                 &cfg,
                 &resolved.uid,
+                &resolved.rel_path,
                 &method_str,
                 host_hdr.as_deref(),
                 is_https,
@@ -2924,8 +2946,9 @@ mod entrypoints {
             )
             .await?
             {
-                return Ok(resp);
-            }
+                Ok(scope) => scope,
+                Err(resp) => return Ok(resp),
+            };
             if let Err(resp) = matched.id.validate_stage3(
                 &method_str,
                 &matched,
@@ -3022,12 +3045,13 @@ mod entrypoints {
                         &req_id,
                     );
                 }
-                if let Some(resp) = authenticate_edge_owner_and_csrf(
+                let _scope = match authenticate_edge_owner_and_csrf(
                     &req,
                     &env,
                     Some(&stub),
                     &cfg,
                     &resolved.uid,
+                    &resolved.rel_path,
                     &method_str,
                     host_hdr.as_deref(),
                     is_https,
@@ -3036,8 +3060,9 @@ mod entrypoints {
                 )
                 .await?
                 {
-                    return Ok(resp);
-                }
+                    Ok(scope) => scope,
+                    Err(resp) => return Ok(resp),
+                };
                 if is_ws
                     && parse_bearer_token(auth_hdr.as_deref()).is_none()
                     && let Err(e) = check_cookie_ws_origin(
@@ -3092,12 +3117,13 @@ mod entrypoints {
             if let Err(api) = check_cloud_owner_feature_gate(matched.id, &method_str, &cfg) {
                 return api_err_response(api, &req_id);
             }
-            if let Some(resp) = authenticate_edge_owner_and_csrf(
+            let _scope = match authenticate_edge_owner_and_csrf(
                 &req,
                 &env,
                 Some(&stub),
                 &cfg,
                 &resolved.uid,
+                &resolved.rel_path,
                 &method_str,
                 host_hdr.as_deref(),
                 is_https,
@@ -3106,8 +3132,9 @@ mod entrypoints {
             )
             .await?
             {
-                return Ok(resp);
-            }
+                Ok(scope) => scope,
+                Err(resp) => return Ok(resp),
+            };
             let qp = match matched.id.validate_stage3(
                 &method_str,
                 &matched,
@@ -3143,12 +3170,13 @@ mod entrypoints {
         // (two-await approval snapshot/command for `host_approval`, `ConversationDO /__internal/admit`
         // for `bot_question` answer, and `PikaDO /__internal/attention-resolve` for PikaDO-owned kinds).
         if matched.id == RouteId::OwnerAttentionResolve {
-            if let Some(resp) = authenticate_edge_owner_and_csrf(
+            let _scope = match authenticate_edge_owner_and_csrf(
                 &req,
                 &env,
                 Some(&stub),
                 &cfg,
                 &resolved.uid,
+                &resolved.rel_path,
                 &method_str,
                 host_hdr.as_deref(),
                 is_https,
@@ -3157,8 +3185,9 @@ mod entrypoints {
             )
             .await?
             {
-                return Ok(resp);
-            }
+                Ok(scope) => scope,
+                Err(resp) => return Ok(resp),
+            };
             if let Err(resp) = matched.id.validate_stage3(
                 &method_str,
                 &matched,
@@ -3251,12 +3280,13 @@ mod entrypoints {
                     }
                 }
                 ReadScope::Owner => {
-                    if let Some(resp) = authenticate_edge_owner_and_csrf(
+                    let _scope = match authenticate_edge_owner_and_csrf(
                         &req,
                         &env,
                         Some(&stub),
                         &cfg,
                         &resolved.uid,
+                        &resolved.rel_path,
                         &method_str,
                         host_hdr.as_deref(),
                         is_https,
@@ -3265,8 +3295,9 @@ mod entrypoints {
                     )
                     .await?
                     {
-                        return Ok(resp);
-                    }
+                        Ok(scope) => scope,
+                        Err(resp) => return Ok(resp),
+                    };
                 }
             }
             let qp = match matched.id.validate_stage3(

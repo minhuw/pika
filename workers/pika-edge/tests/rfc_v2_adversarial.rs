@@ -873,10 +873,10 @@ async fn adversarial_queue_worker_seal_flush_hot_and_owner_edge_reads() {
 
     // 4. Owner auth split RPC (`pkn_` -> 403) + EdgeWorker Owner `entries` & `trace` reading from SEALED R2
     assert_eq!(
-        do_auth_owner(&h.meta, &h.worker_cfg, &h.clock, &AuthOwnerReq { authorization: Some(auth), cookie: None }).unwrap_err().status,
+        do_auth_owner(&h.meta, &h.worker_cfg, &h.clock, &AuthOwnerReq { authorization: Some(auth), cookie: None, operation: None }).unwrap_err().status,
         403
     );
-    assert!(do_auth_owner(&h.meta, &h.worker_cfg, &h.clock, &AuthOwnerReq { authorization: None, cookie: None }).unwrap().ok);
+    assert!(do_auth_owner(&h.meta, &h.worker_cfg, &h.clock, &AuthOwnerReq { authorization: None, cookie: None, operation: None }).unwrap().ok);
 
     let plan_resp = do_session_read_plan(
         &h.engine_cfg,

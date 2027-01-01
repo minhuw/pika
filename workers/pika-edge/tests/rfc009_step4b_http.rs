@@ -15,18 +15,20 @@ mod common;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use common::{WorkerHarness, json_body, pbkdf2_hash};
-use pika_backend::auth::{AuthMode, WorkerConfig, mint_owner_token};
+use pika_backend::auth::{AuthMode, TokenScope, WorkerConfig, mint_owner_token};
 use pika_backend::handlers::ingest_core_err_api;
 use pika_backend::platform::IsolateCaps;
 use pika_backend::read::{ReadError, map_read_core_error, map_search_core_error};
 use pika_backend::route_table::{RouteId, RouteMatch, match_route};
 use pika_backend::routing::{is_tail_ingest_route, resolve_worker_request};
 use pika_backend::split_rpc::{
-    AuthOwnerReq, PREFLIGHT_ALLOWLIST_HEADERS, PreflightRpcReq, PreflightRpcResp,
-    SearchPlanRpcOutcome, SearchPlanRpcReq, do_auth_node, do_auth_owner, do_preflight,
-    do_search_plan_budgeted_with_limit, filter_preflight_headers, worker_execute_search,
+    AuthOperation, AuthOwnerReq, AuthOwnerResp, PREFLIGHT_ALLOWLIST_HEADERS, PreflightRpcReq,
+    PreflightRpcResp, SearchPlanRpcOutcome, SearchPlanRpcReq, do_auth_node, do_auth_owner,
+    do_preflight, do_search_plan_budgeted_with_limit, filter_preflight_headers,
+    owner_scope_from_reply, worker_execute_search,
 };
 use pika_backend::{ApiError, DoRpcError};
+use pika_core::catalog::{OwnerTokenRow, insert_owner_token};
 use pika_core::mem_cap::IsolateRole;
 use pika_core::read_pin::ReadScope;
 use pika_core::search_index::ReadScope as SearchScope;
@@ -36,6 +38,7 @@ use pika_core::search_index::pipeline::{
 };
 use pika_core::tokenizer::ParsedQuery;
 use pika_core::traits::Meta;
+use pika_core::util::sha256_hex;
 use pika_core::{CoreError, CoreResult, EngineConfig};
 use serde_json::{Value, json};
 
@@ -352,6 +355,7 @@ async fn step4b_four_stage_order_preflight_csrf_and_feature_flags() {
         &AuthOwnerReq {
             authorization: Some(pkn_bearer.clone()),
             cookie: None,
+            operation: None,
         },
     );
     assert!(matches!(lower_res, Err(e) if e.status == 403 && e.error == "forbidden"));
@@ -825,4 +829,215 @@ fn step4b_canonical_api_error_golden_matrix() {
             );
         }
     }
+}
+
+// =========================================================================
+// 4. Phone tokens across mixed Edge / PikaDO versions (iOS phase 1, S1)
+// =========================================================================
+
+#[tokio::test]
+async fn phone_token_mixed_versions() {
+    let mut h = WorkerHarness::new(WorkerConfig {
+        auth_mode: AuthMode::Password,
+        password_hash: Some(pbkdf2_hash("secret-pass")),
+        cloud_conv_bound: true,
+        ..Default::default()
+    });
+    let _cookie = h.login_cookie("secret-pass").await;
+    let insert_phone = |id: &str, token: &str| {
+        let hash = sha256_hex(token.as_bytes());
+        h.meta
+            .tx(|tx| {
+                insert_owner_token(
+                    tx,
+                    &OwnerTokenRow {
+                        id: id.into(),
+                        name: "Pika for iPhone".into(),
+                        token_hash: hash.clone(),
+                        created_at: 1,
+                        last_seen_at: None,
+                        last_ip: None,
+                        scope: Some("phone".into()),
+                    },
+                )
+            })
+            .unwrap();
+    };
+    let phone = format!("pkp_{}", "P".repeat(43));
+    insert_phone("tok_phone", &phone);
+    let phone_signout = format!("pkp_{}", "Q".repeat(43));
+    insert_phone("tok_phone_signout", &phone_signout);
+    let phone_auth = format!("Bearer {phone}");
+    let phone_signout_auth = format!("Bearer {phone_signout}");
+    let full = mint_owner_token(&h.meta, &h.clock, &h.id_gen, "cli").unwrap();
+    let full_auth = format!("Bearer {}", full.token);
+
+    // Old Edge, new DO, a route the Edge answers: no `operation`, so `403 operation_required`.
+    let err = do_auth_owner(
+        &h.meta,
+        &h.worker_cfg,
+        &h.clock,
+        &AuthOwnerReq {
+            authorization: Some(phone_auth.clone()),
+            cookie: None,
+            operation: None,
+        },
+    )
+    .unwrap_err();
+    assert_eq!((err.status, err.error), (403, "operation_required"));
+
+    // New Edge, old DO: the old DO sends no `scope`, which is not enough for `pkp_` (401).
+    let old_reply = AuthOwnerResp {
+        ok: true,
+        interactive: false,
+        scope: None,
+    };
+    assert_eq!(
+        owner_scope_from_reply(Some(&phone), &old_reply).unwrap_err().status,
+        401
+    );
+    // ... and for everything else an absent `scope` means full, as today.
+    assert_eq!(owner_scope_from_reply(Some(&full.token), &old_reply).unwrap(), TokenScope::Full);
+    assert_eq!(owner_scope_from_reply(None, &old_reply).unwrap(), TokenScope::Full);
+    let phone_reply = AuthOwnerResp {
+        ok: true,
+        interactive: false,
+        scope: Some("phone".into()),
+    };
+    assert_eq!(owner_scope_from_reply(Some(&phone), &phone_reply).unwrap(), TokenScope::Phone);
+    assert_eq!(
+        owner_scope_from_reply(Some(&full.token), &phone_reply).unwrap_err().status,
+        401
+    );
+
+    // A new Edge sends the operation for a route the DO knows; list and sign out are allowed.
+    let list_op = AuthOperation {
+        method: "GET".into(),
+        path: "/api/v1/attention".into(),
+        action: None,
+    };
+    let resp = do_auth_owner(
+        &h.meta,
+        &h.worker_cfg,
+        &h.clock,
+        &AuthOwnerReq {
+            authorization: Some(phone_auth.clone()),
+            cookie: None,
+            operation: Some(list_op),
+        },
+    )
+    .unwrap();
+    assert_eq!(resp.scope.as_deref(), Some("phone"));
+    assert!(!resp.interactive);
+
+    // Full tokens keep working with an operation present (a new Edge talking to a new DO).
+    let sessions_op = AuthOperation {
+        method: "GET".into(),
+        path: "/api/v1/sessions".into(),
+        action: None,
+    };
+    let resp = do_auth_owner(
+        &h.meta,
+        &h.worker_cfg,
+        &h.clock,
+        &AuthOwnerReq {
+            authorization: Some(full_auth.clone()),
+            cookie: None,
+            operation: Some(sessions_op),
+        },
+    )
+    .unwrap();
+    assert_eq!(resp.scope, None);
+
+    // Release has no RouteId, so the phone token is refused (`403 forbidden`).
+    let release_op = AuthOperation {
+        method: "POST".into(),
+        path: "/api/v1/cloud/conversations/cc_1/release".into(),
+        action: None,
+    };
+    let err = do_auth_owner(
+        &h.meta,
+        &h.worker_cfg,
+        &h.clock,
+        &AuthOwnerReq {
+            authorization: Some(phone_auth.clone()),
+            cookie: None,
+            operation: Some(release_op.clone()),
+        },
+    )
+    .unwrap_err();
+    assert_eq!((err.status, err.error), (403, "forbidden"));
+    // A full token is allowed there as before.
+    let resp = do_auth_owner(
+        &h.meta,
+        &h.worker_cfg,
+        &h.clock,
+        &AuthOwnerReq {
+            authorization: Some(full_auth.clone()),
+            cookie: None,
+            operation: Some(release_op),
+        },
+    )
+    .unwrap();
+    assert!(resp.ok);
+
+    // Forwarded routes go through the preflight of PikaDO: list and sign out work, others are 403.
+    let resp = h
+        .call("/api/v1/attention", "GET", vec![("authorization", &phone_auth)], vec![])
+        .await;
+    assert_eq!(resp.status, 200, "phone list: {}", common::body_str(&resp));
+    let resp = h
+        .call("/api/v1/sessions", "GET", vec![("authorization", &phone_auth)], vec![])
+        .await;
+    assert_eq!(resp.status, 403, "phone other route: {}", common::body_str(&resp));
+    assert_eq!(json_body(&resp)["error"], "forbidden");
+    let resp = h
+        .call("/api/v1/sessions", "GET", vec![("authorization", &full_auth)], vec![])
+        .await;
+    assert_eq!(resp.status, 200, "full token sessions: {}", common::body_str(&resp));
+
+    // `/me` keeps its `authenticate_owner` call and refuses a phone token with 403.
+    let resp = h
+        .call("/api/v1/me", "GET", vec![("authorization", &phone_auth)], vec![])
+        .await;
+    assert_eq!(resp.status, 403, "phone /me: {}", common::body_str(&resp));
+    let resp = h
+        .call("/api/v1/me", "GET", vec![("authorization", &full_auth)], vec![])
+        .await;
+    assert_eq!(resp.status, 200, "full /me: {}", common::body_str(&resp));
+
+    // The socket's own `pko_`-only check refuses a phone token before `authenticate_owner`.
+    let resp = h
+        .call(
+            "/api/v1/node/connect",
+            "GET",
+            vec![
+                ("authorization", &phone_auth),
+                ("upgrade", "websocket"),
+                ("connection", "upgrade"),
+            ],
+            vec![],
+        )
+        .await;
+    assert_eq!(resp.status, 401, "phone socket: {}", common::body_str(&resp));
+
+    // Sign out works for a phone token and revokes only that row.
+    let resp = h
+        .call(
+            "/api/v1/auth/clients/self",
+            "DELETE",
+            vec![("authorization", &phone_signout_auth)],
+            vec![],
+        )
+        .await;
+    assert_eq!(resp.status, 204, "phone sign out: {}", common::body_str(&resp));
+    let resp = h
+        .call(
+            "/api/v1/auth/clients/self",
+            "DELETE",
+            vec![("authorization", &phone_signout_auth)],
+            vec![],
+        )
+        .await;
+    assert_eq!(resp.status, 401, "revoked phone token: {}", common::body_str(&resp));
 }
