@@ -56,7 +56,7 @@ Layers, outside in:
 | Records per direction per channel | 2³² (then `rekey_required`: reopen the channel) |
 | Terminal output chunk | ≤ 64 KiB, flushed at least every 16 ms |
 | Terminal input frame | ≤ 64 KiB |
-| Snapshot (serialized screen + scrollback) | ≤ 512 KiB; headless scrollback 1000 rows, oldest rows dropped to fit (full history is the raw log) |
+| Snapshot (serialized screen + scrollback) | ≤ 512 KiB; at most 1,000 rows of history plus the visible screen, oldest rows dropped to fit (full history is the raw log). The engine reclaims history by page, so the daemon may keep more rows in memory |
 | Per-client output backlog per terminal | 1 MiB, then resync with a fresh snapshot |
 | `fs.read` | ≤ 512 KiB of file content |
 | `fs.readDir` | ≤ 5,000 entries |
