@@ -28,6 +28,12 @@ The app talks to a Cloudflare Pika deployment only. On the sign-in screen type t
 (`https://…`, optionally with a path such as `/u/<uid>`), then allow **Pika for iPhone** on the
 server's consent page.
 
+## Checks by hand on the phone
+
+- Log out of Pika in Safari, sign in with the app, then open the server address in Safari. It must ask for the password.
+- Sign in once after removing the URL type.
+- Sign in, see the list, go offline and see the banner, revoke the phone in the web, and sign out.
+
 ## Build and test without signing
 
 ```sh
@@ -62,5 +68,6 @@ contract; `FixtureTests.swift` and `InboxLoaderTests.swift` cover the list shape
 ## Simulator demo states (Debug)
 
 For screenshots and visual checks, the Debug app accepts `SIMCTL_CHILD_PIKA_IOS_DEMO` values
-`list`, `empty`, `failed`, `offline`, `signin`, `signingin`, and `account`. It reads
-`SIMCTL_CHILD_PIKA_IOS_FIXTURE_PATH` for the fixture file (defaults to the repository copy).
+`list`, `empty`, `failed`, `offline`, `signin`, `signingin`, `account`, `empty-offline`,
+`question-body`, `failed-save`, and `failed-draft`. It reads
+`SIMCTL_CHILD_PIKA_IOS_FIXTURE_PATH` for the fixture file.
