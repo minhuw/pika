@@ -244,6 +244,7 @@ Web pages keep one row down to 800. They first leave out who is here, then cut t
 ## How to check
 
 - Build from `apps/web/src/components/ui/` (one canonical Base UI + CVA + Tailwind 4 library: `Button`/`IconButton`, `Input`/`Textarea`/`Field`, `SegmentedControl`/`Switch`, `StatusDot`/`StatusLabel`/`AttentionCount`/`MetaLine`/`Badge`, `PaneHeader`, `Section`/`RowList`/`Row`/`Disclosure`, `ActionRow`, single root `Toast`/`SaveBar`, `ComposerFrame`, `Dialog`/`ConfirmDialog`/`Drawer`, `Callout`/`EmptyState`/`ErrorState`/`Properties`/`Page`/`Skeleton`). Do not write a menu, a popover, a select, a toast, or the frame of a dialog by hand, and add no second library for them.
+- Question options are `OptionRow` rows: a radio or checkbox glyph, label, optional detail, `Recommended` badge, and an optional trailing keycap or action; a tap selects, never sends.
 - Look at it in `/__design` of the dev server, and at documents in `/__documents/text`, with the real styles.
 - Use untidy content: long names, Chinese text, an empty list, many agents, a failure.
 - Take screenshots in light and dark, at 1440, 1280 and a narrower width, with the docked agent open and closed.

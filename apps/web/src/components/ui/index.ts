@@ -91,6 +91,7 @@ export {
 } from "./form-field";
 export { INPUT, Input, type InputProps } from "./input";
 export { ModalSurface, type ModalSurfaceProps } from "./modal-surface";
+export { OptionRow, type OptionRowKind, type OptionRowProps, SelectionGlyph } from "./option-row";
 export { PAGE_COLUMN, Page, PageTitle } from "./page";
 export { PaneHeader, type PaneHeaderProps } from "./pane-header";
 export { Popover, PopoverContent, PopoverTrigger } from "./popover";

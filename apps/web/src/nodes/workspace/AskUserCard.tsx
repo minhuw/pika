@@ -1,16 +1,16 @@
 import { useCallback, useEffect, useEffectEvent, useRef, useState } from "react";
 import { Icon, uiIcon } from "../../components/icons";
 import { KeycapGroup, type KeycapToken } from "../../components/Keycap";
-import { Button, cn, Input, Pressable, Textarea } from "../../components/ui";
+import { Button, cn, Input } from "../../components/ui";
 import { Tabs, TabsList, TabsTab } from "../../components/ui/tabs";
 import { getDesktopBridge } from "../../lib/desktop";
-import type { AgentUIResponse, AskUserAnswer, AskUserPayload, AskUserQuestion } from "../contract";
+import type { AgentUIResponse, AskUserAnswer, AskUserOption, AskUserPayload, AskUserQuestion } from "../contract";
 import { IS_MAC } from "../keys";
 import { type AnswerToQuestion, isWriting, type TypedAnswers, useMessageDrafts } from "../message-drafts";
+import { EMPTY_QUESTION_DRAFT, isQuestionAnswered, QuestionCard, questionKind, selectOptionDraft, toggleOtherDraft } from "./QuestionCard";
 
 type QuestionDraft = AnswerToQuestion;
 
-const EMPTY_DRAFT: QuestionDraft = { selected: [], otherActive: false, otherText: "" };
 const NO_ANSWERS: TypedAnswers = { answers: {}, note: "", noteOpen: false };
 /** While an input method composes, what stands on the screen is written this often: the composition may never end. */
 const COMPOSING_WRITE_MS = 300;
@@ -49,23 +49,10 @@ function isEditableElement(el: Element | null): boolean {
 	return el.tagName === "INPUT" || el.tagName === "TEXTAREA" || el.tagName === "SELECT" || el.isContentEditable;
 }
 
-function questionKind(question: AskUserQuestion): "single" | "multi" | "text" {
-	if (question.kind === "text") return "text";
-	if (!question.options || question.options.length === 0) return "text";
-	return question.kind ?? "single";
-}
-
-function isQuestionAnswered(question: AskUserQuestion, draft: QuestionDraft | undefined): boolean {
-	if (!draft) return false;
-	const kind = questionKind(question);
-	if (kind === "text") return draft.otherText.trim().length > 0;
-	return draft.selected.length > 0 || (draft.otherActive && draft.otherText.trim().length > 0);
-}
-
 function buildAskUserAnswers(questions: readonly AskUserQuestion[], drafts: Readonly<Record<string, QuestionDraft>>): AskUserAnswer[] {
 	const answers: AskUserAnswer[] = [];
 	for (const question of questions) {
-		const draft = drafts[question.id] ?? EMPTY_DRAFT;
+		const draft = drafts[question.id] ?? EMPTY_QUESTION_DRAFT;
 		const kind = questionKind(question);
 		if (kind === "text") {
 			const text = draft.otherText.trim();
@@ -83,33 +70,6 @@ function buildAskUserAnswers(questions: readonly AskUserQuestion[], drafts: Read
 		}
 	}
 	return answers;
-}
-
-function SelectionGlyph({ kind, checked }: { kind: "single" | "multi"; checked: boolean }) {
-	if (kind === "single") {
-		return (
-			<span
-				aria-hidden="true"
-				className={cn(
-					"mt-0.5 inline-flex size-4 shrink-0 items-center justify-center rounded-full border transition-colors",
-					checked ? "border-accent bg-accent" : "border-line-strong bg-page",
-				)}
-			>
-				{checked && <span className="size-1.5 rounded-full bg-on-accent" />}
-			</span>
-		);
-	}
-	return (
-		<span
-			aria-hidden="true"
-			className={cn(
-				"mt-0.5 inline-flex size-4 shrink-0 items-center justify-center rounded-xs border transition-colors",
-				checked ? "border-accent bg-accent text-on-accent" : "border-line-strong bg-page text-transparent",
-			)}
-		>
-			<Icon name="check" {...uiIcon(14)} />
-		</span>
-	);
 }
 
 export interface AskUserCardProps {
@@ -171,7 +131,7 @@ export function AskUserCard({ agentId, requestId, title, payload, busy = false, 
 	const clampedIndex = Math.min(Math.max(0, activeIndex), Math.max(0, questions.length - 1));
 	const activeQuestion = questions[clampedIndex]!;
 	const activeKind = questionKind(activeQuestion);
-	const activeDraft = drafts[activeQuestion.id] ?? EMPTY_DRAFT;
+	const activeDraft = drafts[activeQuestion.id] ?? EMPTY_QUESTION_DRAFT;
 	const options = activeQuestion.options ?? [];
 	const allowOther = activeKind !== "text" && activeQuestion.allowOther !== false;
 
@@ -186,56 +146,21 @@ export function AskUserCard({ agentId, requestId, title, payload, busy = false, 
 
 	const updateDraft = (questionId: string, updater: (prev: QuestionDraft) => QuestionDraft) => {
 		const { answers } = typedRef.current;
-		change({ ...typedRef.current, answers: { ...answers, [questionId]: updater(answers[questionId] ?? EMPTY_DRAFT) } });
+		change({ ...typedRef.current, answers: { ...answers, [questionId]: updater(answers[questionId] ?? EMPTY_QUESTION_DRAFT) } });
 	};
 
 	const selectOption = (optionId: string) => {
-		if (busy) return;
-		if (activeKind === "single") {
-			updateDraft(activeQuestion.id, (prev) => ({
-				...prev,
-				selected: [optionId],
-				otherActive: false,
-			}));
-			return;
-		}
-		updateDraft(activeQuestion.id, (prev) => {
-			const exists = prev.selected.includes(optionId);
-			return {
-				...prev,
-				selected: exists ? prev.selected.filter((id) => id !== optionId) : [...prev.selected, optionId],
-			};
-		});
+		if (busy || activeKind === "text") return;
+		updateDraft(activeQuestion.id, (prev) => selectOptionDraft(prev, activeKind, optionId));
 	};
 
 	const toggleOther = () => {
-		if (busy) return;
-		if (activeKind === "single") {
-			updateDraft(activeQuestion.id, (prev) => ({
-				...prev,
-				selected: [],
-				otherActive: true,
-			}));
-			queueMicrotask(() => otherInputRef.current?.focus());
-			return;
-		}
-		const willActivate = !activeDraft.otherActive;
-		updateDraft(activeQuestion.id, (prev) => ({
-			...prev,
-			otherActive: willActivate,
-		}));
+		if (busy || activeKind === "text") return;
+		const willActivate = activeKind === "single" || !activeDraft.otherActive;
+		updateDraft(activeQuestion.id, (prev) => toggleOtherDraft(prev, activeKind));
 		if (willActivate) {
 			queueMicrotask(() => otherInputRef.current?.focus());
 		}
-	};
-
-	const handleOtherTextChange = (value: string) => {
-		updateDraft(activeQuestion.id, (prev) => ({
-			...prev,
-			selected: activeKind === "single" ? [] : prev.selected,
-			otherActive: true,
-			otherText: value,
-		}));
 	};
 
 	const handleSubmit = () => {
@@ -342,6 +267,39 @@ export function AskUserCard({ agentId, requestId, title, payload, busy = false, 
 	}, [requestId]);
 
 	const optionKeysFor = (digit: number): KeycapToken[] => (heldModifier ? [heldModifier, String(digit)] : [String(digit)]);
+	const optionEnd = (opt: AskUserOption, idx: number) => {
+		if (idx >= 9) return undefined;
+		const checked = activeDraft.selected.includes(opt.id);
+		return (
+			<span data-ask-user-keycap={String(idx + 1)}>
+				<KeycapGroup
+					keys={optionKeysFor(idx + 1)}
+					active={checked}
+					elevated={heldModifier !== null}
+					title={`Press ${idx + 1} or ${optionShortcutHint}${idx + 1}`}
+					keycapClassName={
+						checked || heldModifier !== null
+							? undefined
+							: "group-hover/opt:border-line-strong group-hover/opt:bg-soft group-hover/opt:text-muted"
+					}
+				/>
+			</span>
+		);
+	};
+	const otherEnd =
+		options.length < 9 ? (
+			<KeycapGroup
+				keys={optionKeysFor(options.length + 1)}
+				active={activeDraft.otherActive}
+				elevated={heldModifier !== null}
+				title={`Press ${options.length + 1} or ${optionShortcutHint}${options.length + 1}`}
+				keycapClassName={
+					activeDraft.otherActive || heldModifier !== null
+						? undefined
+						: "group-hover/opt:border-line-strong group-hover/opt:bg-soft group-hover/opt:text-muted"
+				}
+			/>
+		) : undefined;
 
 	return (
 		<div
@@ -418,134 +376,15 @@ export function AskUserCard({ agentId, requestId, title, payload, busy = false, 
 				</Tabs>
 			)}
 
-			<div className="bg-page px-3.5 py-3" data-ask-user-question={activeQuestion.id}>
-				<div className="flex flex-wrap items-baseline gap-2">
-					<p className="text-talk font-medium text-ink" data-ask-user-prompt="">
-						{activeQuestion.prompt}
-					</p>
-					{activeKind === "multi" && <span className="rounded-xs bg-code px-1.5 py-px font-sans text-meta text-subtle">Multi-select</span>}
-					{activeQuestion.required === false && (
-						<span className="rounded-xs bg-code px-1.5 py-px font-sans text-meta text-subtle">Optional</span>
-					)}
-				</div>
-				{activeQuestion.description && <p className="mt-1 text-talk text-muted">{activeQuestion.description}</p>}
-
-				{activeKind === "text" ? (
-					<div className="mt-2.5">
-						<Textarea
-							rows={2}
-							value={activeDraft.otherText}
-							disabled={busy}
-							placeholder={activeQuestion.placeholder ?? "Type your response…"}
-							onChange={(e) => handleOtherTextChange(e.target.value)}
-							data-ask-user-text-input={activeQuestion.id}
-							className="min-h-0 resize-y bg-page transition-colors"
-						/>
-					</div>
-				) : (
-					<div className="mt-2.5 space-y-1.5" role={activeKind === "single" ? "radiogroup" : "group"} aria-label={activeQuestion.prompt}>
-						{options.map((opt, idx) => {
-							const checked = activeDraft.selected.includes(opt.id);
-							return (
-								<Pressable
-									key={opt.id}
-									role={activeKind === "single" ? "radio" : "checkbox"}
-									aria-checked={checked}
-									disabled={busy}
-									onClick={() => selectOption(opt.id)}
-									data-ask-user-option={opt.id}
-									data-selected={checked ? "true" : "false"}
-									className={cn(
-										"group/opt flex w-full cursor-pointer items-start gap-2.5 rounded-sm border px-3 py-2 text-left transition-colors disabled:cursor-default disabled:opacity-60",
-										checked ? "border-ink/45 bg-soft" : "border-line bg-page hover:border-line-strong hover:bg-sidebar/55",
-									)}
-								>
-									<SelectionGlyph kind={activeKind} checked={checked} />
-									<span className="min-w-0 flex-1">
-										<span className="flex flex-wrap items-center gap-1.5">
-											<span className="text-ui font-medium text-ink">{opt.label}</span>
-											{opt.recommended && (
-												<span className="rounded-xs bg-green-soft px-1.5 py-px font-sans text-meta font-medium text-green">
-													Recommended
-												</span>
-											)}
-											{opt.badge && <span className="rounded-xs bg-code px-1.5 py-px font-mono text-meta text-muted">{opt.badge}</span>}
-										</span>
-										{opt.description && <span className="mt-0.5 block text-meta text-muted">{opt.description}</span>}
-									</span>
-									{idx < 9 && (
-										<span className="ml-auto mt-px shrink-0" data-ask-user-keycap={String(idx + 1)}>
-											<KeycapGroup
-												keys={optionKeysFor(idx + 1)}
-												active={checked}
-												elevated={heldModifier !== null}
-												title={`Press ${idx + 1} or ${optionShortcutHint}${idx + 1}`}
-												keycapClassName={
-													checked || heldModifier !== null
-														? undefined
-														: "group-hover/opt:border-line-strong group-hover/opt:bg-soft group-hover/opt:text-muted"
-												}
-											/>
-										</span>
-									)}
-								</Pressable>
-							);
-						})}
-
-						{allowOther && (
-							<div
-								className={cn(
-									"group/opt flex items-start gap-2.5 rounded-sm border px-3 py-2 transition-colors",
-									activeDraft.otherActive ? "border-ink/45 bg-soft" : "border-line bg-page hover:border-line-strong hover:bg-sidebar/55",
-								)}
-								data-ask-user-other={activeQuestion.id}
-								data-selected={activeDraft.otherActive ? "true" : "false"}
-							>
-								<Pressable
-									role={activeKind === "single" ? "radio" : "checkbox"}
-									aria-checked={activeDraft.otherActive}
-									aria-label="Other custom answer"
-									disabled={busy}
-									onClick={toggleOther}
-									data-ask-user-other-toggle=""
-								>
-									<SelectionGlyph kind={activeKind} checked={activeDraft.otherActive} />
-								</Pressable>
-								<div className="min-w-0 flex-1">
-									<Input
-													ref={otherInputRef}
-										type="text"
-										value={activeDraft.otherText}
-										disabled={busy}
-										placeholder={activeQuestion.placeholder ?? "Other — type a custom answer…"}
-										onFocus={() => {
-											if (!activeDraft.otherActive) toggleOther();
-										}}
-										onChange={(e) => handleOtherTextChange(e.target.value)}
-										data-ask-user-other-input={activeQuestion.id}
-										className="h-auto border-0 bg-transparent px-0 py-0 shadow-none focus:border-transparent focus:shadow-none"
-									/>
-								</div>
-								{options.length < 9 && (
-									<span className="mt-px shrink-0" data-ask-user-keycap={String(options.length + 1)}>
-										<KeycapGroup
-											keys={optionKeysFor(options.length + 1)}
-											active={activeDraft.otherActive}
-											elevated={heldModifier !== null}
-											title={`Press ${options.length + 1} or ${optionShortcutHint}${options.length + 1}`}
-											keycapClassName={
-												activeDraft.otherActive || heldModifier !== null
-													? undefined
-													: "group-hover/opt:border-line-strong group-hover/opt:bg-soft group-hover/opt:text-muted"
-											}
-										/>
-									</span>
-								)}
-							</div>
-						)}
-					</div>
-				)}
-
+			<QuestionCard
+				question={activeQuestion}
+				draft={activeDraft}
+				onDraftChange={(next) => updateDraft(activeQuestion.id, () => next)}
+				disabled={busy}
+				optionEnd={optionEnd}
+				otherEnd={otherEnd}
+				otherInputRef={otherInputRef}
+			>
 				{noteOpen && (
 					<div className="mt-2.5">
 						<Input
@@ -570,7 +409,7 @@ export function AskUserCard({ agentId, requestId, title, payload, busy = false, 
 						{error}
 					</div>
 				)}
-			</div>
+			</QuestionCard>
 
 			<div className="flex items-center justify-between gap-2 border-t border-line bg-sidebar/45 px-3.5 py-2">
 				<div className="flex items-center gap-1.5">
