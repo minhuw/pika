@@ -15,7 +15,6 @@ const UID: &str = "default";
 const MINUTE_MS: i64 = 60_000;
 const ROOM: &str = "eng";
 const SESSION: &str = "sess-bot";
-const MIB: i64 = 1024 * 1024;
 
 fn harness() -> WorkerHarness {
     let mut h = WorkerHarness::rfc008();
@@ -345,61 +344,110 @@ async fn post(h: &mut WorkerHarness, text: &str) {
     assert_eq!(resp.status, 200, "{}", body_str(&resp));
 }
 
-/// `(messages, first seq, last seq, bytes)` of [`ROOM`]. The bytes are those of every text column that
-/// the table has, so that a new one cannot be left out of the limit.
-fn kept(h: &WorkerHarness) -> (i64, i64, i64, i64) {
-    let texts: Vec<String> = h
-        .meta
-        .read(|r| r.query_col("SELECT name FROM pragma_table_info('relay_room_messages') WHERE type = 'TEXT'", &[]))
-        .unwrap();
-    assert!(texts.iter().any(|c| c == "reply_to"), "{texts:?}");
-    let bytes: Vec<String> = texts.iter().map(|c| format!("COALESCE(LENGTH(CAST({c} AS BLOB)), 0)")).collect();
-    let sql = format!(
-        "SELECT COUNT(*), MIN(seq), MAX(seq), SUM({}) FROM relay_room_messages WHERE room = ?1",
-        bytes.join(" + ")
-    );
-    h.meta
-        .read(|r| r.query_opt_map(&sql, sql_params!(ROOM), |row| Ok((row.col(0)?, row.col(1)?, row.col(2)?, row.col(3)?))))
-        .unwrap()
-        .unwrap()
-}
-
 #[tokio::test]
-async fn a_room_keeps_at_most_4_mib() {
+async fn a_room_keeps_its_newest_200000_messages() {
     let mut h = harness();
     create_room(&mut h, ROOM, json!([])).await;
     create_room(&mut h, "ops", json!([])).await;
-    fill_room(&h, "ops", 3, 2 * MIB);
-    // Short messages up to the limit; one of 32 KiB takes the place of many of them, at once.
-    fill_room(&h, ROOM, 1_990, 2_050);
-    let full = kept(&h);
-    assert!(full.3 < 4 * MIB && full.3 > 4 * MIB - 200_000, "{full:?}");
-    for n in 1..=8 {
-        // Two bytes for each character: the limit counts bytes.
-        post(&mut h, &"é".repeat(16_000)).await;
-        let (count, first, last, bytes) = kept(&h);
-        assert!(bytes <= 4 * MIB && bytes > 4 * MIB - 210_000, "{n}: {bytes}");
-        assert_eq!((last, count), (1_990 + n, last - first + 1), "only the oldest go");
-    }
-    assert!(kept(&h).1 > 1);
+    fill_room(&h, "ops", 3, 2048);
+    fill_room(&h, ROOM, 200_000, 16);
+    let kept = |h: &WorkerHarness| {
+        h.meta
+            .read(|r| {
+                r.query_opt_map(
+                    "SELECT COUNT(*), MIN(seq), MAX(seq) FROM relay_room_messages WHERE room = ?1",
+                    sql_params!(ROOM),
+                    |row| Ok((row.col::<i64>(0)?, row.col::<i64>(1)?, row.col::<i64>(2)?)),
+                )
+            })
+            .unwrap()
+            .unwrap()
+    };
+    assert_eq!(kept(&h), (200_000, 1, 200_000));
+    post(&mut h, "the 200001st").await;
+    assert_eq!(kept(&h), (200_000, 2, 200_001), "only the oldest message goes");
     assert_eq!(h.query_i64("SELECT COUNT(*) FROM relay_room_messages WHERE room = 'ops'", &[]), 3);
 }
 
 #[tokio::test]
-async fn a_long_reply_to_counts_against_the_4_mib() {
+async fn posting_and_listing_a_full_room_stay_on_the_primary_key() {
     let mut h = harness();
     create_room(&mut h, ROOM, json!([])).await;
-    let reply_to = "r".repeat(24 * 1024);
-    for n in 1..=200 {
-        let body = json!({ "room": ROOM, "text": "ok", "replyTo": reply_to });
-        let resp = h.post_json("/api/v1/relay/messages", vec![], body).await;
-        assert_eq!(resp.status, 200, "{}", body_str(&resp));
-        let (count, first, last, bytes) = kept(&h);
-        assert!(bytes <= 4 * MIB, "{n}: {bytes}");
-        assert_eq!((last, count), (n, last - first + 1));
+    create_room(&mut h, "ops", json!([])).await;
+    fill_room(&h, ROOM, 200_000, 16);
+    let rec = RecordingMeta::new(&h.meta);
+    let post_with_id = |id: Option<&str>| {
+        pika_backend::ws_hub::http_relay_post_message(
+            &rec,
+            &h.ws,
+            &h.clock,
+            &h.id_gen,
+            pika_backend::ws_hub::PostRelayMessageInput {
+                id: id.map(str::to_owned),
+                to: None,
+                room: Some(ROOM.to_owned()),
+                text: "one more".to_owned(),
+                urgent: false,
+                reply_to: None,
+                mentions: vec![],
+            },
+        )
+    };
+    assert_eq!(post_with_id(Some("repeat-1")).unwrap()["status"], "delivered");
+    // With the event gone (as after the 500-event ring), the repeated id is looked up in the room.
+    h.exec("DELETE FROM relay_events WHERE id = 'repeat-1'", &[]);
+    assert_eq!(post_with_id(Some("repeat-1")).unwrap()["status"], "delivered");
+    let listed = pika_backend::ws_hub::http_relay_rooms_list(&rec).unwrap();
+    let eng = listed["items"].as_array().unwrap().iter().find(|r| r["name"] == ROOM).unwrap();
+    assert_eq!((eng["messageCount"].as_i64(), eng["lastMessage"]["seq"].as_i64()), (Some(200_001), Some(200_001)));
+
+    let mut plans = Vec::new();
+    let mut saw_id_lookup = false;
+    for query in rec.take().into_iter().filter(|q| q.sql.contains("relay_room_messages")) {
+        let sql = query.sql.split_whitespace().collect::<Vec<_>>().join(" ");
+        let steps = plan(&h, &query);
+        plans.push((sql.clone(), steps.clone()));
+        if sql.contains("FROM relay_room_messages WHERE id = ?1") {
+            saw_id_lookup = true;
+        }
+        for step in &steps {
+            assert!(
+                !step.starts_with("SCAN ") && !step.contains("TEMP B-TREE"),
+                "{sql}: {steps:?}"
+            );
+            if step.starts_with("SEARCH relay_room_messages USING PRIMARY KEY") {
+                assert!(step.contains("seq"), "{sql}: {step} walks a whole room");
+            }
+        }
     }
-    let (count, _, _, bytes) = kept(&h);
-    assert!((165..=170).contains(&count) && bytes > 4 * MIB - 25 * 1024, "{count} {bytes}");
+    assert!(saw_id_lookup, "the repeated message id lookup must run");
+    assert!(!plans.is_empty());
+    for (sql, steps) in plans {
+        println!("{sql}\n  {}", steps.join("\n  "));
+    }
+}
+
+#[tokio::test]
+async fn a_full_room_trims_at_most_64_messages_per_post() {
+    let mut h = harness();
+    create_room(&mut h, ROOM, json!([])).await;
+    fill_room(&h, ROOM, 200_064, 16);
+    let span = |h: &WorkerHarness| {
+        h.meta
+            .read(|r| {
+                r.query_opt_map(
+                    "SELECT COUNT(*), MIN(seq), MAX(seq) FROM relay_room_messages WHERE room = ?1",
+                    sql_params!(ROOM),
+                    |row| Ok((row.col::<i64>(0)?, row.col::<i64>(1)?, row.col::<i64>(2)?)),
+                )
+            })
+            .unwrap()
+            .unwrap()
+    };
+    post(&mut h, "one more").await;
+    assert_eq!(span(&h), (200_001, 65, 200_065), "at most 64 old messages go per post");
+    post(&mut h, "two more").await;
+    assert_eq!(span(&h), (200_000, 67, 200_066));
 }
 
 /// The store of the harness refuses what a Durable Object refuses, so each call here also checks every
@@ -513,7 +561,7 @@ async fn the_room_list_reads_one_message_of_each_room() {
             "SEARCH r USING PRIMARY KEY (name=?)",
             "SEARCH msg USING PRIMARY KEY (room=? AND seq=?)",
             "CORRELATED SCALAR SUBQUERY 1",
-            "SEARCH relay_room_messages USING PRIMARY KEY (room=?)",
+            "SEARCH relay_room_messages USING PRIMARY KEY (room=? AND seq>?)",
         ]
     );
 }

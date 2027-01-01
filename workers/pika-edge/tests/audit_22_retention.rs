@@ -286,7 +286,7 @@ async fn audit_22_a_queued_event_stays_until_it_expires() {
 // =========================================================================
 
 #[tokio::test]
-async fn audit_22_a_room_keeps_its_newest_2000_messages_and_its_count() {
+async fn audit_22_a_room_keeps_its_messages_and_its_count() {
     let mut relay = Relay::new().await;
     relay.fill_room(ROOM, 1_999);
     relay.fill_room(OTHER_ROOM, 2_000);
@@ -295,7 +295,7 @@ async fn audit_22_a_room_keeps_its_newest_2000_messages_and_its_count() {
 
     let sent = relay.send(json!({ "room": ROOM, "text": "the 2001st" }));
     assert_eq!(sent["status"], "delivered");
-    assert_eq!(relay.room_seqs(ROOM), seqs(2..=2_001));
+    assert_eq!(relay.room_seqs(ROOM), seqs(1..=2_001));
     assert_eq!(relay.room_seqs(OTHER_ROOM), seqs(1..=2_000));
 
     let detail = relay.room_detail(ROOM).await;
@@ -333,14 +333,12 @@ async fn audit_22_a_backlog_goes_64_rows_at_a_time() {
     relay.fill_events(1_000, "delivered", Some(10));
     relay.fill_room(ROOM, 2_800);
 
-    let (mut events, mut messages) = (relay.events(), relay.room_seqs(ROOM));
+    let mut events = relay.events();
     let mut removed_by_insert = Vec::new();
     for n in 1..=30 {
         relay.post_to_room(ROOM, &format!("new {n}")).await;
         let new_seq = 1_000 + n;
         events.push((new_seq, "delivered".to_owned()));
-        let new_message = 2_800 + n;
-        messages.push(new_message);
 
         let old_events: Vec<i64> = events
             .iter()
@@ -348,23 +346,20 @@ async fn audit_22_a_backlog_goes_64_rows_at_a_time() {
             .map(|(seq, _)| *seq)
             .take(64)
             .collect();
-        let old_messages: Vec<i64> =
-            messages.iter().copied().filter(|seq| *seq <= new_message - 2_000).take(64).collect();
         events.retain(|(seq, _)| !old_events.contains(seq));
-        messages.retain(|seq| !old_messages.contains(seq));
         assert_eq!(relay.events(), events, "insert {n}");
-        assert_eq!(relay.room_seqs(ROOM), messages, "insert {n}");
-        removed_by_insert.push((old_events.len(), old_messages.len()));
+        assert_eq!(relay.room_seqs(ROOM), seqs(1..=2_800 + n), "insert {n}");
+        removed_by_insert.push(old_events.len());
     }
-    assert_eq!(removed_by_insert[0], (64, 64));
-    // Only the event or message that the new one pushes out is left to remove.
-    let (last_events, last_messages) = removed_by_insert[29];
-    assert!(last_events <= 1 && last_messages == 1, "{removed_by_insert:?}");
+    assert_eq!(removed_by_insert[0], 64);
+    // Only the event that the new one pushes out is left to remove.
+    let last_events = removed_by_insert[29];
+    assert!(last_events <= 1, "{removed_by_insert:?}");
 
     let queued_old = (1..=530).filter(|seq| seq % 10 == 0);
     let kept: Vec<i64> = queued_old.chain(531..=1_030).collect();
     assert_eq!(relay.event_seqs(), kept);
-    assert_eq!(relay.room_seqs(ROOM), seqs(831..=2_830));
+    assert_eq!(relay.room_seqs(ROOM), seqs(1..=2_830));
     assert_eq!(relay.room_detail(ROOM).await["room"]["messageCount"], 2_830);
 }
 
@@ -481,10 +476,10 @@ async fn audit_22_an_insert_that_fails_removes_nothing() {
     assert!(format!("{err:#}").contains("relay_mailbox.id"), "{err:#}");
     assert!(relay.dump() == before, "a refused mailbox entry must leave everything as it was");
 
-    // The same message with an id of its own does remove old rows.
+    // The same message with an id of its own removes the old event and keeps the room message.
     send(&h.id_gen, json!({ "room": ROOM })).unwrap();
     assert_eq!(relay.event_seqs(), seqs(65..=1_001));
-    assert_eq!(relay.room_seqs(ROOM), seqs(65..=2_801));
+    assert_eq!(relay.room_seqs(ROOM), seqs(1..=2_801));
 }
 
 // =========================================================================

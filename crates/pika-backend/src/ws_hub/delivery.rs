@@ -17,10 +17,8 @@ use super::helpers::{enrich_labels, load_device_names, send_json, set_opt, val_s
 const MIN_PREFIX_CHARS: usize = 8;
 /// Newest events that are kept; a queued event stays beyond them until it resolves.
 const KEPT_RELAY_EVENTS: i64 = 500;
-/// Newest messages of each room that are kept, as long as they fit [`KEPT_ROOM_BYTES`].
-const KEPT_ROOM_MESSAGES: i64 = 2_000;
-/// Most bytes that the messages of one room hold, over all text columns.
-const KEPT_ROOM_BYTES: i64 = 4 * 1024 * 1024;
+/// Newest messages of each room that are kept.
+const KEPT_ROOM_MESSAGES: i64 = 200_000;
 /// Old rows that one insert removes at most, so that no single message pays for a long backlog.
 const TRIM_ROWS_PER_INSERT: i64 = 64;
 
@@ -208,30 +206,6 @@ fn insert_relay_event_tx(tx: &mut dyn MetaTx, ev: &RelayEventInsert<'_>) -> anyh
          (SELECT seq FROM relay_events WHERE seq <= ?1 AND status <> 'queued' ORDER BY seq LIMIT ?2)",
         sql_params!(seq - KEPT_RELAY_EVENTS, TRIM_ROWS_PER_INSERT),
     )?;
-    Ok(())
-}
-
-/// Deletes the oldest messages of a room until the rest fits [`KEPT_ROOM_BYTES`]. All at once, unlike
-/// the trim by count: one long message can take the place of many short ones.
-fn trim_room_bytes_tx(tx: &mut dyn MetaTx, room: &str, newest_seq: i64) -> anyhow::Result<()> {
-    // `LENGTH` of TEXT counts characters, of a BLOB bytes.
-    let first_over: Option<i64> = tx.query_scalar(
-        "SELECT seq FROM ( \
-             SELECT seq, SUM(LENGTH(CAST(room AS BLOB)) + LENGTH(CAST(id AS BLOB)) \
-                 + LENGTH(CAST(from_json AS BLOB)) + LENGTH(CAST(text AS BLOB)) \
-                 + LENGTH(CAST(mentions_json AS BLOB)) + LENGTH(CAST(notified_json AS BLOB)) \
-                 + COALESCE(LENGTH(CAST(reply_to AS BLOB)), 0)) \
-                 OVER (ORDER BY seq DESC) AS kept_bytes \
-             FROM relay_room_messages WHERE room = ?1 \
-         ) WHERE kept_bytes > ?2 ORDER BY seq DESC LIMIT 1",
-        sql_params!(room, KEPT_ROOM_BYTES),
-    )?;
-    if let Some(seq) = first_over {
-        tx.execute(
-            "DELETE FROM relay_room_messages WHERE room = ?1 AND seq <= ?2 AND seq < ?3",
-            sql_params!(room, seq, newest_seq),
-        )?;
-    }
     Ok(())
 }
 
@@ -855,7 +829,6 @@ pub(super) fn deliver_room_message<M: Meta>(
              (SELECT seq FROM relay_room_messages WHERE room = ?1 AND seq <= ?2 ORDER BY seq LIMIT ?3)",
             sql_params!(target.room, seq - KEPT_ROOM_MESSAGES, TRIM_ROWS_PER_INSERT),
         )?;
-        trim_room_bytes_tx(tx, target.room, seq)?;
         insert_relay_event_tx(
             tx,
             &RelayEventInsert {

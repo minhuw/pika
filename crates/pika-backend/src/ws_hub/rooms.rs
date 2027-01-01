@@ -511,7 +511,7 @@ pub fn http_relay_rooms_list_with_options<M: Meta>(
                  FROM relay_rooms r \
                  CROSS JOIN relay_room_messages msg ON msg.room = r.name AND msg.seq = ( \
                      SELECT seq FROM relay_room_messages \
-                     WHERE room = r.name ORDER BY seq DESC LIMIT 1 \
+                     WHERE room = r.name AND seq > 0 ORDER BY seq DESC LIMIT 1 \
                  ) \
                  WHERE r.name IN ({ph})"
             );
