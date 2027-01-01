@@ -52,6 +52,7 @@ fn catalog_schema_initializes_all_tables_and_indexes() {
         "relay_rooms",
         "relay_room_members",
         "relay_room_messages",
+        "relay_room_message_deletes",
         "relay_cloud_deliveries",
         "relay_events",
         "relay_mailbox",
@@ -123,8 +124,8 @@ fn catalog_schema_initializes_all_tables_and_indexes() {
         "object_intents",
         "retired_objects",
     ];
-    assert_eq!(expected.len(), 88);
-    assert_eq!(NON_DERIVED_TABLES.len(), 61);
+    assert_eq!(expected.len(), 89);
+    assert_eq!(NON_DERIVED_TABLES.len(), 62);
     for name in expected {
         assert!(tables.contains(name), "missing table {name}");
     }
@@ -150,7 +151,7 @@ fn catalog_schema_initializes_all_tables_and_indexes() {
     ] {
         assert!(!tables.contains(removed), "legacy table {removed} must be removed");
     }
-    assert_eq!(tables.len(), 88);
+    assert_eq!(tables.len(), 89);
     // Non-derived and reindex-clear manifests must be strictly disjoint.
     let non_derived_set: BTreeSet<&str> = NON_DERIVED_TABLES.iter().copied().collect();
     for derived in REINDEX_CLEAR_TABLES {
@@ -1852,6 +1853,13 @@ fn migration_4_drops_relay_rooms_project_key_unique_and_allows_n_rooms_per_proje
             get_u64_setting(tx, SETTING_MIGRATION_ROOMS_DROP_PROJECT_KEY_UNIQUE)?,
             Some(1)
         );
+        let storage_key = tx
+            .query_scalar::<String>(
+                "SELECT storage_key FROM relay_rooms WHERE name = 'room-one'",
+                &[],
+            )?
+            .expect("room-one survives the storage_key migration");
+        assert_eq!(storage_key, "", "existing rooms fall back to their name as storage key");
         let idx_sql = tx
             .query_scalar::<String>(
                 "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'idx_relay_rooms_project' LIMIT 1",
@@ -1869,6 +1877,15 @@ fn migration_4_drops_relay_rooms_project_key_unique_and_allows_n_rooms_per_proje
                     ('room-three', 300, 300, 1, 'custom', 'proj_shared')",
             &[],
         )?;
+        assert_eq!(
+            tx.query_scalar::<String>(
+                "SELECT storage_key FROM relay_rooms WHERE name = 'room-two'",
+                &[],
+            )?
+            .as_deref(),
+            Some(""),
+            "a room inserted without a storage key gets the empty default"
+        );
         let count = tx.query_count(
             "SELECT COUNT(*) FROM relay_rooms WHERE project_key = 'proj_shared'",
             &[],

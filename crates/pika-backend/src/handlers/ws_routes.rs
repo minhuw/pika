@@ -452,7 +452,10 @@ where
             if req.method == "DELETE" {
                 return Some(
                     match http_relay_room_delete(env.meta, env.ws_transport, env.clock, &name) {
-                        Ok(true) => HttpResponse::empty(204).with_no_store(),
+                        Ok(true) => {
+                            effects.push_alarm(env.clock.now_ms());
+                            HttpResponse::empty(204).with_no_store()
+                        }
                         Ok(false) => HttpResponse::err(404, "unknown_room"),
                         Err(e) => map_hub_err(e),
                     },
@@ -567,7 +570,10 @@ where
                 resp_hub(res)
             } else {
                 match http_workspace_delete(env.meta, env.ws_transport, env.clock, &id) {
-                    Ok(true) => HttpResponse::empty(204).with_no_store(),
+                    Ok(true) => {
+                        effects.push_alarm(env.clock.now_ms());
+                        HttpResponse::empty(204).with_no_store()
+                    }
                     Ok(false) => HttpResponse::err(404, "not_found"),
                     Err(e) => map_hub_err(e),
                 }

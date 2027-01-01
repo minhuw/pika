@@ -5,7 +5,9 @@ mod common;
 use std::collections::BTreeSet;
 
 use common::{Recorded, RecordingMeta, WorkerHarness, body_str, json_body};
-use pika_backend::maintenance::{plan_alarm_jobs, run_alarm_tick};
+use pika_backend::jobs::JobMessage;
+use pika_backend::maintenance::{LEFTOVER_RETRY_MS, plan_alarm_jobs, run_alarm_tick};
+use pika_backend::split_rpc::{JobBeginRpcResp, do_job_begin};
 use pika_backend::ws_hub::{WsAttachment, WsKind, on_ws_close_at};
 use pika_core::catalog::{self, ClaimScheduleSlotOutcome, ClaimScheduleSlotParams, CloudAgentTurnBindingRow, CloudTrustClass};
 use pika_core::sql_params;
@@ -330,14 +332,19 @@ async fn the_native_tick_comes_back_for_every_overdue_claim() {
 // Room history
 // =========================================================================
 
-/// Adds messages `1..=count` of `bytes` bytes of text without the send path.
-fn fill_room(h: &WorkerHarness, room: &str, count: i64, bytes: i64) {
+/// Adds messages `1..=count` under the storage key `room`, without touching the room row.
+fn fill_room_messages(h: &WorkerHarness, room: &str, count: i64, bytes: i64) {
     h.exec(
         "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?1) \
          INSERT INTO relay_room_messages (room, seq, id, from_json, text, mentions_json, notified_json, urgent, hops, at) \
          SELECT ?2, i, ?2 || i, '{}', printf('%.*c', ?3, 'x'), '[]', '[]', 0, 0, 1 FROM n",
         sql_params!(count, room, bytes),
     );
+}
+
+/// Adds messages `1..=count` of `bytes` bytes of text without the send path.
+fn fill_room(h: &WorkerHarness, room: &str, count: i64, bytes: i64) {
+    fill_room_messages(h, room, count, bytes);
     h.exec("UPDATE relay_rooms SET next_seq = ?1 WHERE name = ?2", sql_params!(count + 1, room));
 }
 
@@ -818,6 +825,16 @@ async fn project_room_lifecycle_broadcasts_room_updated() {
     assert!(room.starts_with("proj-"), "{room}");
     let detail = json_body(&h.get(&format!("/api/v1/relay/rooms/{room}")).await);
     assert_eq!(detail["room"]["members"].as_array().unwrap().len(), 2);
+    h.exec(
+        "INSERT INTO cloud_conversations \
+         (id, lifecycle_state, init_nonce, session_id, created_at, updated_at, logical_key) \
+         VALUES ('cc_proj', 'active', 'n', 's_proj', 1, 1, ?1)",
+        sql_params!(format!("room:{room}:owner_trusted")),
+    );
+    assert_eq!(
+        h.query_i64("SELECT COUNT(*) FROM cloud_conversations WHERE id = 'cc_proj' AND logical_key IS NOT NULL", &[]),
+        1
+    );
 
     let _ = h.send_ws(&cid, json!({ "type": "agent.remove", "agentId": "ag-2" }));
     let frames = browser_frames(&h, &["b_node"]);
@@ -828,6 +845,10 @@ async fn project_room_lifecycle_broadcasts_room_updated() {
     assert_eq!(frames.len(), 1, "{frames:?}");
     assert_eq!(frames[0]["room"], json!(room));
     assert_eq!(h.query_i64("SELECT COUNT(*) FROM relay_rooms WHERE name = ?1", sql_params!(&room)), 0);
+    assert_eq!(
+        h.query_i64("SELECT COUNT(*) FROM cloud_conversations WHERE id = 'cc_proj' AND logical_key IS NULL", &[]),
+        1
+    );
 }
 
 #[tokio::test]
@@ -880,6 +901,281 @@ async fn project_room_eviction_broadcasts_room_updated() {
     assert!(rooms.contains(&new_room), "{frames:?}");
     assert_eq!(h.query_i64("SELECT COUNT(*) FROM relay_rooms WHERE name = 'proj-old-000'", &[]), 0);
     assert_eq!(h.query_i64("SELECT COUNT(*) FROM relay_rooms WHERE kind = 'project'", &[]), 200);
+}
+
+#[tokio::test]
+async fn deleting_a_large_room_hides_it_at_once_and_clears_in_batches() {
+    let mut h = harness();
+    create_room(&mut h, ROOM, json!([])).await;
+    for (id, key) in [
+        ("cc_eng_owner", "room:eng:owner_trusted"),
+        ("cc_eng_ext", "room:eng:untrusted_external"),
+        ("cc_other", "room:ops:owner_trusted"),
+    ] {
+        h.exec(
+            "INSERT INTO cloud_conversations \
+             (id, lifecycle_state, init_nonce, session_id, created_at, updated_at, logical_key) \
+             VALUES (?1, 'active', 'n', 's_' || ?1, 1, 1, ?2)",
+            sql_params!(id, key),
+        );
+    }
+    fill_room(&h, ROOM, 200_000, 16);
+    let now_ms = h.clock.now_ms();
+    h.scheduled_alarms.clear();
+    let started = std::time::Instant::now();
+    assert_eq!(h.delete(&format!("/api/v1/relay/rooms/{ROOM}")).await.status, 204);
+    let elapsed = started.elapsed();
+    assert_eq!(h.scheduled_alarms, vec![now_ms], "deleting a large room arms the maintenance alarm");
+    println!("deleted a 200,000-message room in {elapsed:?}");
+    assert!(elapsed.as_millis() < 1_000, "delete blocked for {elapsed:?}");
+    assert_eq!(h.get(&format!("/api/v1/relay/rooms/{ROOM}")).await.status, 404);
+
+    let conversations = |h: &WorkerHarness| {
+        h.meta
+            .read(|r| {
+                r.query_map(
+                    "SELECT id, logical_key, lifecycle_state FROM cloud_conversations ORDER BY id",
+                    &[],
+                    |row| {
+                        Ok((
+                            row.get_str(0)?.to_owned(),
+                            row.get_opt_str(1)?.map(str::to_owned),
+                            row.get_str(2)?.to_owned(),
+                        ))
+                    },
+                )
+            })
+            .unwrap()
+    };
+    assert_eq!(
+        conversations(&h),
+        [
+            ("cc_eng_ext".to_owned(), None, "active".to_owned()),
+            ("cc_eng_owner".to_owned(), None, "active".to_owned()),
+            ("cc_other".to_owned(), Some("room:ops:owner_trusted".to_owned()), "active".to_owned()),
+        ]
+    );
+    assert_eq!(h.query_i64("SELECT COUNT(*) FROM relay_room_message_deletes", &[]), 1);
+    assert_eq!(h.query_i64("SELECT COUNT(*) FROM relay_room_messages WHERE room = 'eng'", &[]), 200_000);
+
+    // A room of the same name starts anew; the old rows never appear in it.
+    create_room(&mut h, ROOM, json!([])).await;
+    post(&mut h, "first again").await;
+    let detail = json_body(&h.get(&format!("/api/v1/relay/rooms/{ROOM}")).await);
+    let messages = detail["messages"].as_array().unwrap();
+    assert_eq!(
+        (messages.len(), messages[0]["seq"].as_i64(), messages[0]["text"].as_str()),
+        (1, Some(1), Some("first again"))
+    );
+    assert_eq!(detail["room"]["messageCount"], 1);
+
+    // Maintenance deletes the old rows a batch at a time, arming the next tick while rows are
+    // left and stopping once the queue is empty.
+    let mut ticks = 0;
+    loop {
+        let tick_now = h.clock.now_ms();
+        let report = h.run_alarm_report("default").await;
+        ticks += 1;
+        let left = h.query_i64("SELECT COUNT(*) FROM relay_room_message_deletes", &[]);
+        if left > 0 {
+            assert!(report.ws_pruned.deleted_room_messages_has_more, "more rows wait for cleanup");
+            assert_eq!(
+                report.next_alarm_ms,
+                Some(tick_now + LEFTOVER_RETRY_MS),
+                "the alarm is armed again while rows are left"
+            );
+            assert!(ticks < 40, "cleanup did not finish in {ticks} ticks");
+            h.clock.advance(LEFTOVER_RETRY_MS);
+        } else {
+            assert!(!report.ws_pruned.deleted_room_messages_has_more);
+            assert!(
+                report.next_alarm_ms.is_none_or(|ts| ts > tick_now + LEFTOVER_RETRY_MS),
+                "the empty queue no longer arms the alarm: {:?}",
+                report.next_alarm_ms
+            );
+            break;
+        }
+    }
+    assert!(ticks < 40, "cleanup did not finish in {ticks} ticks");
+    assert_eq!(h.query_i64("SELECT COUNT(*) FROM relay_room_message_deletes", &[]), 0);
+    assert_eq!(h.query_i64("SELECT COUNT(*) FROM relay_room_messages WHERE room = 'eng'", &[]), 0);
+    let detail = json_body(&h.get(&format!("/api/v1/relay/rooms/{ROOM}")).await);
+    assert_eq!(
+        (detail["messages"].as_array().unwrap().len(), detail["room"]["messageCount"].as_i64()),
+        (1, Some(1))
+    );
+}
+
+#[tokio::test]
+async fn a_room_deleted_again_while_its_first_delete_is_queued() {
+    let mut h = harness();
+    create_room(&mut h, ROOM, json!([])).await;
+    fill_room(&h, ROOM, 10_001, 16);
+    assert_eq!(h.delete(&format!("/api/v1/relay/rooms/{ROOM}")).await.status, 204);
+    assert_eq!(
+        h.query_opt_str(
+            "SELECT storage_key FROM relay_room_message_deletes WHERE storage_key = ?1",
+            sql_params!(ROOM),
+        )
+        .as_deref(),
+        Some(ROOM),
+        "the first delete queued the room's original storage key"
+    );
+
+    // Recreate with >10,000 messages and delete again before any cleanup tick.
+    create_room(&mut h, ROOM, json!([])).await;
+    let second_key = h
+        .query_opt_str(
+            "SELECT storage_key FROM relay_rooms WHERE name = ?1",
+            sql_params!(ROOM),
+        )
+        .unwrap();
+    assert_ne!(second_key, ROOM);
+    fill_room_messages(&h, &second_key, 10_001, 16);
+    h.exec("UPDATE relay_rooms SET next_seq = ?1 WHERE name = ?2", sql_params!(10_002, ROOM));
+    let now_ms = h.clock.now_ms();
+    h.scheduled_alarms.clear();
+    assert_eq!(h.delete(&format!("/api/v1/relay/rooms/{ROOM}")).await.status, 204);
+    assert_eq!(h.scheduled_alarms, vec![now_ms]);
+    let keys = h
+        .meta
+        .read(|r| {
+            r.query_col::<String>(
+                "SELECT storage_key FROM relay_room_message_deletes ORDER BY storage_key",
+                &[],
+            )
+        })
+        .unwrap();
+    assert_eq!(keys.len(), 2, "{keys:?}");
+    assert!(keys.contains(&ROOM.to_owned()), "{keys:?}");
+    assert!(keys.contains(&second_key), "{keys:?}");
+
+    // A third room of the same name starts empty; both queued batches are cleaned up later.
+    create_room(&mut h, ROOM, json!([])).await;
+    let third_key = h
+        .query_opt_str(
+            "SELECT storage_key FROM relay_rooms WHERE name = ?1",
+            sql_params!(ROOM),
+        )
+        .unwrap();
+    assert_ne!(third_key, second_key);
+    post(&mut h, "third life").await;
+    let detail = json_body(&h.get(&format!("/api/v1/relay/rooms/{ROOM}")).await);
+    let messages = detail["messages"].as_array().unwrap();
+    assert_eq!(
+        (messages.len(), messages.first().unwrap()["text"].as_str()),
+        (1, Some("third life"))
+    );
+    let mut ticks = 0;
+    while h.query_i64("SELECT COUNT(*) FROM relay_room_message_deletes", &[]) > 0 && ticks < 10 {
+        let _ = h.run_alarm("default").await;
+        h.clock.advance(LEFTOVER_RETRY_MS);
+        ticks += 1;
+    }
+    assert!(ticks < 10, "cleanup did not finish in {ticks} ticks");
+    assert_eq!(
+        h.query_i64(
+            "SELECT COUNT(*) FROM relay_room_messages WHERE room IN (?1, ?2)",
+            sql_params!(ROOM, &second_key)
+        ),
+        0,
+        "both queued batches are gone"
+    );
+    let detail = json_body(&h.get(&format!("/api/v1/relay/rooms/{ROOM}")).await);
+    let messages = detail["messages"].as_array().unwrap();
+    assert_eq!(
+        (messages.len(), messages.first().unwrap()["text"].as_str()),
+        (1, Some("third life"))
+    );
+}
+
+#[tokio::test]
+async fn sweep_gc_asks_for_an_alarm_while_deleted_room_messages_wait() {
+    let mut h = harness();
+    let now = h.clock.now_ms();
+    let archived = now - pika_core::gc::ARCHIVED_PROJECT_ROOM_TTL_MS - 1_000;
+    h.exec(
+        "INSERT INTO relay_rooms (name, topic, created_at, updated_at, next_seq, kind, project_key, archived_at) \
+         VALUES ('proj-old', 'old', 1, 1, 10002, 'project', 'repo:github.com/o/old', ?1)",
+        sql_params!(archived),
+    );
+    fill_room_messages(&h, "proj-old", 10_001, 16);
+    let job = JobMessage::SweepGc { uid: UID.to_owned(), req_id: None };
+    let begin = do_job_begin(
+        &h.engine_cfg,
+        &h.meta,
+        &h.codec,
+        &h.clock,
+        &h.id_gen,
+        &h.prices,
+        &job,
+    )
+    .unwrap();
+    assert!(
+        matches!(begin, JobBeginRpcResp::SweepGc { deleted_room_messages_pending: true, .. }),
+        "{begin:?}"
+    );
+    assert_eq!(begin.followup_alarm_ms(now), Some(now + LEFTOVER_RETRY_MS));
+    assert_eq!(h.query_i64("SELECT COUNT(*) FROM relay_room_message_deletes", &[]), 1);
+
+    let mut ticks = 0;
+    while h.query_i64("SELECT COUNT(*) FROM relay_room_message_deletes", &[]) > 0 && ticks < 5 {
+        let _ = h.run_alarm(UID).await;
+        h.clock.advance(LEFTOVER_RETRY_MS);
+        ticks += 1;
+    }
+    assert!(ticks < 5, "cleanup did not finish in {ticks} ticks");
+    let begin = do_job_begin(
+        &h.engine_cfg,
+        &h.meta,
+        &h.codec,
+        &h.clock,
+        &h.id_gen,
+        &h.prices,
+        &job,
+    )
+    .unwrap();
+    assert!(
+        matches!(&begin, JobBeginRpcResp::SweepGc { deleted_room_messages_pending: false, .. }),
+        "{begin:?}"
+    );
+    assert_eq!(begin.followup_alarm_ms(h.clock.now_ms()), None);
+}
+
+#[tokio::test]
+async fn deleting_a_workspace_releases_its_room_conversation_keys() {
+    let mut h = harness();
+    let ws = json_body(&h.post_json("/api/v1/workspaces", vec![], json!({ "name": "Core Team" })).await);
+    let ws_id = ws["id"].as_str().unwrap().to_owned();
+    let room = ws["roomName"].as_str().unwrap().to_owned();
+    for (id, key) in [
+        ("cc_ws_owner", format!("room:{room}:owner_trusted")),
+        ("cc_ws_ext", format!("room:{room}:untrusted_external")),
+        ("cc_other", "room:other:owner_trusted".to_owned()),
+    ] {
+        h.exec(
+            "INSERT INTO cloud_conversations \
+             (id, lifecycle_state, init_nonce, session_id, created_at, updated_at, logical_key) \
+             VALUES (?1, 'active', 'n', 's_' || ?1, 1, 1, ?2)",
+            sql_params!(id, key),
+        );
+    }
+    assert_eq!(h.delete(&format!("/api/v1/workspaces/{ws_id}")).await.status, 204);
+    assert_eq!(
+        h.query_i64(
+            "SELECT COUNT(*) FROM cloud_conversations WHERE id LIKE 'cc_ws_%' AND logical_key IS NULL",
+            &[]
+        ),
+        2
+    );
+    assert_eq!(
+        h.query_i64(
+            "SELECT COUNT(*) FROM cloud_conversations WHERE id = 'cc_other' AND logical_key = 'room:other:owner_trusted'",
+            &[]
+        ),
+        1
+    );
+    assert_eq!(h.query_i64("SELECT COUNT(*) FROM relay_rooms WHERE name = ?1", sql_params!(&room)), 0);
 }
 
 /// The store of the harness refuses what a Durable Object refuses, so each call here also checks every

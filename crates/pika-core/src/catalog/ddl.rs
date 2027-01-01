@@ -20,6 +20,7 @@ pub const NON_DERIVED_TABLES: &[&str] = &[
     "relay_rooms",
     "relay_room_members",
     "relay_room_messages",
+    "relay_room_message_deletes",
     "relay_cloud_deliveries",
     "relay_events",
     "relay_mailbox",
@@ -269,6 +270,7 @@ CREATE INDEX IF NOT EXISTS memory_checkpoints_session ON memory_checkpoints(sess
 
 CREATE TABLE IF NOT EXISTS relay_rooms (
     name TEXT PRIMARY KEY,
+    storage_key TEXT NOT NULL DEFAULT '',
     topic TEXT,
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL,
@@ -306,6 +308,11 @@ CREATE TABLE IF NOT EXISTS relay_room_messages (
     hops INTEGER NOT NULL,
     at INTEGER NOT NULL,
     PRIMARY KEY (room, seq)
+) WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS relay_room_message_deletes (
+    storage_key TEXT PRIMARY KEY,
+    queued_at INTEGER NOT NULL
 ) WITHOUT ROWID;
 
 CREATE TABLE IF NOT EXISTS relay_events (

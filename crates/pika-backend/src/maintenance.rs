@@ -122,6 +122,9 @@ pub struct WsMaintenanceStats {
     /// [`catalog::run_retention_tx`] filled a batch and has more to do.
     #[serde(default)]
     pub retention_has_more: bool,
+    /// Deleted rooms still have messages to clean in later ticks.
+    #[serde(default)]
+    pub deleted_room_messages_has_more: bool,
     /// The `bot_failure` items of schedule claims that were never dispatched, to be broadcast.
     #[serde(default)]
     pub failed_schedule_items: Vec<catalog::AttentionItemRow>,
@@ -688,6 +691,7 @@ pub fn ws_maintenance_tick(tx: &mut dyn MetaTx, now_ms: i64) -> CoreResult<WsMai
             .map(|claim| project_schedule_failure_tx(tx, claim, now_ms))
             .collect::<anyhow::Result<Vec<_>>>()?;
     let retention_has_more = catalog::run_retention_tx(tx, now_ms)?;
+    let deleted_room_messages_has_more = catalog::sweep_deleted_room_messages_tx(tx)?;
 
     let dead_cutoff = now_ms.saturating_sub(ws_state::DEAD_AFTER_MS);
     let dead_relay_conns: Vec<String> = tx.query_col(
@@ -720,6 +724,7 @@ pub fn ws_maintenance_tick(tx: &mut dyn MetaTx, now_ms: i64) -> CoreResult<WsMai
         expired_rate_limits,
         pruned_attention_closed,
         retention_has_more,
+        deleted_room_messages_has_more,
         failed_schedule_items,
         dead_relay_conns,
         dead_node_conns: dead_node_set.into_iter().collect(),
@@ -1102,6 +1107,7 @@ pub fn plan_alarm_jobs<M: Meta>(
                     || links.has_more
                     || expired_released.has_more
                     || ws_pruned.retention_has_more
+                    || ws_pruned.deleted_room_messages_has_more
                     || ws_pruned.pruned_attention_closed
                         >= catalog::ATTENTION_CLOSED_PRUNE_BATCH_LIMIT;
                 let next_leftover = leftover.then(|| now_ms.saturating_add(LEFTOVER_RETRY_MS));
@@ -1209,6 +1215,7 @@ impl<M: Meta, O: Objects> AlarmTick<'_, M, O> {
         let now_ms = self.now_ms;
         self.report.ws_pruned = self.tx(|tx| Ok(ws_maintenance_tick(tx, now_ms)?))?;
         self.leftover |= self.report.ws_pruned.retention_has_more
+            || self.report.ws_pruned.deleted_room_messages_has_more
             || self.report.ws_pruned.pruned_attention_closed
                 >= catalog::ATTENTION_CLOSED_PRUNE_BATCH_LIMIT;
         Ok(())

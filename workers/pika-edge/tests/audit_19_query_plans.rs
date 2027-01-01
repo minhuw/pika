@@ -1038,6 +1038,9 @@ const MAINTENANCE: &[Allowed] = &[
     allow("c.status = 'claimed' WHERE c.retry_until_ms <= ?1", "SCAN b", "one row for each Bot"),
     allow("SELECT MIN(c.retry_until_ms) FROM bots b", "SEARCH b USING PRIMARY KEY", "one row for each Bot"),
     allow("SELECT MIN(day) FROM visitor_views", "SEARCH visitor_views USING PRIMARY KEY", "stops at the first row, because the key begins with the day"),
+    allow("SELECT storage_key FROM relay_room_message_deletes", "SCAN relay_room_message_deletes", "the few deleted rooms waiting for cleanup"),
+    allow("SELECT storage_key FROM relay_room_message_deletes", "USE TEMP B-TREE FOR ORDER BY", "sorts the few deleted rooms"),
+    allow("SELECT 1 FROM relay_room_message_deletes", "SCAN relay_room_message_deletes", "checks whether any deleted room is queued"),
 ];
 
 /// An archived project room that retention removes takes its notes with it.
@@ -1142,6 +1145,7 @@ const BUSY_TICK: &[Allowed] = &[
     allow("SELECT key, upload_id FROM object_intents", "SCAN object_intents", "one row for each upload that is not committed"),
     allow("SELECT key, upload_id FROM object_intents", "USE TEMP B-TREE FOR ORDER BY", "sorts the expired uploads"),
     MEMORY_NOTES_ARCHIVED,
+    allow("UPDATE cloud_conversations SET logical_key", "SCAN cloud_conversations", "clears room keys of the few Bot conversations"),
 ];
 
 const BY_STREAM_KEY: (&str, &str) =

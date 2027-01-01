@@ -14,6 +14,7 @@ use pika_backend::crypto::test_p256_keypair_and_sign;
 use pika_backend::handlers::{
     DispatchEffects, HandlerContext, HttpRequest, HttpResponse, handle_http_request_with_ctx,
 };
+use pika_backend::maintenance::AlarmTickReport;
 use pika_backend::nodes_v2::NoopTurnHttpClient;
 use pika_backend::telemetry_api::TelemetryState;
 use pika_core::catalog;
@@ -826,6 +827,7 @@ pub struct WorkerHarness {
     pub ws: TestWsTransport,
     pub assets: MapUiAssets,
     pub queued: Vec<(JobMessage, Option<u64>)>,
+    pub scheduled_alarms: Vec<i64>,
     pub telemetry: TelemetryState,
     pub is_wasm: bool,
     pub db_size_bytes: Option<u64>,
@@ -860,6 +862,7 @@ impl WorkerHarness {
             ws: TestWsTransport::new(),
             assets,
             queued: Vec::new(),
+            scheduled_alarms: Vec::new(),
             telemetry: TelemetryState::new(),
             is_wasm: true,
             db_size_bytes: None,
@@ -948,6 +951,9 @@ impl WorkerHarness {
             }
         }
         self.queued.append(&mut effects.queued_jobs);
+        if let Some(at_ms) = effects.schedule_alarm_ms {
+            self.scheduled_alarms.push(at_ms);
+        }
         resp
     }
 
@@ -1089,6 +1095,10 @@ impl WorkerHarness {
     }
 
     pub async fn run_alarm(&mut self, uid: &str) {
+        let _ = self.run_alarm_report(uid).await;
+    }
+
+    pub async fn run_alarm_report(&mut self, uid: &str) -> AlarmTickReport {
         on_alarm_ws(&self.meta, &self.ws, self.clock.now_ms()).expect("ws alarm");
         let report = run_alarm_tick(&self.engine_cfg, &self.meta, &self.objs, &self.codec, &self.clock, &self.id_gen, &self.sems, &self.prices, uid)
             .await
@@ -1099,6 +1109,7 @@ impl WorkerHarness {
                 pika_backend::ws_hub::broadcast_room_updated(&self.ws, room);
             }
         }
+        report
     }
 
     pub fn query_i64(&self, sql: &str, params: &[SqlVal]) -> i64 {

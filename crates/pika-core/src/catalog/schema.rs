@@ -42,6 +42,8 @@ pub const SETTING_MIGRATION_CLOUD_CONV_RELEASED_STATE: &str = "migration:cloud_c
 /// may bind to one logical `Project`.
 pub const SETTING_MIGRATION_ROOMS_DROP_PROJECT_KEY_UNIQUE: &str =
     "migration:rooms_drop_project_key_unique";
+/// Set once `relay_rooms.storage_key` exists (deleted-room recreations start under a fresh key).
+const SETTING_MIGRATION_ROOMS_STORAGE_KEY: &str = "migration:rooms_storage_key";
 /// Migration 5 (`RFC-016` §6.1 & §7.1): one-shot transactional decrypt + re-encrypt collapse of
 /// `vault:magpie`, `vault:magpie_cloud`, and `vault:cloud_providers` into unified `vault:providers`.
 /// Executed by `pika_backend::vault::ensure_vault_providers_migrated` (outside `init_schema` since
@@ -485,6 +487,21 @@ pub fn init_schema(tx: &mut dyn MetaTx) -> Result<()> {
              WHERE status IN ('pending', 'dispatched');",
         )?;
         set_u64_setting(tx, SETTING_MIGRATION_ROOMS_DROP_PROJECT_KEY_UNIQUE, 1)?;
+    }
+
+    if get_u64_setting(tx, SETTING_MIGRATION_ROOMS_STORAGE_KEY)?.is_none() {
+        let rooms_ddl: String = tx
+            .query_scalar(
+                "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'relay_rooms'",
+                &[],
+            )?
+            .unwrap_or_default();
+        if !rooms_ddl.is_empty() && !ddl_has_column(&rooms_ddl, "storage_key") {
+            tx.execute_batch(
+                "ALTER TABLE relay_rooms ADD COLUMN storage_key TEXT NOT NULL DEFAULT '';",
+            )?;
+        }
+        set_u64_setting(tx, SETTING_MIGRATION_ROOMS_STORAGE_KEY, 1)?;
     }
 
     // Additive tri-state `sessions.project_id` + `sessions.project_id_explicit` columns for M:N

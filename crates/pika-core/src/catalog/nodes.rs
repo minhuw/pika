@@ -420,12 +420,7 @@ pub fn sweep_expired_archived_project_rooms_with_deleted(
     let mut deleted = 0usize;
     let mut deleted_rooms = BTreeSet::new();
     for name in names {
-        let p = sql_params!(&name);
-        tx.execute("DELETE FROM relay_cloud_deliveries WHERE room = ?1", p)?;
-        tx.execute("DELETE FROM relay_room_messages WHERE room = ?1", p)?;
-        tx.execute("DELETE FROM relay_room_members WHERE room = ?1", p)?;
-        deleted += tx.execute("DELETE FROM relay_rooms WHERE name = ?1", p)?;
-        crate::gc::delete_room_memory_scope(tx, &name)?;
+        deleted += super::rooms::delete_relay_room_tx(tx, &name, 0)?;
         deleted_rooms.insert(name);
     }
     Ok((

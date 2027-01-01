@@ -13,8 +13,8 @@ use super::agents::{
 use super::handles::assign_handles_tx;
 use super::helpers::{send_to_node_conns, slugify_ascii};
 use super::rooms::{
-    RoomTracker, allocate_managed_room_name, broadcast_room_updates, delete_room_cascade_tx,
-    room_rep_tx,
+    RoomTracker, allocate_managed_room_name, allocate_room_storage_key_tx, broadcast_room_updates,
+    delete_room_cascade_tx, room_rep_tx,
 };
 use super::{HubHttpError, MAX_ROOMS_PER_KIND, WsKind, WsTransport};
 
@@ -271,6 +271,7 @@ pub fn http_workspace_create<M: Meta>(
 
         // Collision-safe room name allocation: NEVER hijacks pre-existing custom `ws-*` rooms.
         let room_name = allocate_managed_room_name(tx, "ws-", &slug, &id)?;
+        let storage_key = allocate_room_storage_key_tx(tx, id_gen, &room_name, now)?;
 
         tx.execute(
             "INSERT INTO workspaces (id, slug, name, room_name, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?5)",
@@ -278,9 +279,9 @@ pub fn http_workspace_create<M: Meta>(
         )?;
         tx.execute(
             "INSERT INTO relay_rooms \
-             (name, topic, created_at, updated_at, representative, next_seq, kind, workspace_id, project_key, archived_at) \
-             VALUES (?1, ?2, ?3, ?3, NULL, 1, 'workspace', ?4, NULL, NULL)",
-            sql_params!(&room_name, &name, now, &id),
+             (name, storage_key, topic, created_at, updated_at, representative, next_seq, kind, workspace_id, project_key, archived_at) \
+             VALUES (?1, ?2, ?3, ?4, ?4, NULL, 1, 'workspace', ?5, NULL, NULL)",
+            sql_params!(&room_name, &storage_key, &name, now, &id),
         )?;
 
         Ok(Ok(build_workspace_json_tx(
@@ -360,7 +361,7 @@ pub fn http_workspace_delete<M: Meta>(
                 "UPDATE node_agents SET workspace_id = NULL, updated_at = ?1 WHERE workspace_id = ?2",
                 sql_params!(now, id),
             )?;
-            delete_room_cascade_tx(tx, &room_name)?;
+            delete_room_cascade_tx(tx, &room_name, now)?;
             tx.execute("DELETE FROM workspaces WHERE id = ?1", sql_params!(id))?;
             let updates = tracker.changes_tx(tx)?;
 

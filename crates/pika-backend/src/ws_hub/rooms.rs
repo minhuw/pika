@@ -141,22 +141,46 @@ pub(super) fn room_rep_tx(tx: &dyn MetaRead, room: &str) -> anyhow::Result<Optio
         .flatten())
 }
 
-pub(super) fn delete_room_cascade_tx(tx: &mut dyn MetaTx, room: &str) -> anyhow::Result<usize> {
-    tx.execute(
-        "DELETE FROM relay_cloud_deliveries WHERE room = ?1",
+pub(super) fn room_storage_key_tx(tx: &dyn MetaRead, room: &str) -> anyhow::Result<String> {
+    let key = tx.query_scalar::<String>(
+        "SELECT storage_key FROM relay_rooms WHERE name = ?1",
         sql_params!(room),
     )?;
-    tx.execute(
-        "DELETE FROM relay_room_messages WHERE room = ?1",
-        sql_params!(room),
-    )?;
-    tx.execute(
-        "DELETE FROM relay_room_members WHERE room = ?1",
-        sql_params!(room),
-    )?;
-    let deleted = tx.execute("DELETE FROM relay_rooms WHERE name = ?1", sql_params!(room))?;
-    pika_core::gc::delete_room_memory_scope(tx, room)?;
-    Ok(deleted)
+    Ok(key.filter(|k| !k.is_empty()).unwrap_or_else(|| room.to_owned()))
+}
+
+/// Fresh internal key for a room created while a deleted room's old messages still wait for cleanup.
+pub(super) fn allocate_room_storage_key_tx(
+    tx: &dyn MetaRead,
+    id_gen: &dyn IdGen,
+    name: &str,
+    now_ms: i64,
+) -> anyhow::Result<String> {
+    if !tx.exists(
+        "SELECT 1 FROM relay_room_message_deletes WHERE storage_key = ?1",
+        sql_params!(name),
+    )? {
+        return Ok(name.to_owned());
+    }
+    let candidate = format!("{name}\u{1f}{}", id_gen.next_ulid(now_ms));
+    if tx.exists(
+        "SELECT 1 FROM relay_room_message_deletes WHERE storage_key = ?1",
+        sql_params!(&candidate),
+    )? || tx.exists(
+        "SELECT 1 FROM relay_rooms WHERE storage_key = ?1",
+        sql_params!(&candidate),
+    )? {
+        anyhow::bail!("storage key collision for room {name}");
+    }
+    Ok(candidate)
+}
+
+pub(super) fn delete_room_cascade_tx(
+    tx: &mut dyn MetaTx,
+    room: &str,
+    now_ms: i64,
+) -> anyhow::Result<usize> {
+    pika_core::catalog::delete_relay_room_tx(tx, room, now_ms)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -499,10 +523,11 @@ pub(super) fn build_room_summary_from_row_tx(
         (c.opt_str()?, c.opt_str()?, c.take::<Option<i64>>()?);
 
     let members = query_room_members_json_tx(tx, rname)?;
+    let storage_key = room_storage_key_tx(tx, rname)?;
     let last_msg = tx.query_opt_map(
         "SELECT id, seq, from_json, text, mentions_json, notified_json, urgent, reply_to, hops, at \
          FROM relay_room_messages WHERE room = ?1 ORDER BY seq DESC LIMIT 1",
-        sql_params!(rname),
+        sql_params!(&storage_key),
         |mr| parse_room_message_row(mr, rname, dev_names, handles),
     )?;
 
@@ -613,11 +638,13 @@ pub fn http_relay_rooms_list_with_options<M: Meta>(
             // One step down the primary key `(room, seq)` for each room, however many messages it has.
             let msg_sql = format!(
                 "SELECT msg.id, msg.seq, msg.from_json, msg.text, msg.mentions_json, \
-                 msg.notified_json, msg.urgent, msg.reply_to, msg.hops, msg.at, msg.room \
+                 msg.notified_json, msg.urgent, msg.reply_to, msg.hops, msg.at, r.name \
                  FROM relay_rooms r \
-                 CROSS JOIN relay_room_messages msg ON msg.room = r.name AND msg.seq = ( \
+                 CROSS JOIN relay_room_messages msg ON msg.room = CASE WHEN r.storage_key = '' THEN r.name ELSE r.storage_key END \
+                 AND msg.seq = ( \
                      SELECT seq FROM relay_room_messages \
-                     WHERE room = r.name AND seq > 0 ORDER BY seq DESC LIMIT 1 \
+                     WHERE room = CASE WHEN r.storage_key = '' THEN r.name ELSE r.storage_key END \
+                     AND seq > 0 ORDER BY seq DESC LIMIT 1 \
                  ) \
                  WHERE r.name IN ({ph})"
             );
@@ -674,6 +701,7 @@ fn read_room_detail_tx(
         return Ok(None);
     };
     let rname = room_row.get_str(0)?.to_owned();
+    let storage_key = room_storage_key_tx(tx, &rname)?;
     let dev_names = load_device_names(tx)?;
     let handles = load_session_handles_tx(tx)?;
     let room_summary = build_room_summary_from_row_tx(tx, &room_row, &dev_names, &handles)?;
@@ -689,7 +717,7 @@ fn read_room_detail_tx(
          + LENGTH(CAST(text AS BLOB)) + LENGTH(CAST(mentions_json AS BLOB)) \
          + LENGTH(CAST(notified_json AS BLOB)) + COALESCE(LENGTH(CAST(reply_to AS BLOB)), 0) \
          FROM relay_room_messages WHERE room = ?1 AND seq > ?2 AND seq < ?3 ORDER BY seq DESC LIMIT ?4",
-        sql_params!(&rname, after, before, i64::try_from(limit)?),
+        sql_params!(&storage_key, after, before, i64::try_from(limit)?),
     )?;
     let mut included_seqs: Vec<i64> = Vec::with_capacity(size_rows.len());
     let mut page_bytes: i64 = 0;
@@ -706,7 +734,7 @@ fn read_room_detail_tx(
             let rows = tx.query(
                 "SELECT id, seq, from_json, text, mentions_json, notified_json, urgent, reply_to, hops, at \
                  FROM relay_room_messages WHERE room = ?1 AND seq >= ?2 AND seq <= ?3 ORDER BY seq DESC",
-                sql_params!(&rname, oldest, newest),
+                sql_params!(&storage_key, oldest, newest),
             )?;
             rows.iter()
                 .rev()
@@ -719,7 +747,7 @@ fn read_room_detail_tx(
         Some(seq) => tx
             .exists(
                 "SELECT 1 FROM relay_room_messages WHERE room = ?1 AND seq > ?2 AND seq < ?3 LIMIT 1",
-                sql_params!(&rname, after, seq),
+                sql_params!(&storage_key, after, seq),
             )?
             .then_some(seq),
         None => None,
@@ -854,15 +882,21 @@ pub fn http_relay_room_create<M: Meta>(
         }
 
         let initial_topic = topic_update.clone().flatten();
+        let storage_key = if room_exists {
+            String::new()
+        } else {
+            allocate_room_storage_key_tx(tx, id_gen, &clean, now)?
+        };
         tx.execute(
-            "INSERT INTO relay_rooms (name, topic, created_at, updated_at, representative, next_seq, kind, project_key) \
-             VALUES (?1, ?2, ?3, ?3, ?4, 1, 'custom', ?5) \
+            "INSERT INTO relay_rooms (name, storage_key, topic, created_at, updated_at, representative, next_seq, kind, project_key) \
+             VALUES (?1, ?2, ?3, ?4, ?4, ?5, 1, 'custom', ?6) \
              ON CONFLICT(name) DO UPDATE SET \
              representative = COALESCE(excluded.representative, relay_rooms.representative), \
              project_key = COALESCE(excluded.project_key, relay_rooms.project_key), \
              updated_at = excluded.updated_at",
             sql_params!(
                 &clean,
+                &storage_key,
                 initial_topic,
                 now,
                 representative.as_deref(),
@@ -958,7 +992,7 @@ pub fn http_relay_room_delete<M: Meta>(
             } else {
                 Vec::new()
             };
-            let n = delete_room_cascade_tx(tx, &clean)?;
+            let n = delete_room_cascade_tx(tx, &clean, now)?;
             Ok(Ok((n > 0, rep_opt.is_some(), notify_conns)))
         })
         .map_err(HubHttpError::from_err)??;
@@ -1200,10 +1234,11 @@ fn room_member_apply_inner<M: Meta>(
                     };
 
                     if room_row.is_none() {
+                        let storage_key = allocate_room_storage_key_tx(tx, id_gen, &clean_room, now)?;
                         tx.execute(
-                            "INSERT INTO relay_rooms (name, topic, created_at, updated_at, representative, next_seq, kind) \
-                             VALUES (?1, ?2, ?3, ?3, NULL, 1, 'custom')",
-                            sql_params!(&clean_room, clean_topic.as_deref(), now),
+                            "INSERT INTO relay_rooms (name, storage_key, topic, created_at, updated_at, representative, next_seq, kind) \
+                             VALUES (?1, ?2, ?3, ?4, ?4, NULL, 1, 'custom')",
+                            sql_params!(&clean_room, &storage_key, clean_topic.as_deref(), now),
                         )?;
                     } else if let Some(ref t) = clean_topic {
                         tx.execute(

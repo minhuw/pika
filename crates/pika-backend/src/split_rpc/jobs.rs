@@ -59,6 +59,8 @@ pub enum JobBeginRpcResp {
         has_more_sweeps: bool,
         #[serde(default)]
         deleted_rooms: std::collections::BTreeSet<String>,
+        #[serde(default)]
+        deleted_room_messages_pending: bool,
     },
     /// `Seal` Stage-1 plan (`inline_bytes` stripped; QueueWorker lazily fetches inline chunks via
     /// `/__internal/read-tail-chunk` one chunk at a time while holding `QueueSealSlice`).
@@ -102,12 +104,19 @@ impl JobBeginRpcResp {
             | Self::CompactSplits {
                 lease_expires_at, ..
             } => Some(*lease_expires_at),
-            Self::CompletedInDo { has_more: true, .. } => Some(now_ms.saturating_add(1_000)),
+            Self::CompletedInDo { has_more: true, .. }
+            | Self::SweepGc {
+                deleted_room_messages_pending: true,
+                ..
+            } => Some(now_ms.saturating_add(1_000)),
             Self::Quarantined { .. }
             | Self::CompletedInDo {
                 has_more: false, ..
             }
-            | Self::SweepGc { .. } => None,
+            | Self::SweepGc {
+                deleted_room_messages_pending: false,
+                ..
+            } => None,
         }
     }
 }
@@ -157,7 +166,7 @@ pub fn do_job_begin<M: Meta>(
         }
         JobMessage::SweepGc { .. } => {
             let batch_limit = DO_MAX_SQL_LIMIT;
-            let (expired_intents, has_more_sweeps, deleted_rooms) = meta
+            let (expired_intents, has_more_sweeps, deleted_rooms, deleted_room_messages_pending) = meta
                 .tx(|tx| {
                     let mut t = tx.tagged_tx(QueryTag::GcSweep);
                     let exp = catalog::expire_intents_to_retired_bounded(
@@ -176,7 +185,13 @@ pub fn do_job_begin<M: Meta>(
                         now_ms,
                         catalog::CLOUD_IDEMPOTENCY_SWEEP_LIMIT,
                     )?;
-                    Ok((exp.count, exp.has_more || rooms.has_more || idem.has_more, deleted_rooms))
+                    let pending = t.exists("SELECT 1 FROM relay_room_message_deletes LIMIT 1", &[])?;
+                    Ok((
+                        exp.count,
+                        exp.has_more || rooms.has_more || idem.has_more,
+                        deleted_rooms,
+                        pending,
+                    ))
                 })
                 .map_err(CoreError::Internal)?;
             let due = meta
@@ -192,6 +207,7 @@ pub fn do_job_begin<M: Meta>(
                 due,
                 has_more_sweeps,
                 deleted_rooms,
+                deleted_room_messages_pending,
             })
         }
         JobMessage::CloudMaintenance { .. } => Ok(JobBeginRpcResp::CompletedInDo {

@@ -601,7 +601,7 @@ pub(super) fn deliver_room_message<M: Meta>(
             Ok(Err(outcome))
         };
         let Some(rrow) = tx.query_opt(
-            "SELECT next_seq, archived_at FROM relay_rooms WHERE name = ?1",
+            "SELECT next_seq, archived_at, storage_key FROM relay_rooms WHERE name = ?1",
             sql_params!(target.room),
         )?
         else {
@@ -609,6 +609,11 @@ pub(super) fn deliver_room_message<M: Meta>(
         };
         let seq = rrow.get_i64(0)?;
         let archived = rrow.get_opt_i64(1)?.is_some();
+        let storage_key = rrow
+            .get_opt_str(2)?
+            .filter(|key| !key.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| target.room.to_owned());
         if let Some(s) = target.sender_sid
             && !tx.exists(
                 "SELECT 1 FROM relay_room_members WHERE room = ?1 AND session_id = ?2",
@@ -632,7 +637,7 @@ pub(super) fn deliver_room_message<M: Meta>(
                 {
                     let notified_raw = tx.query_scalar::<String>(
                         "SELECT notified_json FROM relay_room_messages WHERE room = ?1 AND id = ?2 LIMIT 1",
-                        sql_params!(target.room, msg.msg_id),
+                        sql_params!(&storage_key, msg.msg_id),
                     )?;
                     return Ok(Err(RoomSendOutcome::Delivered {
                         notified: parse_notified_vec(notified_raw.as_deref()),
@@ -651,7 +656,7 @@ pub(super) fn deliver_room_message<M: Meta>(
             )? {
                 let existing_room = rm.get_str(0)?;
                 let existing_from = rm.get_str(1)?;
-                if existing_room == target.room
+                if existing_room == storage_key.as_str()
                     && same_sender(existing_from, msg.from_val, msg.from_json)
                 {
                     return Ok(Err(RoomSendOutcome::Delivered {
@@ -811,7 +816,7 @@ pub(super) fn deliver_room_message<M: Meta>(
         tx.execute(
             "INSERT INTO relay_room_messages (room, seq, id, from_json, text, mentions_json, notified_json, urgent, reply_to, hops, at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
             sql_params!(
-                target.room,
+                &storage_key,
                 seq,
                 msg.msg_id,
                 msg.from_json,
@@ -828,7 +833,7 @@ pub(super) fn deliver_room_message<M: Meta>(
         tx.execute(
             "DELETE FROM relay_room_messages WHERE room = ?1 AND seq IN \
              (SELECT seq FROM relay_room_messages WHERE room = ?1 AND seq <= ?2 ORDER BY seq LIMIT ?3)",
-            sql_params!(target.room, seq - KEPT_ROOM_MESSAGES, TRIM_ROWS_PER_INSERT),
+            sql_params!(&storage_key, seq - KEPT_ROOM_MESSAGES, TRIM_ROWS_PER_INSERT),
         )?;
         insert_relay_event_tx(
             tx,

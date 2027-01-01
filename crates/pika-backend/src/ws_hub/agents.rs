@@ -12,9 +12,9 @@ use super::helpers::{
     lookup_online_or_session_tx, val_bool, val_str, val_str_cap, valid_session_id,
 };
 use super::rooms::{
-    RoomMemberUpsert, RoomTracker, allocate_managed_room_name, delete_room_cascade_tx,
-    detach_sessions_from_rooms_tx, normalize_project_room_slug, room_rep_tx, upsert_room_member_tx,
-    watch_session_rooms_tx,
+    RoomMemberUpsert, RoomTracker, allocate_managed_room_name, allocate_room_storage_key_tx,
+    delete_room_cascade_tx, detach_sessions_from_rooms_tx, normalize_project_room_slug, room_rep_tx,
+    room_storage_key_tx, upsert_room_member_tx, watch_session_rooms_tx,
 };
 use super::{HubHttpError, MAX_ROOMS_PER_KIND};
 
@@ -154,10 +154,11 @@ pub(super) fn reconcile_project_room_tx(
         let room_name = row.get_str(0)?.to_owned();
         tracker.watch_tx(tx, &room_name)?;
         let next_seq = row.get_i64(1).unwrap_or(1);
+        let storage_key = room_storage_key_tx(tx, &room_name)?;
         let has_messages = next_seq > 1
             || tx.exists(
                 "SELECT 1 FROM relay_room_messages WHERE room = ?1 LIMIT 1",
-                sql_params!(&room_name),
+                sql_params!(&storage_key),
             )?;
         // Peers can share room notes without ever posting: live notes are content too.
         let has_content = has_messages
@@ -170,7 +171,7 @@ pub(super) fn reconcile_project_room_tx(
             sql_params!(&room_name),
         )?;
         if !has_content {
-            delete_room_cascade_tx(tx, &room_name)?;
+            delete_room_cascade_tx(tx, &room_name, now_ms)?;
         } else {
             tx.execute(
                 "UPDATE relay_rooms \
@@ -223,18 +224,19 @@ pub(super) fn reconcile_project_room_tx(
                         return Ok(());
                     };
                     tracker.watch_tx(tx, &evict_name)?;
-                    delete_room_cascade_tx(tx, &evict_name)?;
+                    delete_room_cascade_tx(tx, &evict_name, now_ms)?;
                 }
                 let display_name = active_agents.iter().find_map(|a| a.project_name.as_deref());
                 let slug = normalize_project_room_slug(display_name, project_key);
                 let allocated = allocate_managed_room_name(tx, "proj-", &slug, project_key)?;
                 tracker.watch_tx(tx, &allocated)?;
+                let storage_key = allocate_room_storage_key_tx(tx, id_gen, &allocated, now_ms)?;
                 let topic = display_name.map(|d| format!("Project {d}"));
                 tx.execute(
                     "INSERT INTO relay_rooms \
-                     (name, topic, created_at, updated_at, representative, next_seq, kind, workspace_id, project_key, archived_at) \
-                     VALUES (?1, ?2, ?3, ?3, NULL, 1, 'project', NULL, ?4, NULL)",
-                    sql_params!(&allocated, topic.as_deref(), now_ms, project_key),
+                     (name, storage_key, topic, created_at, updated_at, representative, next_seq, kind, workspace_id, project_key, archived_at) \
+                     VALUES (?1, ?2, ?3, ?4, ?4, NULL, 1, 'project', NULL, ?5, NULL)",
+                    sql_params!(&allocated, &storage_key, topic.as_deref(), now_ms, project_key),
                 )?;
                 allocated
             }

@@ -793,14 +793,14 @@ describe("doc-rot guards", () => {
 			"classified tables missing from ddl.rs CREATE TABLE statements",
 		).toEqual([]);
 
-		expect(nonDerived).toHaveLength(61);
+		expect(nonDerived).toHaveLength(62);
 		expect(derived).toHaveLength(22);
 		expect(rawStorage).toHaveLength(5);
-		expect(ddlTables).toHaveLength(88);
+		expect(ddlTables).toHaveLength(89);
 
 		const spec = readFileSync(path.join(repoRoot, "docs/specs/SPEC.md"), "utf8");
-		expect(spec).toContain("88 catalog tables");
-		expect(spec).toContain("61 `NON_DERIVED_TABLES`");
+		expect(spec).toContain("89 catalog tables");
+		expect(spec).toContain("62 `NON_DERIVED_TABLES`");
 		expect(spec).toContain("22 `REINDEX_CLEAR_TABLES`");
 	});
 

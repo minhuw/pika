@@ -18,6 +18,7 @@ mod cloud;
 mod ddl;
 mod nodes;
 mod retention;
+mod rooms;
 mod schema;
 mod search;
 mod sessions;
@@ -193,6 +194,10 @@ pub use nodes::{
     sweep_expired_archived_project_rooms_bounded,
     sweep_expired_archived_project_rooms_with_deleted,
     take_pkce_code, touch_owner_token, upsert_node_channel, upsert_relay_presence,
+};
+pub use rooms::{
+    ROOM_MESSAGE_DELETE_BATCH, delete_relay_room_tx, release_room_conversation_keys_tx,
+    sweep_deleted_room_messages_tx,
 };
 pub use retention::{
     ATTENTION_ITEMS_RETENTION_MS, CLOUD_OP_EXPIRY_PREFIX, CONTROL_PLANE_RETENTION_MS,

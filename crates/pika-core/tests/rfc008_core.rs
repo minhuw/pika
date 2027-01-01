@@ -482,6 +482,12 @@ async fn sweep_gc_deletes_archived_project_rooms_older_than_30_days_only() {
                 &[SqlVal::Int(now - ARCHIVED_PROJECT_ROOM_TTL_MS - 1_000)],
             )?;
             tx.execute(
+                "INSERT INTO cloud_conversations \
+                 (id, lifecycle_state, init_nonce, session_id, created_at, updated_at, logical_key) \
+                 VALUES ('cc_old', 'active', 'n', 's_old', 1, 1, 'room:proj-old:owner_trusted')",
+                &[],
+            )?;
+            tx.execute(
                 "INSERT INTO relay_room_messages (room, seq, id, from_json, text, mentions_json, notified_json, urgent, hops, at) \
                  VALUES ('proj-old', 1, 'm1', '{}', 'hi', '[]', '[]', 0, 0, 1)",
                 &[],
@@ -519,4 +525,15 @@ async fn sweep_gc_deletes_archived_project_rooms_older_than_30_days_only() {
     h.clock.set(now + ARCHIVED_PROJECT_ROOM_TTL_MS);
     sweep_gc(&h.cfg, &h.meta, &h.objs, &h.clock, 100).await.unwrap();
     assert!(!h.meta.exists("SELECT 1 FROM relay_rooms WHERE name = 'proj-recent'", &[]));
+    let old_key = h
+        .meta
+        .read(|r| {
+            Ok(r.query_opt(
+                "SELECT logical_key FROM cloud_conversations WHERE id = 'cc_old'",
+                &[],
+            )?
+            .and_then(|row| row.get_opt_str(0).ok().flatten().map(str::to_owned)))
+        })
+        .unwrap();
+    assert_eq!(old_key, None);
 }
