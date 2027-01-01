@@ -28,12 +28,12 @@ function makeRelay() {
 	const bridge = relay.createWorkerBridge();
 	const workerFrames: Record<string, unknown>[] = [];
 	bridge.onConnect("agent-1", "sess-1", "h1", {}, (frame) => workerFrames.push(frame), () => {});
-	return { bridge, sent, workerFrames };
+	return { bridge, sent, workerFrames, relay };
 }
 
 describe("worker relay frame allowlist", () => {
-	it("forwards only session relay frame types and binds identity to the worker session", () => {
-		const { bridge, sent } = makeRelay();
+	it("forwards only session relay frame types and binds identity to the worker session", async () => {
+		const { bridge, sent, relay } = makeRelay();
 		expect([...WORKER_RELAY_FRAME_TYPES].sort()).toEqual(["ack", "pong", "send", "state"]);
 		for (const type of ["send", "ack", "state", "pong"]) expect(isAllowedWorkerRelayFrame({ type })).toBe(true);
 		for (const type of ["handoff", "hello", "agent.remove", "agent.upsert", "agent.sync", "session.upsert", "session.remove", "board_update", "room.join", "room.leave", "workspace.sync", "unknown", ""]) {
@@ -41,17 +41,18 @@ describe("worker relay frame allowlist", () => {
 		}
 		expect([isAllowedWorkerRelayFrame(null), isAllowedWorkerRelayFrame([]), isAllowedWorkerRelayFrame("send"), isAllowedWorkerRelayFrame({})]).toEqual([false, false, false, false]);
 
+		await relay.handleIncomingFrame({ type: "message", toSessionId: "sess-1", messageId: "m1", text: "hi" });
 		bridge.onSend("h1", { type: "send", clientId: "c1", text: "hi", hops: 1, fromSessionId: "other", sessionId: "other" });
 		bridge.onSend("h1", { type: "ack", id: "m1", sessionId: "other" });
 		bridge.onSend("h1", { type: "state", state: "busy", sessionId: "other" });
 		bridge.onSend("h1", { type: "pong", fromSessionId: "other" });
 		expect(sent).toEqual([
 			{ type: "send", clientId: "c1", text: "hi", hops: 1, fromSessionId: "sess-1" },
-			{ type: "ack", id: "m1", fromSessionId: "sess-1" },
+			{ type: "ack", sessionId: "sess-1", messageId: "m1" },
 			{ type: "state", state: "busy", fromSessionId: "sess-1" },
 			{ type: "pong", fromSessionId: "sess-1" },
 		]);
-		for (const frame of sent) expect(frame).not.toHaveProperty("sessionId");
+		for (const frame of sent.filter((item) => item.type !== "ack")) expect(frame).not.toHaveProperty("sessionId");
 	});
 
 	it("refuses forged control and catalog frames loudly without forwarding them", () => {

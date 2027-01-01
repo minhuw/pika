@@ -8,7 +8,7 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import type { AgentInfo } from "@pika/protocol/protocol";
 import { RelayV2Client } from "../src/relay.ts";
-import { createDaemonTestEnv, tempHome, until, type DaemonTestEnv } from "./support.ts";
+import { createDaemonTestEnv, REAL_AGENT_WORKER, tempHome, until, type DaemonTestEnv } from "./support.ts";
 
 const cleanups: (() => Promise<void> | void)[] = [];
 afterEach(async () => {
@@ -143,4 +143,61 @@ describe("daemon relay HTTP control", () => {
 		const state = sent.find((frame) => frame.type === "state");
 		expect(state).toEqual({ type: "state", state: "busy", fromSessionId: agent.sessionId });
 	});
+
+	it("gives no ack for a message to an Agent whose relay is off", async () => {
+		const env = createDaemonTestEnv({
+			server: null,
+			config: { sandbox: { enabled: false } },
+			agentOptions: { workerPath: REAL_AGENT_WORKER, injectFauxProvider: true, skipAgentModules: false },
+		});
+		cleanups.push(() => env.cleanup());
+		const previous = process.env.PI_RELAY_DISABLED;
+		process.env.PI_RELAY_DISABLED = "1";
+		try {
+			const sent: Record<string, unknown>[] = [];
+			const relay = new RelayV2Client({
+				paths: env.home,
+				getServer: () => undefined,
+				getCatalog: () => env.daemon.agents.catalogRecords(),
+				deliverMessage: async (message) => {
+					const woke = await env.daemon.agents.wakeSession(message.toSessionId);
+					if (!woke) throw new Error(`target session ${message.toSessionId} not found on node`);
+				},
+				sendRaw: (frame) => {
+					sent.push(frame);
+					return true;
+				},
+			});
+			cleanups.push(() => relay.stop());
+			env.daemon.agents.setRelayBridge(relay.createWorkerBridge());
+			const c = env.connect("admin");
+			const { agent } = await c.request<{ agent: AgentInfo }>("agent.spawn", {
+				profile: { kind: "coding", cwd: env.workspace.dir },
+				name: "Relay Off",
+				provider: "pika-host-faux",
+				model: "test",
+			});
+			// Prove the real worker is up and answering prompts before asserting that relay stays off.
+			await c.request("agent.command", { agentId: agent.agentId, command: { type: "prompt", message: "hello" } });
+			await until(
+				async () => {
+					const { agents } = await c.request<{ agents: AgentInfo[] }>("agent.list", { includeArchived: true });
+					return agents.find((candidate) => candidate.agentId === agent.agentId)?.completedTurn === 1;
+				},
+				20_000,
+				"real worker answered prompt",
+			);
+			await relay.handleIncomingFrame({
+				type: "message",
+				toSessionId: agent.sessionId,
+				messageId: "m-off",
+				text: "hello",
+			});
+			await new Promise((resolve) => setTimeout(resolve, 500));
+			expect(sent.filter((frame) => frame.type === "ack")).toEqual([]);
+		} finally {
+			if (previous === undefined) delete process.env.PI_RELAY_DISABLED;
+			else process.env.PI_RELAY_DISABLED = previous;
+		}
+	}, 60_000);
 });

@@ -328,8 +328,8 @@ describe("pika-node idempotent messageId", () => {
 		const delivered: string[] = [];
 		const acked: string[] = [];
 
-		const makeRelay = () =>
-			new RelayV2Client({
+		const makeRelay = () => {
+			const relay = new RelayV2Client({
 				paths: home,
 				getServer: () => undefined,
 				getCatalog: () => [],
@@ -341,6 +341,11 @@ describe("pika-node idempotent messageId", () => {
 					return true;
 				},
 			});
+			const bridge = relay.createWorkerBridge();
+			relay.onTransportOpen();
+			bridge.onConnect("a1", "sess-local-1", "h-1", {}, () => {}, () => {});
+			return { relay, bridge };
+		};
 
 		const r1 = makeRelay();
 		const batchFrame = {
@@ -351,14 +356,17 @@ describe("pika-node idempotent messageId", () => {
 			from: { kind: "web" },
 			text: '{"event":"document.comments","batchId":"bat_01JQCOMMENTBATCH"}',
 		};
-		await r1.handleIncomingFrame(batchFrame);
-		await r1.handleIncomingFrame(batchFrame);
-		r1.stop();
+		await r1.relay.handleIncomingFrame(batchFrame);
+		await r1.relay.handleIncomingFrame(batchFrame);
+		expect(acked).toEqual([]);
+		r1.bridge.onSend("h-1", { type: "ack", id: "bat_01JQCOMMENTBATCH" });
+		await r1.relay.handleIncomingFrame(batchFrame);
+		r1.relay.stop();
 
 		// Restart Relay controller against the same node.sqlite and redeliver the same batch ID
 		const r2 = makeRelay();
-		await r2.handleIncomingFrame(batchFrame);
-		r2.stop();
+		await r2.relay.handleIncomingFrame(batchFrame);
+		r2.relay.stop();
 
 		expect(delivered).toEqual(["sess-local-1:bat_01JQCOMMENTBATCH"]);
 		expect(acked).toEqual([

@@ -4,8 +4,9 @@
  * - `64 KiB`-batched `agent.sync` & `session.upsert` (up to `512` catalog sessions), `session.remove`,
  *   `send`, `deliver`/`message`, `ack`, `board_update`, `room.join`/`room.leave`, `workspace.sync`.
  * - Wakes hibernated sessions on BOTH 1:1 `toSessionId` messages and room `@mentions`.
- * - Persists `(sessionId, messageId)` in `$PIKA_NODE_HOME/run/relay-dedupe.json` and sends `ack` ONLY AFTER
- *   durable receipt commit (restart-safe: neither drops nor double-runs turns).
+ * - Holds unacknowledged messages in a per-session waiting map, wakes sessions, and forwards to the newest
+ *   worker Relay handle; persists `(sessionId, messageId)` in `relay_dedupe` (`node.sqlite`) on worker `ack`
+ *   and sends the server `ack` ONLY AFTER that commit (restart-safe: neither drops nor double-runs turns).
  * - Publishes Swarm Board snapshots (`board_update`) directly from daemon-observed `orchestration_state`
  *   events with per-session coalescing (~1 s) and immediate flush on hibernate/shutdown.
  * - Unsubscribes room wakeups on `agent.archive({ archived: true })` unless `pinned === true`.
@@ -39,6 +40,7 @@ const MAX_CHATROOM_SENDER_CHARS = 128;
 const MAX_CHATROOM_PREVIEW_CHARS = 160;
 const MANAGED_ROOM_RE = /^#?(?:ws|proj)-/i;
 const RELAY_HTTP_PREFIX = "/api/node/relay/";
+const RELAY_WAITING_TTL_MS = 300_000;
 
 /** Rejects complete dot segments and encoded separators while allowing room names such as `a..b`. */
 function hasInvalidPathSegments(pathname: string): boolean {
@@ -360,8 +362,9 @@ export interface RelayClientOptions {
 	getServer: () => ServerConfig | undefined;
 	getCatalog: () => CatalogAgentRecord[];
 	/**
-	 * Wakes a hibernated (or live) session and durably commits receipt of the incoming Relay message.
-	 * MUST throw if durable receipt fails so `ack` is NOT sent and the hub retries later.
+	 * Wakes a hibernated (or live) session and delivers the incoming Relay message to it.
+	 * MUST throw if the session cannot be woken/delivered so the waiting message is dropped without a
+	 * server `ack`; the worker's `ack` then commits `relay_dedupe` and triggers the server `ack`.
 	 */
 	deliverMessage: (message: RelayIncomingMessage) => Promise<void>;
 	/**
@@ -393,6 +396,12 @@ interface BoardPublishState {
 	pendingCards?: readonly OrchestrationBoardCard[];
 	pendingJson?: string;
 	timer?: ReturnType<typeof setTimeout>;
+}
+
+interface WaitingRelayMessage {
+	frame: Record<string, unknown>;
+	handleId?: string;
+	timer: ReturnType<typeof setTimeout>;
 }
 
 /** Whether `room` uses a server-managed Workspace (`ws-*`) or Project (`proj-*`) prefix (RFC-008 §4.2). */
@@ -751,7 +760,7 @@ export class RelayV2Client {
 	#sendRawFn: ((frame: Record<string, unknown>) => boolean) | undefined;
 	#welcome: NodeWelcome | undefined;
 	#handles = new Map<string, WorkerRelayHandle>();
-	#inFlightDeliveries = new Set<string>();
+	#waiting = new Map<string, Map<string, WaitingRelayMessage>>();
 	#boards = new Map<string, BoardPublishState>();
 	#boardThrottleMs: number;
 	online = false;
@@ -794,6 +803,51 @@ export class RelayV2Client {
 		};
 	}
 
+	/** Sends waiting messages to the newest worker connection of each session. */
+	#sendWaiting(sessionId: string, messageId: string, force = false): void {
+		const entry = this.#waiting.get(sessionId)?.get(messageId);
+		if (!entry) return;
+		let newest: { handleId: string; handle: WorkerRelayHandle } | undefined;
+		for (const [handleId, handle] of this.#handles) {
+			if (handle.sessionId === sessionId) newest = { handleId, handle };
+		}
+		if (!newest) return;
+		if (!force && entry.handleId === newest.handleId) return;
+		entry.handleId = newest.handleId;
+		newest.handle.sendFrame(entry.frame);
+	}
+
+	#addWaiting(sessionId: string, messageId: string, frame: Record<string, unknown>): void {
+		const sentAtMs = parseTimestampMs(frame.sentAt) ?? Date.now();
+		const remainingMs = Math.max(0, sentAtMs + RELAY_WAITING_TTL_MS - Date.now());
+		const timer = setTimeout(() => {
+			this.#deleteWaiting(sessionId, messageId);
+		}, remainingMs);
+		timer.unref?.();
+		let forSession = this.#waiting.get(sessionId);
+		if (!forSession) {
+			forSession = new Map();
+			this.#waiting.set(sessionId, forSession);
+		}
+		forSession.set(messageId, { frame, timer });
+	}
+
+	#deleteWaiting(sessionId: string, messageId: string): void {
+		const forSession = this.#waiting.get(sessionId);
+		const entry = forSession?.get(messageId);
+		if (!entry) return;
+		clearTimeout(entry.timer);
+		forSession!.delete(messageId);
+		if (forSession!.size === 0) this.#waiting.delete(sessionId);
+	}
+
+	#clearWaitingSession(sessionId: string): void {
+		const forSession = this.#waiting.get(sessionId);
+		if (!forSession) return;
+		for (const entry of forSession.values()) clearTimeout(entry.timer);
+		this.#waiting.delete(sessionId);
+	}
+
 	/** Invoked by `Link` as soon as `WS /api/node/ws` completes `hello` -> `welcome`. */
 	onTransportOpen(welcome?: NodeWelcome): void {
 		this.#welcome = welcome;
@@ -802,6 +856,9 @@ export class RelayV2Client {
 		this.syncCatalog();
 		for (const h of this.#handles.values()) {
 			h.sendFrame(this.#workerWelcomeFrame(h.sessionId));
+		}
+		for (const [sessionId, forSession] of this.#waiting) {
+			for (const messageId of [...forSession.keys()]) this.#sendWaiting(sessionId, messageId, true);
 		}
 		// Flush any board snapshots queued while offline.
 		for (const [sessionId, state] of this.#boards.entries()) {
@@ -839,6 +896,13 @@ export class RelayV2Client {
 				});
 				if (this.online) {
 					sendFrame(this.#workerWelcomeFrame(sessionId));
+					const waiting = this.#waiting.get(sessionId);
+					if (waiting) {
+						for (const entry of waiting.values()) {
+							entry.handleId = handleId;
+							sendFrame(entry.frame);
+						}
+					}
 				} else {
 					sendState?.(false);
 				}
@@ -856,6 +920,22 @@ export class RelayV2Client {
 					);
 					this.#log(`relay: ${error.message}`);
 					throw error;
+				}
+				if (frame.type === "ack") {
+					const messageId = typeof frame.id === "string" && frame.id ? frame.id : undefined;
+					if (!messageId || !this.#waiting.get(handle.sessionId)?.has(messageId)) return;
+					try {
+						this.#dedupe.commit(handle.sessionId, messageId);
+					} catch (error) {
+						// Do NOT ack the server or drop the waiting entry if the dedupe commit fails.
+						this.#log(
+							`relay: failed to record dedupe for ${handle.sessionId}/${messageId}: ${error instanceof Error ? error.message : String(error)}`,
+						);
+						return;
+					}
+					this.#deleteWaiting(handle.sessionId, messageId);
+					this.sendRaw({ type: "ack", sessionId: handle.sessionId, messageId });
+					return;
 				}
 				// A worker may only speak for the session that owns this handle.
 				const { sessionId: _ignoredSessionId, ...rest } = frame;
@@ -982,6 +1062,7 @@ export class RelayV2Client {
 						this.#handles.delete(handleId);
 						this.#clearBoardSession(handle.sessionId);
 						this.#chatrooms.clearSession(handle.sessionId);
+						this.#clearWaitingSession(handle.sessionId);
 					}
 				}
 				this.sendRaw({ type: "agent.remove", agentId });
@@ -1011,6 +1092,7 @@ export class RelayV2Client {
 			onSessionDeleted: (sessionId) => {
 				this.#clearBoardSession(sessionId);
 				this.#chatrooms.clearSession(sessionId);
+				this.#clearWaitingSession(sessionId);
 				this.sendRaw({ type: "session.remove", sessionId });
 			},
 			onBoardUpdate: (sessionId, cards, immediate) => {
@@ -1171,6 +1253,25 @@ export class RelayV2Client {
 			return;
 		}
 		if (frame.type !== "message" && frame.type !== "deliver") {
+			if (frame.type === "status" && frame.status === "expired") {
+				const id =
+					typeof frame.id === "string" && frame.id
+						? frame.id
+						: typeof frame.messageId === "string" && frame.messageId
+							? frame.messageId
+							: undefined;
+				const to =
+					frame.to && typeof frame.to === "object" && !Array.isArray(frame.to)
+						? (frame.to as Record<string, unknown>)
+						: undefined;
+				const target =
+					typeof to?.sessionId === "string" && to.sessionId
+						? to.sessionId
+						: typeof frame.toSessionId === "string" && frame.toSessionId
+							? frame.toSessionId
+							: undefined;
+				if (id && target) this.#deleteWaiting(target, id);
+			}
 			// Normalize `send_ack` to `sent` for worker `RelayConnection` pending map when clientId is present.
 			const forwarded = frame.type === "send_ack" ? { ...frame, type: "sent" } : frame;
 			const targetSession =
@@ -1215,13 +1316,12 @@ export class RelayV2Client {
 
 		if (!toSessionId || !messageId) return;
 
-		const dedupeKey = RelayDedupeLog.key(toSessionId, messageId);
 		if (this.#dedupe.has(toSessionId, messageId)) {
 			// Already durably committed before a prior restart/reconnect: re-ACK without re-running!
 			this.sendRaw({ type: "ack", sessionId: toSessionId, messageId });
 			return;
 		}
-		if (this.#inFlightDeliveries.has(dedupeKey)) {
+		if (this.#waiting.get(toSessionId)?.has(messageId)) {
 			return;
 		}
 
@@ -1251,28 +1351,25 @@ export class RelayV2Client {
 			messageId,
 		};
 
-		this.#inFlightDeliveries.add(dedupeKey);
+		this.#addWaiting(toSessionId, messageId, workerFrame);
 		try {
 			await this.#options.deliverMessage(incoming);
 			if (this.#chatrooms.ingestFrame(toSessionId, workerFrame, "in")) {
 				this.#options.onChatroomsChanged?.(toSessionId);
 			}
-			// Forward to live worker handle if connected
-			for (const h of this.#handles.values()) {
-				if (h.sessionId === toSessionId) h.sendFrame(workerFrame);
-			}
-			// Persist dedupe entry BEFORE sending `ack` (RFC-004 §3.2.4 restart-safe ordering)
-			this.#dedupe.commit(toSessionId, messageId);
-			this.sendRaw({ type: "ack", sessionId: toSessionId, messageId });
+			this.#sendWaiting(toSessionId, messageId);
 		} catch (error) {
-			// Do NOT send `ack` when durable receipt fails so the hub holds it in `relay_mailbox`.
+			// Do NOT send `ack` when waking/delivering fails so the hub holds it in `relay_mailbox`.
+			this.#deleteWaiting(toSessionId, messageId);
 			this.#log(`relay delivery deferred for ${toSessionId}/${messageId}: ${error instanceof Error ? error.message : String(error)}`);
-		} finally {
-			this.#inFlightDeliveries.delete(dedupeKey);
 		}
 	}
 
 	stop(): void {
+		for (const forSession of this.#waiting.values()) {
+			for (const entry of forSession.values()) clearTimeout(entry.timer);
+		}
+		this.#waiting.clear();
 		for (const [sessionId, state] of this.#boards.entries()) {
 			if (state.timer) {
 				clearTimeout(state.timer);

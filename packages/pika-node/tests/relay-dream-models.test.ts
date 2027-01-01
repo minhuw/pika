@@ -73,6 +73,53 @@ describe("RelayV2Client batching, wakeup, and restart-safe dedupe", () => {
 		expect(total).toBe(160);
 	});
 
+	it("holds a message until a worker connection acknowledges it", async () => {
+		const home = tempHome();
+		cleanups.push(() => home.cleanup());
+		ensureDirs(home);
+		const catalog: CatalogAgentRecord[] = [
+			{
+				agentId: "a1",
+				sessionId: "sess-active",
+				rootSessionId: "sess-active",
+				cwd: "/tmp",
+				realCwd: "/tmp",
+				archived: false,
+				pinned: false,
+				generation: 1,
+				leafId: null,
+				createdAt: 1,
+				updatedAt: 1,
+				runState: "hibernated",
+			},
+		];
+		const delivered: RelayIncomingMessage[] = [];
+		const sent: Record<string, unknown>[] = [];
+		const relay = new RelayV2Client({
+			paths: home,
+			getServer: () => undefined,
+			getCatalog: () => catalog,
+			deliverMessage: async (msg) => {
+				delivered.push(msg);
+			},
+			sendRaw: (frame) => {
+				sent.push(frame);
+				return true;
+			},
+		});
+
+		await relay.handleIncomingFrame({ type: "message", toSessionId: "sess-active", messageId: "m-late", text: "late" });
+		expect(delivered.map((m) => m.messageId)).toEqual(["m-late"]);
+		expect(sent.filter((f) => f.type === "ack")).toEqual([]);
+
+		const bridge = relay.createWorkerBridge();
+		const received: Record<string, unknown>[] = [];
+		relay.onTransportOpen();
+		bridge.onConnect("a1", "sess-active", "handle-1", {}, (frame) => received.push(frame), () => {});
+		expect(received.some((f) => f.type === "message" && f.id === "m-late")).toBe(true);
+		relay.stop();
+	});
+
 	it("wakes on 1:1 & @mentions, persists (sessionId, messageId) before ack, and never double-runs across restarts", async () => {
 		const home = tempHome();
 		const ws = tempWorkspace();
@@ -118,6 +165,7 @@ describe("RelayV2Client batching, wakeup, and restart-safe dedupe", () => {
 
 		const makeClient = () => {
 			const sent: Record<string, unknown>[] = [];
+			const frames: Record<string, unknown>[] = [];
 			const client = new RelayV2Client({
 				paths: home,
 				getServer: () => undefined,
@@ -134,7 +182,11 @@ describe("RelayV2Client batching, wakeup, and restart-safe dedupe", () => {
 				sent.push(frame);
 				return true;
 			};
-			return { client, sent };
+			const bridge = client.createWorkerBridge();
+			client.onTransportOpen();
+			bridge.onConnect("a1", "sess-active", "h-1", {}, (frame) => frames.push(frame), () => {});
+			const acks = () => sent.filter((frame) => frame.type === "ack");
+			return { client, sent, bridge, frames, acks };
 		};
 
 		const first = makeClient();
@@ -142,14 +194,18 @@ describe("RelayV2Client batching, wakeup, and restart-safe dedupe", () => {
 		// 1. Delivery failure must NOT commit dedupe or send `ack`
 		failNext = true;
 		await first.client.handleIncomingFrame({ type: "message", toSessionId: "sess-active", messageId: "m-1", text: "hi 1:1" });
-		expect(first.sent).toEqual([]);
+		expect(first.acks()).toEqual([]);
 		expect(first.client.dedupe.has("sess-active", "m-1")).toBe(false);
 
-		// 2. Retry succeeds -> delivers, commits dedupe to disk, THEN sends `ack`
+		// 2. Retry succeeds -> delivers to the worker, commits dedupe on worker ack, THEN sends `ack`
 		await first.client.handleIncomingFrame({ type: "message", toSessionId: "sess-active", messageId: "m-1", text: "hi 1:1" });
 		expect(delivered.length).toBe(1);
+		expect(first.frames.some((frame) => frame.type === "message" && frame.id === "m-1")).toBe(true);
+		expect(first.client.dedupe.has("sess-active", "m-1")).toBe(false);
+		expect(first.acks()).toEqual([]);
+		first.bridge.onSend("h-1", { type: "ack", id: "m-1" });
 		expect(first.client.dedupe.has("sess-active", "m-1")).toBe(true);
-		expect(first.sent).toEqual([{ type: "ack", sessionId: "sess-active", messageId: "m-1" }]);
+		expect(first.acks()).toEqual([{ type: "ack", sessionId: "sess-active", messageId: "m-1" }]);
 
 		// 3. Room @mention wakes hibernated active session
 		await first.client.handleIncomingFrame({
@@ -161,7 +217,10 @@ describe("RelayV2Client batching, wakeup, and restart-safe dedupe", () => {
 			text: "@sess-active check",
 		});
 		expect(delivered.length).toBe(2);
-		expect(first.sent.at(-1)).toEqual({ type: "ack", sessionId: "sess-active", messageId: "m-2" });
+		expect(first.frames.some((frame) => frame.type === "message" && frame.id === "m-2")).toBe(true);
+		expect(first.acks()).toHaveLength(1);
+		first.bridge.onSend("h-1", { type: "ack", id: "m-2" });
+		expect(first.acks().at(-1)).toEqual({ type: "ack", sessionId: "sess-active", messageId: "m-2" });
 
 		// 4. Archived unpinned session ignores room wakeup (does NOT wake or deliver)
 		await first.client.handleIncomingFrame({
@@ -192,9 +251,395 @@ describe("RelayV2Client batching, wakeup, and restart-safe dedupe", () => {
 		expect(restarted.client.dedupe.has("sess-active", "m-other")).toBe(false);
 		await restarted.client.handleIncomingFrame({ type: "message", toSessionId: "sess-active", messageId: "m-1", text: "hi 1:1" });
 		expect(delivered.length).toBe(2);
-		expect(restarted.sent).toEqual([{ type: "ack", sessionId: "sess-active", messageId: "m-1" }]);
+		expect(restarted.acks()).toEqual([{ type: "ack", sessionId: "sess-active", messageId: "m-1" }]);
 		first.client.stop();
 		restarted.client.stop();
+	});
+
+	it("resends a waiting message on worker and transport reconnect, and drops it on session delete", async () => {
+		const home = tempHome();
+		cleanups.push(() => home.cleanup());
+		ensureDirs(home);
+		const catalog: CatalogAgentRecord[] = [
+			{
+				agentId: "a1",
+				sessionId: "sess-active",
+				rootSessionId: "sess-active",
+				cwd: "/tmp",
+				realCwd: "/tmp",
+				archived: false,
+				pinned: false,
+				generation: 1,
+				leafId: null,
+				createdAt: 1,
+				updatedAt: 1,
+				runState: "hibernated",
+			},
+		];
+		const delivered: RelayIncomingMessage[] = [];
+		const sent: Record<string, unknown>[] = [];
+		const relay = new RelayV2Client({
+			paths: home,
+			getServer: () => undefined,
+			getCatalog: () => catalog,
+			deliverMessage: async (msg) => {
+				delivered.push(msg);
+			},
+			sendRaw: (frame) => {
+				sent.push(frame);
+				return true;
+			},
+		});
+		relay.onTransportOpen();
+		const bridge = relay.createWorkerBridge();
+		const firstFrames: Record<string, unknown>[] = [];
+		bridge.onConnect("a1", "sess-active", "h-1", {}, (frame) => firstFrames.push(frame), () => {});
+		await relay.handleIncomingFrame({ type: "message", toSessionId: "sess-active", messageId: "m-compact", text: "during compaction" });
+		expect(firstFrames.filter((f) => f.type === "message").map((f) => f.id)).toEqual(["m-compact"]);
+		expect(sent.filter((f) => f.type === "ack")).toEqual([]);
+
+		// A repeated frame while waiting is ignored.
+		await relay.handleIncomingFrame({ type: "message", toSessionId: "sess-active", messageId: "m-compact", text: "during compaction" });
+		expect(delivered).toHaveLength(1);
+
+		// The worker reconnects after compaction and receives the waiting message after the welcome.
+		bridge.onDisconnect("h-1");
+		const secondFrames: Record<string, unknown>[] = [];
+		bridge.onConnect("a1", "sess-active", "h-2", {}, (frame) => secondFrames.push(frame), () => {});
+		expect(secondFrames.map((f) => f.type)).toEqual(["welcome", "message"]);
+		expect(secondFrames[1]).toMatchObject({ type: "message", id: "m-compact" });
+
+		// The transport drops before the ack and reopens: the waiting message is sent again.
+		relay.onTransportClose(1006, "dropped");
+		relay.onTransportOpen();
+		expect(secondFrames.filter((f) => f.type === "message" && f.id === "m-compact")).toHaveLength(2);
+		expect(sent.filter((f) => f.type === "ack")).toEqual([]);
+		bridge.onSend("h-2", { type: "ack", id: "m-compact" });
+		expect(sent.filter((f) => f.type === "ack")).toEqual([{ type: "ack", sessionId: "sess-active", messageId: "m-compact" }]);
+		expect(relay.dedupe.has("sess-active", "m-compact")).toBe(true);
+
+		// A room mention waits the same way until the worker acknowledges it.
+		await relay.handleIncomingFrame({
+			type: "message",
+			toSessionId: "sess-active",
+			messageId: "m-mention",
+			room: "#ops",
+			mention: true,
+			text: "@sess-active check",
+		});
+		expect(secondFrames.some((f) => f.type === "message" && f.id === "m-mention")).toBe(true);
+		expect(sent.filter((f) => f.type === "ack")).toHaveLength(1);
+		bridge.onSend("h-2", { type: "ack", id: "m-mention" });
+		expect(sent.filter((f) => f.type === "ack").at(-1)).toEqual({
+			type: "ack",
+			sessionId: "sess-active",
+			messageId: "m-mention",
+		});
+
+		// A message whose sender was told it expired is no longer resent.
+		await relay.handleIncomingFrame({ type: "message", toSessionId: "sess-active", messageId: "m-expired", text: "gone" });
+		await relay.handleIncomingFrame({
+			type: "status",
+			id: "m-expired",
+			messageId: "m-expired",
+			status: "expired",
+			to: { sessionId: "sess-active" },
+			at: Date.now(),
+		});
+		bridge.onDisconnect("h-2");
+		const thirdFrames: Record<string, unknown>[] = [];
+		bridge.onConnect("a1", "sess-active", "h-3", {}, (frame) => thirdFrames.push(frame), () => {});
+		expect(thirdFrames.filter((f) => f.type === "message")).toEqual([]);
+
+		// Deleting the session drops its waiting messages.
+		await relay.handleIncomingFrame({ type: "message", toSessionId: "sess-active", messageId: "m-deleted", text: "gone" });
+		bridge.onSessionDeleted!("sess-active");
+		bridge.onDisconnect("h-3");
+		const fourthFrames: Record<string, unknown>[] = [];
+		bridge.onConnect("a1", "sess-active", "h-4", {}, (frame) => fourthFrames.push(frame), () => {});
+		expect(fourthFrames.filter((f) => f.type === "message")).toEqual([]);
+		relay.stop();
+	});
+
+	it("ignores duplicate frames while wake/delivery is still in flight", async () => {
+		const home = tempHome();
+		cleanups.push(() => home.cleanup());
+		ensureDirs(home);
+		const catalog: CatalogAgentRecord[] = [
+			{
+				agentId: "a1",
+				sessionId: "sess-active",
+				rootSessionId: "sess-active",
+				cwd: "/tmp",
+				realCwd: "/tmp",
+				archived: false,
+				pinned: false,
+				generation: 1,
+				leafId: null,
+				createdAt: 1,
+				updatedAt: 1,
+				runState: "hibernated",
+			},
+		];
+		let release!: () => void;
+		const gate = new Promise<void>((resolve) => {
+			release = resolve;
+		});
+		const delivered: RelayIncomingMessage[] = [];
+		const sent: Record<string, unknown>[] = [];
+		const relay = new RelayV2Client({
+			paths: home,
+			getServer: () => undefined,
+			getCatalog: () => catalog,
+			deliverMessage: async (msg) => {
+				delivered.push(msg);
+				await gate;
+			},
+			sendRaw: (frame) => {
+				sent.push(frame);
+				return true;
+			},
+		});
+		relay.onTransportOpen();
+		const bridge = relay.createWorkerBridge();
+		const frames: Record<string, unknown>[] = [];
+		bridge.onConnect("a1", "sess-active", "h-1", {}, (frame) => frames.push(frame), () => {});
+		const first = relay.handleIncomingFrame({ type: "message", toSessionId: "sess-active", messageId: "m-dup", text: "hi" });
+		const second = relay.handleIncomingFrame({ type: "message", toSessionId: "sess-active", messageId: "m-dup", text: "hi" });
+		expect(delivered).toHaveLength(1);
+		release();
+		await Promise.all([first, second]);
+		expect(delivered).toHaveLength(1);
+		expect(frames.filter((f) => f.type === "message" && f.id === "m-dup")).toHaveLength(1);
+		expect(sent.filter((f) => f.type === "ack")).toEqual([]);
+		bridge.onSend("h-1", { type: "ack", id: "m-dup" });
+		expect(sent.filter((f) => f.type === "ack")).toEqual([{ type: "ack", sessionId: "sess-active", messageId: "m-dup" }]);
+		expect(relay.dedupe.has("sess-active", "m-dup")).toBe(true);
+		relay.stop();
+	});
+
+	it("expires a waiting message 300 s after its sentAt, not 300 s after arrival", async () => {
+		vi.useFakeTimers();
+		const home = tempHome();
+		let relay: RelayV2Client | undefined;
+		try {
+			vi.setSystemTime(new Date("2026-01-01T00:00:00.000Z"));
+			cleanups.push(() => home.cleanup());
+			ensureDirs(home);
+			const catalog: CatalogAgentRecord[] = [
+				{
+					agentId: "a1",
+					sessionId: "sess-active",
+					rootSessionId: "sess-active",
+					cwd: "/tmp",
+					realCwd: "/tmp",
+					archived: false,
+					pinned: false,
+					generation: 1,
+					leafId: null,
+					createdAt: 1,
+					updatedAt: 1,
+					runState: "hibernated",
+				},
+			];
+			const sent: Record<string, unknown>[] = [];
+			relay = new RelayV2Client({
+				paths: home,
+				getServer: () => undefined,
+				getCatalog: () => catalog,
+				deliverMessage: async () => {},
+				sendRaw: (frame) => {
+					sent.push(frame);
+					return true;
+				},
+			});
+			relay.onTransportOpen();
+			const bridge = relay.createWorkerBridge();
+			const messageFrames = (frames: Record<string, unknown>[]) =>
+				frames.filter((frame) => frame.type === "message").map((frame) => frame.id);
+
+			// sentAt is 290 s ago, so only 10 s of the 300 s TTL remain from arrival.
+			const now = Date.now();
+			await relay.handleIncomingFrame({
+				type: "message",
+				toSessionId: "sess-active",
+				messageId: "m-near",
+				sentAt: new Date(now - 290_000).toISOString(),
+				text: "near",
+			});
+			const firstFrames: Record<string, unknown>[] = [];
+			bridge.onConnect("a1", "sess-active", "h-1", {}, (frame) => firstFrames.push(frame), () => {});
+			expect(messageFrames(firstFrames)).toEqual(["m-near"]);
+			bridge.onDisconnect("h-1");
+
+			// 5 s after arrival: still inside the window counted from sentAt.
+			vi.advanceTimersByTime(5_000);
+			const secondFrames: Record<string, unknown>[] = [];
+			bridge.onConnect("a1", "sess-active", "h-2", {}, (frame) => secondFrames.push(frame), () => {});
+			expect(messageFrames(secondFrames)).toEqual(["m-near"]);
+			bridge.onDisconnect("h-2");
+
+			// Past sentAt + 300 s (only ~10 s after arrival): dropped and not resent to a later worker.
+			vi.advanceTimersByTime(5_001);
+			const thirdFrames: Record<string, unknown>[] = [];
+			bridge.onConnect("a1", "sess-active", "h-3", {}, (frame) => thirdFrames.push(frame), () => {});
+			expect(messageFrames(thirdFrames)).toEqual([]);
+			bridge.onDisconnect("h-3");
+
+			// A frame already past the TTL is dropped by its zero-delay timer.
+			await relay.handleIncomingFrame({
+				type: "message",
+				toSessionId: "sess-active",
+				messageId: "m-past",
+				sentAt: new Date(Date.now() - 300_001).toISOString(),
+				text: "past",
+			});
+			vi.advanceTimersByTime(1);
+			const fourthFrames: Record<string, unknown>[] = [];
+			bridge.onConnect("a1", "sess-active", "h-4", {}, (frame) => fourthFrames.push(frame), () => {});
+			expect(messageFrames(fourthFrames)).toEqual([]);
+			expect(sent.filter((frame) => frame.type === "ack")).toEqual([]);
+		} finally {
+			relay?.stop();
+			vi.useRealTimers();
+		}
+	});
+
+	it("logs a dedupe commit failure on worker ack without acking the server or dropping the waiting entry", async () => {
+		const home = tempHome();
+		cleanups.push(() => home.cleanup());
+		ensureDirs(home);
+		const catalog: CatalogAgentRecord[] = [
+			{
+				agentId: "a1",
+				sessionId: "sess-active",
+				rootSessionId: "sess-active",
+				cwd: "/tmp",
+				realCwd: "/tmp",
+				archived: false,
+				pinned: false,
+				generation: 1,
+				leafId: null,
+				createdAt: 1,
+				updatedAt: 1,
+				runState: "hibernated",
+			},
+		];
+		const sent: Record<string, unknown>[] = [];
+		const logs: string[] = [];
+		const relay = new RelayV2Client({
+			paths: home,
+			getServer: () => undefined,
+			getCatalog: () => catalog,
+			deliverMessage: async () => {},
+			sendRaw: (frame) => {
+				sent.push(frame);
+				return true;
+			},
+			log: (line) => logs.push(line),
+		});
+		relay.onTransportOpen();
+		const bridge = relay.createWorkerBridge();
+		const firstFrames: Record<string, unknown>[] = [];
+		bridge.onConnect("a1", "sess-active", "h-1", {}, (frame) => firstFrames.push(frame), () => {});
+		await relay.handleIncomingFrame({ type: "message", toSessionId: "sess-active", messageId: "m-fail", text: "hi" });
+		expect(firstFrames.filter((frame) => frame.type === "message").map((frame) => frame.id)).toEqual(["m-fail"]);
+
+		const commit = vi.spyOn(relay.dedupe, "commit").mockImplementation(() => {
+			throw new Error("disk full");
+		});
+		try {
+			expect(() => bridge.onSend("h-1", { type: "ack", id: "m-fail" })).not.toThrow();
+			expect(sent.filter((frame) => frame.type === "ack")).toEqual([]);
+			expect(relay.dedupe.has("sess-active", "m-fail")).toBe(false);
+			expect(logs.some((line) => line.includes("failed to record dedupe") && line.includes("disk full"))).toBe(true);
+
+			// The handle still works for other relay frames after the failed ack.
+			bridge.onSend("h-1", { type: "pong" });
+			bridge.onSend("h-1", { type: "state", state: "busy" });
+			expect(sent).toContainEqual({ type: "pong", fromSessionId: "sess-active" });
+			expect(sent).toContainEqual({ type: "state", state: "busy", fromSessionId: "sess-active" });
+		} finally {
+			commit.mockRestore();
+		}
+
+		// The waiting entry survived and is re-sent to a new worker; a later ack succeeds.
+		bridge.onDisconnect("h-1");
+		const secondFrames: Record<string, unknown>[] = [];
+		bridge.onConnect("a1", "sess-active", "h-2", {}, (frame) => secondFrames.push(frame), () => {});
+		expect(secondFrames.filter((frame) => frame.type === "message").map((frame) => frame.id)).toEqual(["m-fail"]);
+		bridge.onSend("h-2", { type: "ack", id: "m-fail" });
+		expect(relay.dedupe.has("sess-active", "m-fail")).toBe(true);
+		expect(sent.filter((frame) => frame.type === "ack")).toEqual([{ type: "ack", sessionId: "sess-active", messageId: "m-fail" }]);
+		relay.stop();
+	});
+
+	it("delivers an unconfirmed message after a daemon restart and never re-runs a confirmed one", async () => {
+		const home = tempHome();
+		cleanups.push(() => home.cleanup());
+		ensureDirs(home);
+		const catalog: CatalogAgentRecord[] = [
+			{
+				agentId: "a1",
+				sessionId: "sess-active",
+				rootSessionId: "sess-active",
+				cwd: "/tmp",
+				realCwd: "/tmp",
+				archived: false,
+				pinned: false,
+				generation: 1,
+				leafId: null,
+				createdAt: 1,
+				updatedAt: 1,
+				runState: "hibernated",
+			},
+		];
+		const delivered: string[] = [];
+		const makeClient = () => {
+			const sent: Record<string, unknown>[] = [];
+			const relay = new RelayV2Client({
+				paths: home,
+				getServer: () => undefined,
+				getCatalog: () => catalog,
+				deliverMessage: async (msg) => {
+					delivered.push(msg.messageId);
+				},
+				sendRaw: (frame) => {
+					sent.push(frame);
+					return true;
+				},
+			});
+			relay.onTransportOpen();
+			const bridge = relay.createWorkerBridge();
+			bridge.onConnect("a1", "sess-active", "h-1", {}, () => {}, () => {});
+			const acks = () => sent.filter((frame) => frame.type === "ack");
+			return { relay, bridge, acks };
+		};
+
+		const first = makeClient();
+		await first.relay.handleIncomingFrame({ type: "message", toSessionId: "sess-active", messageId: "m-unconfirmed", text: "one" });
+		await first.relay.handleIncomingFrame({ type: "message", toSessionId: "sess-active", messageId: "m-confirmed", text: "two" });
+		expect(delivered).toEqual(["m-unconfirmed", "m-confirmed"]);
+		expect(first.acks()).toEqual([]);
+		first.bridge.onSend("h-1", { type: "ack", id: "m-confirmed" });
+		expect(first.acks()).toEqual([{ type: "ack", sessionId: "sess-active", messageId: "m-confirmed" }]);
+		expect(first.relay.dedupe.has("sess-active", "m-confirmed")).toBe(true);
+		expect(first.relay.dedupe.has("sess-active", "m-unconfirmed")).toBe(false);
+		first.relay.stop();
+
+		const restarted = makeClient();
+		await restarted.relay.handleIncomingFrame({ type: "message", toSessionId: "sess-active", messageId: "m-unconfirmed", text: "one" });
+		expect(delivered).toEqual(["m-unconfirmed", "m-confirmed", "m-unconfirmed"]);
+		expect(restarted.acks()).toEqual([]);
+		restarted.bridge.onSend("h-1", { type: "ack", id: "m-unconfirmed" });
+		expect(restarted.acks()).toEqual([{ type: "ack", sessionId: "sess-active", messageId: "m-unconfirmed" }]);
+		await restarted.relay.handleIncomingFrame({ type: "message", toSessionId: "sess-active", messageId: "m-confirmed", text: "two" });
+		expect(delivered).toEqual(["m-unconfirmed", "m-confirmed", "m-unconfirmed"]);
+		expect(restarted.acks()).toEqual([
+			{ type: "ack", sessionId: "sess-active", messageId: "m-unconfirmed" },
+			{ type: "ack", sessionId: "sess-active", messageId: "m-confirmed" },
+		]);
+		restarted.relay.stop();
 	});
 });
 
