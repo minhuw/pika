@@ -2690,7 +2690,6 @@ mod entrypoints {
                 Some(AuthOperation {
                     method: method_str.to_owned(),
                     path: path.to_owned(),
-                    action: None,
                 }),
             )
             .await

@@ -19,7 +19,7 @@ use pika_backend::auth::{AuthMode, TokenScope, WorkerConfig, mint_owner_token};
 use pika_backend::handlers::ingest_core_err_api;
 use pika_backend::platform::IsolateCaps;
 use pika_backend::read::{ReadError, map_read_core_error, map_search_core_error};
-use pika_backend::route_table::{RouteId, RouteMatch, match_route};
+use pika_backend::route_table::{RouteId, RouteMatch, match_route, route_entries};
 use pika_backend::routing::{is_tail_ingest_route, resolve_worker_request};
 use pika_backend::split_rpc::{
     AuthOperation, AuthOwnerReq, AuthOwnerResp, PREFLIGHT_ALLOWLIST_HEADERS, PreflightRpcReq,
@@ -914,7 +914,6 @@ async fn phone_token_mixed_versions() {
     let list_op = AuthOperation {
         method: "GET".into(),
         path: "/api/v1/attention".into(),
-        action: None,
     };
     let resp = do_auth_owner(
         &h.meta,
@@ -934,7 +933,6 @@ async fn phone_token_mixed_versions() {
     let sessions_op = AuthOperation {
         method: "GET".into(),
         path: "/api/v1/sessions".into(),
-        action: None,
     };
     let resp = do_auth_owner(
         &h.meta,
@@ -953,7 +951,6 @@ async fn phone_token_mixed_versions() {
     let release_op = AuthOperation {
         method: "POST".into(),
         path: "/api/v1/cloud/conversations/cc_1/release".into(),
-        action: None,
     };
     let err = do_auth_owner(
         &h.meta,
@@ -1040,4 +1037,214 @@ async fn phone_token_mixed_versions() {
         )
         .await;
     assert_eq!(resp.status, 401, "revoked phone token: {}", common::body_str(&resp));
+}
+
+// =========================================================================
+// 5. Every route and method through the real preflight with a phone token
+// =========================================================================
+
+const WALK_METHODS: &[&str] = &[
+    "GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "TRACE", "PROPFIND", "get",
+];
+
+fn walk_config(mode: AuthMode) -> WorkerConfig {
+    WorkerConfig {
+        auth_mode: mode,
+        password_hash: Some(pbkdf2_hash("pw")),
+        cloud_conv_bound: true,
+        documents_enabled: true,
+        nodes_enabled: true,
+        relay_enabled: true,
+        agent_enabled: true,
+        public_enabled: true,
+        ..Default::default()
+    }
+}
+
+fn concrete_path(pattern: &str) -> String {
+    pattern
+        .split('/')
+        .map(|segment| {
+            if segment.starts_with(':') || segment.starts_with('*') {
+                "x1"
+            } else {
+                segment
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+fn insert_walk_phone(h: &WorkerHarness, id: &str, token: &str, scope: Option<&str>) {
+    let hash = sha256_hex(token.as_bytes());
+    h.meta
+        .tx(|tx| {
+            insert_owner_token(
+                tx,
+                &OwnerTokenRow {
+                    id: id.into(),
+                    name: id.into(),
+                    token_hash: hash.clone(),
+                    created_at: 1,
+                    last_seen_at: None,
+                    last_ip: None,
+                    scope: scope.map(str::to_owned),
+                },
+            )
+        })
+        .unwrap();
+}
+
+#[tokio::test]
+async fn walk_every_route_through_the_real_preflight() {
+    let mut expected_phone = vec![
+        "DELETE /api/v1/auth/clients/self".to_owned(),
+        "GET /api/v1/attention".to_owned(),
+        "GET /api/v1/attention/x1".to_owned(),
+    ];
+    expected_phone.sort();
+    for required in [
+        RouteId::NodeRelaySessions,
+        RouteId::NodeRelayRooms,
+        RouteId::NodeRelayRoom,
+    ] {
+        assert!(
+            route_entries().iter().any(|(_, id)| *id == required),
+            "the walk must include {required:?}"
+        );
+    }
+
+    for mode in [AuthMode::Password, AuthMode::None, AuthMode::Proxy] {
+        let mut h = WorkerHarness::new(walk_config(mode));
+        let phone = format!("pkp_{}", "P".repeat(43));
+        insert_walk_phone(&h, "walk_phone", &phone, Some("phone"));
+        let auth = format!("Bearer {phone}");
+        let mut allowed = Vec::new();
+        let mut rpc_allowed = Vec::new();
+        for (pattern, id) in route_entries() {
+            let path = concrete_path(pattern);
+            for &method in WALK_METHODS {
+                let label = format!("{method} {path}");
+                let rpc = do_auth_owner(
+                    &h.meta,
+                    &h.worker_cfg,
+                    &h.clock,
+                    &AuthOwnerReq {
+                        authorization: Some(auth.clone()),
+                        cookie: None,
+                        operation: Some(AuthOperation {
+                            method: method.to_owned(),
+                            path: path.clone(),
+                        }),
+                    },
+                );
+                if rpc.is_ok() {
+                    rpc_allowed.push(label.clone());
+                }
+
+                let revokes_self = *id == RouteId::OwnerAuthClientsSelf && method == "DELETE";
+                let token = if revokes_self {
+                    let fresh = format!("pkp_{}", "R".repeat(43));
+                    insert_walk_phone(&h, "walk_phone_revoke", &fresh, Some("phone"));
+                    format!("Bearer {fresh}")
+                } else {
+                    auth.clone()
+                };
+                let headers = vec![
+                    ("authorization", token.as_str()),
+                    ("content-type", "application/json"),
+                    ("upgrade", "websocket"),
+                    ("connection", "upgrade"),
+                ];
+                let resp = h.call(&path, method, headers, b"{}".to_vec()).await;
+                let expected_status = match (*id, method) {
+                    (RouteId::OwnerAttention, "GET") => Some(200),
+                    (RouteId::OwnerAttentionItem, "GET") => Some(404),
+                    (RouteId::OwnerAuthClientsSelf, "DELETE") => Some(204),
+                    _ => None,
+                };
+                if let Some(status) = expected_status {
+                    assert_eq!(
+                        resp.status,
+                        status,
+                        "{mode:?}: phone token may do {label}: {}",
+                        common::body_str(&resp)
+                    );
+                    allowed.push(label.clone());
+                    if revokes_self {
+                        let again = h
+                            .call(
+                                &path,
+                                method,
+                                vec![("authorization", token.as_str())],
+                                b"{}".to_vec(),
+                            )
+                            .await;
+                        assert_eq!(
+                            again.status, 401,
+                            "{mode:?}: a revoked phone token must be refused on {label}"
+                        );
+                    }
+                    continue;
+                }
+                if matches!(resp.status, 401 | 403) {
+                    continue;
+                }
+                let plain = h
+                    .call(
+                        &path,
+                        method,
+                        vec![
+                            ("content-type", "application/json"),
+                            ("upgrade", "websocket"),
+                            ("connection", "upgrade"),
+                        ],
+                        b"{}".to_vec(),
+                    )
+                    .await;
+                assert_eq!(
+                    (plain.status, common::body_str(&plain)),
+                    (resp.status, common::body_str(&resp)),
+                    "{mode:?}: phone token changed {label}, which should answer before owner auth"
+                );
+            }
+        }
+        allowed.sort();
+        rpc_allowed.sort();
+        assert_eq!(
+            allowed, expected_phone,
+            "{mode:?}: exact list of what a phone token may do"
+        );
+        assert_eq!(
+            rpc_allowed, expected_phone,
+            "{mode:?}: the auth RPC allows exactly the same list"
+        );
+
+        // The Edge-only release path is in no route table, so it is always refused.
+        assert!(matches!(
+            match_route("/api/v1/cloud/conversations/c1/release"),
+            RouteMatch::NotFound
+        ));
+        for &method in WALK_METHODS {
+            let err = do_auth_owner(
+                &h.meta,
+                &h.worker_cfg,
+                &h.clock,
+                &AuthOwnerReq {
+                    authorization: Some(auth.clone()),
+                    cookie: None,
+                    operation: Some(AuthOperation {
+                        method: method.to_owned(),
+                        path: "/api/v1/cloud/conversations/c1/release".to_owned(),
+                    }),
+                },
+            )
+            .unwrap_err();
+            assert_eq!(
+                (err.status, err.error),
+                (403, "forbidden"),
+                "{mode:?}: release {method}"
+            );
+        }
+    }
 }

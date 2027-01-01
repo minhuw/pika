@@ -66,9 +66,6 @@ pub struct AuthOperation {
     pub method: String,
     /// The route: `PikaDO` runs its own `match_route` on it.
     pub path: String,
-    /// `None` on resolve: the body is not read yet.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub action: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

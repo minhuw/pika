@@ -23,6 +23,7 @@ const APPS: ConnectedApp[] = [
 
 function withConnectedApps(initial: ConnectedApp[], opts: { forbidden?: boolean } = {}) {
 	let apps = [...initial];
+	let failGets = false;
 	const server = createFakeServer({ password: "hunter2", authenticated: true, nodes: [], browserSessions: [] });
 	const fetchImpl: typeof fetch = async (input, init) => {
 		const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
@@ -30,7 +31,10 @@ function withConnectedApps(initial: ConnectedApp[], opts: { forbidden?: boolean 
 		const method = (init?.method ?? "GET").toUpperCase();
 		if (path === "/api/v1/auth/clients" || path.startsWith("/api/v1/auth/clients/")) {
 			if (opts.forbidden) return jsonResponse({ error: "forbidden" }, 403);
-			if (path === "/api/v1/auth/clients" && method === "GET") return jsonResponse({ items: apps }, 200);
+			if (path === "/api/v1/auth/clients" && method === "GET") {
+				if (failGets) return jsonResponse({ error: "internal_error", message: "Could not list apps" }, 500);
+				return jsonResponse({ items: apps }, 200);
+			}
 			if (path.startsWith("/api/v1/auth/clients/") && method === "DELETE") {
 				const id = decodeURIComponent(path.slice("/api/v1/auth/clients/".length));
 				apps = apps.filter((app) => app.id !== id);
@@ -40,7 +44,16 @@ function withConnectedApps(initial: ConnectedApp[], opts: { forbidden?: boolean 
 		}
 		return server.fetch(input, init);
 	};
-	return { fetch: fetchImpl, apps: () => apps };
+	return {
+		fetch: fetchImpl,
+		apps: () => apps,
+		setApps: (next: ConnectedApp[]) => {
+			apps = [...next];
+		},
+		setFailGets: (fail: boolean) => {
+			failGets = fail;
+		},
+	};
 }
 
 describe("Connected apps in Settings › Account & Sessions", () => {
@@ -83,5 +96,34 @@ describe("Connected apps in Settings › Account & Sessions", () => {
 		renderApp("/settings/sessions", fetch);
 		await waitFor(() => expect(document.querySelector("[data-connected-apps-token-notice]")).toBeTruthy(), firstRender);
 		expect(screen.queryByText("Something went wrong")).toBeNull();
+	});
+
+	it("refreshes the open list when a phone signs in", async () => {
+		const server = withConnectedApps(APPS.slice(1));
+		renderApp("/settings/sessions", server.fetch);
+		await waitFor(() => expect(document.querySelectorAll("[data-connected-app]")).toHaveLength(1), firstRender);
+		server.setApps(APPS);
+		fireEvent.click(screen.getByRole("button", { name: "Refresh connected apps" }));
+		await waitFor(() => expect(document.querySelectorAll("[data-connected-app]")).toHaveLength(2));
+		expect(document.querySelector('[data-connected-app="tok_phone"]')).toBeTruthy();
+	});
+
+	it("keeps the rows and shows a failed refresh", async () => {
+		const server = withConnectedApps(APPS);
+		renderApp("/settings/sessions", server.fetch);
+		await waitFor(() => expect(document.querySelectorAll("[data-connected-app]")).toHaveLength(2), firstRender);
+		server.setFailGets(true);
+		fireEvent.click(screen.getByRole("button", { name: "Refresh connected apps" }));
+		const failure = await waitFor(() => {
+			const el = document.querySelector("[data-connected-apps-refresh-error]");
+			if (!el) throw new Error("missing refresh error");
+			return el as HTMLElement;
+		});
+		expect(within(failure).getByText(/Could not refresh/)).toBeTruthy();
+		expect(document.querySelectorAll("[data-connected-app]")).toHaveLength(2);
+		server.setFailGets(false);
+		fireEvent.click(screen.getByRole("button", { name: "Refresh connected apps" }));
+		await waitFor(() => expect(document.querySelector("[data-connected-apps-refresh-error]")).toBeNull());
+		expect(document.querySelectorAll("[data-connected-app]")).toHaveLength(2);
 	});
 });

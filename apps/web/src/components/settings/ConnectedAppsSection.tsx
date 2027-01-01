@@ -35,6 +35,12 @@ export function ConnectedAppsSection({ onFeedback }: ConnectedAppsSectionProps =
 
 	const items = apps.data?.items ?? [];
 	const restricted = apps.data?.restricted === true;
+	const refreshError =
+		apps.isError && apps.data && !restricted
+			? apps.error instanceof Error && apps.error.message
+				? `Could not refresh: ${apps.error.message}`
+				: "Could not refresh."
+			: null;
 
 	const revoke = async (app: ConnectedApp) => {
 		setBusy(true);
@@ -58,11 +64,35 @@ export function ConnectedAppsSection({ onFeedback }: ConnectedAppsSectionProps =
 	};
 
 	return (
-		<Section title="Connected apps" data-connected-apps-section="">
+		<Section
+			title="Connected apps"
+			data-connected-apps-section=""
+			actions={
+				<Button
+					type="button"
+					variant="ghost"
+					size="xs"
+					aria-label="Refresh connected apps"
+					disabled={apps.isFetching}
+					onClick={() => void apps.refetch()}
+				>
+					<Icon name="refresh" size={14} />
+					<span>Refresh</span>
+				</Button>
+			}
+		>
 			{notice && (
 				<div className="mb-3">
 					<Callout tone={notice.tone}>
 						<span className="text-meta">{notice.text}</span>
+					</Callout>
+				</div>
+			)}
+
+			{refreshError && (
+				<div className="mb-3" data-connected-apps-refresh-error="">
+					<Callout tone="red">
+						<span className="text-meta">{refreshError}</span>
 					</Callout>
 				</div>
 			)}
