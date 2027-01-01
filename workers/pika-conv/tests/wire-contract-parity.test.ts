@@ -261,7 +261,8 @@ describe("RFC-010 Cross-Layer Wire Contract Parity (Web <-> Edge <-> Conv)", () 
 		const uid = "alice";
 		const convId = "cc_web_msg_status";
 
-		let finishFirst: (() => void) | undefined;
+		let releaseFirst = false;
+		let firstStream = false;
 		let startedFirst!: () => void;
 		const firstStarted = new Promise<void>((r) => {
 			startedFirst = r;
@@ -269,13 +270,20 @@ describe("RFC-010 Cross-Layer Wire Contract Parity (Web <-> Edge <-> Conv)", () 
 
 		setTestProviderStreamFactory((model, _ctx, opts) => {
 			const s = createAssistantMessageEventStream();
-			if (!finishFirst) {
+			if (!firstStream) {
+				firstStream = true;
 				startedFirst();
-				finishFirst = () => {
+				// Poll from a timer created inside ConversationDO's own I/O context; the test releases it later.
+				const finish = () => {
+					if (!releaseFirst) {
+						setTimeout(finish, 5);
+						return;
+					}
 					const msg = makeAssistant(model, [{ type: "text", text: "First reply" }]);
 					s.push({ type: "done", reason: "stop", message: msg });
 					s.end(msg);
 				};
+				setTimeout(finish, 5);
 				opts?.signal?.addEventListener("abort", () => {
 					const msg = makeAssistant(model, [], "aborted");
 					s.push({ type: "error", reason: "aborted", error: msg });
@@ -363,7 +371,7 @@ describe("RFC-010 Cross-Layer Wire Contract Parity (Web <-> Edge <-> Conv)", () 
 		expect(busyStatus.inboxCount).toBe(2);
 		expect(busyStatus.pendingInboxCount).toBe(2);
 
-		finishFirst?.();
+		releaseFirst = true;
 		const finalStatus = (await waitForStatus(uid, convId, "idle")) as {
 			inboxCount: number;
 			pendingInboxCount: number;

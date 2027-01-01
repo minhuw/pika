@@ -1612,7 +1612,7 @@ if is_truthy "$tf_cloud_conv_enabled"; then
       die "failed to read required Terraform output 'conv_wrangler_toml' from $tf_dir when enable_cloud_conv=true (run 'terraform apply' first)"
     fi
     if [[ ! -s "$conv_tmp_file" ]] || ! grep -q '^name = ' "$conv_tmp_file" || ! grep -q 'CONVERSATION_DO' "$conv_tmp_file" || ! grep -q 'PIKA_EDGE' "$conv_tmp_file" || ! grep -q 'PIKA_HISTORY' "$conv_tmp_file"; then
-      die "Terraform output 'conv_wrangler_toml' was empty or missing required ConversationDO/PIKA_EDGE/PIKA_HISTORY bindings"
+      die "Terraform output 'conv_wrangler_toml' was empty or missing required ConversationDO/PIKA_EDGE/PIKA_HISTORY bindings (run 'terraform apply' first: the PIKA_HISTORY binding comes from a Terraform output)"
     fi
     assert_private_worker_public_routes "$conv_tmp_file" "workers/pika-conv"
     if [[ -n "$(tail -c 1 "$conv_tmp_file")" ]]; then

@@ -14,10 +14,10 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { availableInputContextWindow, CLOUD_CONTEXT_SYSTEM_RESERVE_TOKENS } from "../src/admission.ts";
 import { deriveDoName, sha256Hex, signCloudConvHeaders, utf8ByteLength } from "../src/auth.ts";
 import type { ConversationDO } from "../src/conversation-do.ts";
+import { HistoryReader, historyPrefix } from "../src/history.ts";
 import { isolateSemaphore, ServiceBindingBudget } from "../src/limits.ts";
 import { clampTextForToolResultJson, frameUntrustedExternalOutput, StreamableHttpMcpClient } from "../src/mcp.ts";
 import { flushArchiveOutbox } from "../src/outbox.ts";
-import { selectEntryIdsSizeFirst } from "../src/projector.ts";
 import { buildCloudModels, setTestProviderStreamFactory } from "../src/provider.ts";
 import {
 	computeCanonicalExportManifest,
@@ -977,10 +977,9 @@ describe("RFC-010 Astra Audit P0 / P1 / P2 Regressions (§5.2 Matrix)", () => {
 
 			// Enforce strict 100-variable SQLite limit (throws on > 100 params!)
 			const strictDb = withStrictBindParamLimit(rawDb, 100);
+			const history = new HistoryReader(strictDb, undefined, historyPrefix(uid, convId));
 			for (const count of [90, 99, 100, 101, 200]) {
-				const page = await rescueReadEntriesPage(strictDb, {
-					conversationId: 1,
-					order: "descending",
+				const page = await rescueReadEntriesPage(strictDb, history, {
 					limit: count,
 					maxBytes: MAX_MESSAGES_PAGE_BYTES,
 				});
@@ -989,7 +988,7 @@ describe("RFC-010 Astra Audit P0 / P1 / P2 Regressions (§5.2 Matrix)", () => {
 			}
 
 			// Also verify streaming manifest stays strictly <= 100 params!
-			const manifest = await computeCanonicalExportManifest(strictDb, { conversationId: 1 });
+			const manifest = await computeCanonicalExportManifest(strictDb, history, { conversationId: 1 });
 			expect(manifest.sealedEntryCount).toBe(200);
 		});
 
@@ -1023,16 +1022,14 @@ describe("RFC-010 Astra Audit P0 / P1 / P2 Regressions (§5.2 Matrix)", () => {
 					}),
 				);
 			}
-			// Projector `selectEntryIdsSizeFirst` MUST use length(CAST(record AS BLOB)) (~420 KiB/row, NOT 140k chars)!
+			// The reader's row selection MUST use octet_length(record) (~420 KiB/row, NOT 140k chars)!
 			// 4 rows = 1.68 MiB <= 2 MiB; 5 rows = 2.10 MiB > 2 MiB -> MUST select 4, hasMore: true!
-			const sel = await selectEntryIdsSizeFirst(db, {
-				conversationId: 1,
-				order: "ascending",
-				afterId: 0,
-				maxEntries: 10,
+			const sel = await new HistoryReader(db, undefined, historyPrefix(uid, convCjk)).page({
+				after: 0,
+				limit: 10,
 				maxBytes: MAX_MESSAGES_PAGE_BYTES,
 			});
-			expect(sel.ids).toEqual([1, 2, 3, 4]);
+			expect(sel.entries.map((e) => Number(e.id))).toEqual([1, 2, 3, 4]);
 			expect(sel.hasMore).toBe(true);
 		});
 

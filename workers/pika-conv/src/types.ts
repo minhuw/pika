@@ -469,6 +469,10 @@ export interface HostMetaRow {
 	repair_target_epoch: number | null;
 	repair_target_flush_gen: number | null;
 	repair_target_project_failures: number;
+	// Old conversation history (0.13.0)
+	history_evicted_to: number;
+	history_evicting: number;
+	history_put_at: number | null;
 }
 
 export interface HostApprovalRow {

@@ -1,9 +1,8 @@
-import type { SqliteDatabase } from "@earendil-works/chord/sqlite";
 import type { AssistantMessage, Message, SystemMessage, ToolResultMessage, UserMessage } from "@earendil-works/pi-ai";
 import type { EntryRecord } from "@earendil-works/pi-durable";
 import { sha256Hex, utf8ByteLength } from "./auth.ts";
 import { sanitizeWellFormed } from "./limits.ts";
-import { type FoldedSystemState, MAX_PROJECTOR_SLICE_BYTES, MAX_STUB_BYTES, MAX_USER_WIRE_BYTES } from "./types.ts";
+import { type FoldedSystemState, MAX_STUB_BYTES, MAX_USER_WIRE_BYTES } from "./types.ts";
 
 export interface ProjectedLine {
 	lineUtf8: string;
@@ -446,63 +445,4 @@ export async function projectEntryRecord(
 		pikaId,
 	);
 	return out;
-}
-
-export interface EntrySizeMeta {
-	id: number;
-	byte_len: number;
-}
-
-/**
- * Size-first SQLite page selection (`SELECT id, length(CAST(record AS BLOB)) ...`) so neither
- * `GET /messages` nor `#projectCommittedEntries` blindly loads `9 × 1.5 MiB` into the 128 MB
- * shared isolate (RFC-010 §4.2.2 item 5 & P1-06). Always selects at least 1 entry if available.
- */
-export async function selectEntryIdsSizeFirst(
-	db: SqliteDatabase,
-	opts: {
-		conversationId: number;
-		order: "ascending" | "descending";
-		afterId?: number;
-		beforeId?: number;
-		maxEntries: number;
-		maxBytes?: number;
-		probeLimit?: number;
-	},
-): Promise<{ ids: number[]; hasMore: boolean }> {
-	const maxBytes = opts.maxBytes ?? MAX_PROJECTOR_SLICE_BYTES;
-	const probeLimit = Math.max(opts.maxEntries + 1, opts.probeLimit ?? Math.min(201, opts.maxEntries + 16));
-	const clauses = ["conversation_id = ?"];
-	const params: Array<number | string | null> = [opts.conversationId];
-
-	if (opts.afterId !== undefined) {
-		clauses.push("id > ?");
-		params.push(opts.afterId);
-	}
-	if (opts.beforeId !== undefined) {
-		clauses.push("id < ?");
-		params.push(opts.beforeId);
-	}
-	params.push(probeLimit);
-
-	const dir = opts.order === "ascending" ? "ASC" : "DESC";
-	const rows = await db.all<EntrySizeMeta>(
-		`SELECT id, length(CAST(record AS BLOB)) AS byte_len FROM pi_entries WHERE ${clauses.join(" AND ")} ORDER BY id ${dir} LIMIT ?`,
-		...params,
-	);
-
-	const ids: number[] = [];
-	let accBytes = 0;
-	for (const row of rows) {
-		const rowBytes = Math.max(0, Number(row.byte_len) || 0);
-		if (ids.length >= opts.maxEntries) {
-			return { ids, hasMore: true };
-		}
-		if (ids.length > 0 && accBytes + rowBytes > maxBytes) {
-			return { ids, hasMore: true };
-		}
-		ids.push(Number(row.id));
-		accBytes += rowBytes;
-	}
-	return { ids, hasMore: false };
 }

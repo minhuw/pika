@@ -115,6 +115,7 @@ export class CloudSseHub {
 	#idleTimer: ReturnType<typeof setTimeout> | undefined;
 	#sealedGetter: () => boolean;
 	#pausedGetter: () => boolean;
+	#evictedTo: () => number;
 	#disposed = false;
 
 	constructor(
@@ -122,11 +123,13 @@ export class CloudSseHub {
 		sealedGetter: () => boolean,
 		idleCloseMs = SSE_IDLE_CLOSE_MS,
 		pausedGetter: () => boolean = () => false,
+		evictedTo: () => number = () => 0,
 	) {
 		this.#conversationId = conversationId;
 		this.#sealedGetter = sealedGetter;
 		this.#idleCloseMs = idleCloseMs;
 		this.#pausedGetter = pausedGetter;
+		this.#evictedTo = evictedTo;
 	}
 
 	get subscriberCount(): number {
@@ -419,7 +422,7 @@ export class CloudSseHub {
 		const sealed = this.#sealedGetter();
 		const status = computeStatusFromView(view, sealed, this.#pausedGetter());
 		const live = extractLiveState(view);
-		const viewBefore = view.before !== undefined ? Number(view.before) : null;
+		const viewBefore = Number(view.before ?? this.#evictedTo()) || null;
 		const lastEntryId = view.entries.length > 0 ? Number(view.entries.at(-1)!.id) : 0;
 		const { streamingText, streamingThinking } = extractStreamingFromLive(live);
 		const compacting = Array.isArray(live.compactions) && live.compactions.length > 0;

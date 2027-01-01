@@ -5,6 +5,7 @@ import { createAssistantMessageEventStream } from "@earendil-works/pi-ai/utils/e
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { deriveDoName, sha256Hex, signCloudConvHeaders } from "../src/auth.ts";
 import type { ConversationDO } from "../src/conversation-do.ts";
+import { HistoryReader, historyPrefix } from "../src/history.ts";
 import { setTestProviderStreamFactory } from "../src/provider.ts";
 import { buildCanonicalExportBundle, rescueReadInbox, SchemaSkewError } from "../src/rescue.ts";
 import type { CloudModelDescriptor, Env } from "../src/types.ts";
@@ -278,12 +279,13 @@ describe("Lossless Seal, Export, SQLITE_FULL Base+Delta Rescue, and Bounded Purg
 				docId,
 				baseSeq + 2,
 			);
-			const broken = await buildCanonicalExportBundle(db);
+			const history = new HistoryReader(db, undefined, historyPrefix(uid, convId));
+			const broken = await buildCanonicalExportBundle(db, history);
 			expect(broken.incomplete).toBe(true);
 
 			// Simulate newer SQLite schema version skew -> SchemaSkewError!
 			await db.run(`UPDATE pi_durable_schema SET version = 99 WHERE singleton = 1`);
-			await expect(buildCanonicalExportBundle(db)).rejects.toBeInstanceOf(SchemaSkewError);
+			await expect(buildCanonicalExportBundle(db, history)).rejects.toBeInstanceOf(SchemaSkewError);
 		});
 
 		// Even with broken schema skew, POST /__internal/purge MUST succeed cleanly via deleteAll()!

@@ -4,13 +4,13 @@ import type { EntryId, EntryRecord } from "@earendil-works/pi-durable";
 import { beforeEach, describe, expect, it } from "vitest";
 import { deriveDoName, signCloudConvHeaders, utf8ByteLength } from "../src/auth.ts";
 import type { ConversationDO } from "../src/conversation-do.ts";
+import { HistoryReader, historyPrefix } from "../src/history.ts";
 import { ServiceBindingBudget } from "../src/limits.ts";
 import { flushArchiveOutbox } from "../src/outbox.ts";
 import {
 	emptyFoldedSystem,
 	type ProjectorState,
 	projectEntryRecord,
-	selectEntryIdsSizeFirst,
 	stripCompactionSummaryWrapper,
 } from "../src/projector.ts";
 import type { CloudModelDescriptor, Env, HostMetaRow, WatermarkRow } from "../src/types.ts";
@@ -483,14 +483,12 @@ describe("Archive Projector (Compaction-Aware Folded pi.system) & Full §4.2.4 E
 					JSON.stringify({ id, conversationId: 1, kind: "pi.user", model: [{ role: "user", content: bigText, timestamp: 1 }] }),
 				);
 			}
-			const sel = await selectEntryIdsSizeFirst(db, {
-				conversationId: 1,
-				order: "ascending",
-				afterId: 0,
-				maxEntries: 10,
+			const sel = await new HistoryReader(db, undefined, historyPrefix(uid, convId)).page({
+				after: 0,
+				limit: 10,
 				maxBytes: 2 * 1024 * 1024,
 			});
-			expect(sel.ids).toEqual([10, 11]); // 2 * 900 KiB = 1.8 MiB <= 2 MiB; 3rd would exceed!
+			expect(sel.entries.map((e) => Number(e.id))).toEqual([10, 11]); // 2 * 900 KiB = 1.8 MiB <= 2 MiB; 3rd would exceed!
 			expect(sel.hasMore).toBe(true);
 		});
 

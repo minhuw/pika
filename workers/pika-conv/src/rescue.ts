@@ -3,6 +3,7 @@ import type { SqliteDatabase } from "@earendil-works/chord/sqlite";
 import { type EntryRecord, type InboxItem, ROOT_CONVERSATION_ID } from "@earendil-works/pi-durable";
 import { CURRENT_SQLITE_SCHEMA_VERSION } from "@earendil-works/pi-durable/storage/sqlite";
 import { utf8ByteLength } from "./auth.ts";
+import { type HistoryReader, HistoryUnavailableError } from "./history.ts";
 import { stripCompactionSummaryWrapper } from "./projector.ts";
 import { IncrementalSha256 } from "./sha256.ts";
 import {
@@ -395,132 +396,17 @@ export async function rescueReadInbox(
 }
 
 /**
- * Read-only paged `pi_entries` loader that never runs migrations or writes to SQLite,
- * pre-selecting by true UTF-8 byte length (`length(CAST(record AS BLOB))`) and strictly
- * chunking `IN (...)` queries to `<= 90` bind parameters (RFC-010 P1-05 & P1-06).
+ * Read-only paged `pi_entries` loader that never runs migrations or writes to SQLite, through
+ * the single `HistoryReader` (RFC-010 P1-05 & P1-06).
  */
 export async function rescueReadEntriesPage(
 	db: SqliteDatabase,
-	opts: {
-		conversationId?: number;
-		order: "ascending" | "descending";
-		afterId?: number;
-		beforeId?: number;
-		limit: number;
-		maxBytes: number;
-	},
+	history: HistoryReader,
+	opts: { afterId?: number; beforeId?: number; limit: number; maxBytes: number },
 ): Promise<{ entries: NormalizedWireEntry[]; hasMore: boolean }> {
-	const schemaVersion = await checkPiSchemaVersionReadOnly(db);
-	if (schemaVersion === 0) return { entries: [], hasMore: false };
-
-	const convId = opts.conversationId ?? Number(ROOT_CONVERSATION_ID);
-	const clauses = ["conversation_id = ?"];
-	const params: Array<number | string | null> = [convId];
-	if (opts.afterId !== undefined) {
-		clauses.push("id > ?");
-		params.push(opts.afterId);
-	}
-	if (opts.beforeId !== undefined) {
-		clauses.push("id < ?");
-		params.push(opts.beforeId);
-	}
-	params.push(opts.limit + 1);
-	const dir = opts.order === "ascending" ? "ASC" : "DESC";
-
-	const metaRows = await db.all<{ id: number; byte_len: number }>(
-		`SELECT id, length(CAST(record AS BLOB)) AS byte_len FROM pi_entries WHERE ${clauses.join(" AND ")} ORDER BY id ${dir} LIMIT ?`,
-		...params,
-	);
-
-	const selectedIds: number[] = [];
-	let accBytes = 0;
-	let hasMore = false;
-	for (const row of metaRows) {
-		if (selectedIds.length >= opts.limit) {
-			hasMore = true;
-			break;
-		}
-		const len = Math.max(0, Number(row.byte_len) || 0);
-		if (selectedIds.length > 0 && accBytes + len > opts.maxBytes) {
-			hasMore = true;
-			break;
-		}
-		selectedIds.push(Number(row.id));
-		accBytes += len;
-	}
-
-	if (selectedIds.length === 0) return { entries: [], hasMore: false };
-
-	const rows: Array<{ id: number; record: string }> = [];
-	for (const idChunk of chunkArray(selectedIds, MAX_SQLITE_BIND_PARAMS)) {
-		const placeholders = idChunk.map(() => "?").join(", ");
-		const chunkRows = await db.all<{ id: number; record: string }>(
-			`SELECT id, record FROM pi_entries WHERE id IN (${placeholders}) ORDER BY id ${dir}`,
-			...idChunk,
-		);
-		rows.push(...chunkRows);
-	}
-	const entries = rows.map((r) => normalizeEntryForWire(JSON.parse(r.record) as EntryRecord));
-	return { entries, hasMore };
-}
-
-/**
- * Fetches ONE fixed-byte-budget page of raw `pi_entries` rows (`<= 512 KiB`, `<= 90` bind params)
- * in ascending ID order. Always advances by at least 1 entry when rows exist.
- */
-async function readRawEntriesExportPage(
-	db: SqliteDatabase,
-	opts: {
-		conversationId: number;
-		afterId: number;
-		maxEntryId?: number;
-		pageBudgetBytes: number;
-		maxRows?: number;
-	},
-): Promise<{ rows: Array<{ id: number; record: string }>; lastId: number }> {
-	const maxRows = Math.max(1, Math.min(MAX_SQLITE_BIND_PARAMS, opts.maxRows ?? 64));
-	const clauses = ["conversation_id = ?", "id > ?"];
-	const params: Array<number | string | null> = [opts.conversationId, opts.afterId];
-	if (opts.maxEntryId !== undefined) {
-		clauses.push("id <= ?");
-		params.push(opts.maxEntryId);
-	}
-	params.push(maxRows);
-
-	const metaRows = await db.all<{ id: number; byte_len: number }>(
-		`SELECT id, length(CAST(record AS BLOB)) AS byte_len
-		 FROM pi_entries
-		 WHERE ${clauses.join(" AND ")}
-		 ORDER BY id ASC
-		 LIMIT ?`,
-		...params,
-	);
-	if (metaRows.length === 0) {
-		return { rows: [], lastId: opts.afterId };
-	}
-
-	const selectedIds: number[] = [];
-	let accBytes = 0;
-	for (const row of metaRows) {
-		const len = Math.max(0, Number(row.byte_len) || 0);
-		if (selectedIds.length > 0 && accBytes + len > opts.pageBudgetBytes) {
-			break;
-		}
-		selectedIds.push(Number(row.id));
-		accBytes += len;
-	}
-
-	const rows: Array<{ id: number; record: string }> = [];
-	for (const idChunk of chunkArray(selectedIds, MAX_SQLITE_BIND_PARAMS)) {
-		const placeholders = idChunk.map(() => "?").join(", ");
-		const part = await db.all<{ id: number; record: string }>(
-			`SELECT id, record FROM pi_entries WHERE id IN (${placeholders}) ORDER BY id ASC`,
-			...idChunk,
-		);
-		rows.push(...part);
-	}
-	const lastId = rows.length > 0 ? Number(rows.at(-1)!.id) : Number(selectedIds.at(-1)!);
-	return { rows, lastId };
+	if ((await checkPiSchemaVersionReadOnly(db)) === 0) return { entries: [], hasMore: false };
+	const page = await history.page({ after: opts.afterId, before: opts.beforeId, limit: opts.limit, maxBytes: opts.maxBytes });
+	return { entries: page.entries.map(normalizeEntryForWire), hasMore: page.hasMore };
 }
 
 /**
@@ -591,6 +477,7 @@ export async function captureAtomicExportSnapshot(
  */
 export async function computeCanonicalExportManifest(
 	db: SqliteDatabase,
+	history: HistoryReader,
 	opts?: {
 		conversationId?: number;
 		maxEntryId?: number;
@@ -674,30 +561,26 @@ export async function computeCanonicalExportManifest(
 			`SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'pi_entries'`,
 		);
 		if (entriesTbl) {
-			let afterId = -1;
 			for (;;) {
-				const { rows, lastId } = await readRawEntriesExportPage(db, {
-					conversationId: convId,
-					afterId,
-					maxEntryId: effectiveMaxEntryId,
-					pageBudgetBytes,
+				const { entries } = await history.page({
+					after: sealedEntryId,
+					through: effectiveMaxEntryId,
+					limit: 64,
+					maxBytes: pageBudgetBytes,
 				});
-				if (rows.length === 0) break;
-				afterId = lastId;
-				for (const row of rows) {
-					try {
-						const parsed = JSON.parse(row.record) as EntryRecord;
-						const line = encodeCanonicalExportEntryLine(parsed);
-						const encoded = textEncoder.encode(line);
-						hasher.update(encoded);
-						totalBytes += encoded.byteLength;
-						sealedEntryId = Math.max(sealedEntryId, Number(parsed.id));
-						sealedEntryCount++;
-					} catch {
-						incomplete = true;
-						incompleteReason = incompleteReason ?? `corrupt_pi_entry_${row.id}`;
-					}
+				if (entries.length === 0) break;
+				for (const entry of entries) {
+					const encoded = textEncoder.encode(encodeCanonicalExportEntryLine(entry));
+					hasher.update(encoded);
+					totalBytes += encoded.byteLength;
+					sealedEntryId = Number(entry.id);
+					sealedEntryCount++;
 				}
+			}
+			if (sealedEntryId !== effectiveMaxEntryId) {
+				throw new HistoryUnavailableError(
+					`export ended at entry ${sealedEntryId}, expected ${effectiveMaxEntryId}`,
+				);
 			}
 		}
 	}
@@ -729,15 +612,14 @@ export async function computeCanonicalExportManifest(
  */
 export function createCanonicalExportStream(
 	db: SqliteDatabase,
+	history: HistoryReader,
 	opts: {
-		conversationId?: number;
 		maxEntryId?: number;
 		inboxItems: readonly InboxItem[];
 		pageBudgetBytes?: number;
 		onDone?: () => void;
 	},
 ): ReadableStream<Uint8Array> {
-	const convId = opts.conversationId ?? Number(ROOT_CONVERSATION_ID);
 	const pageBudgetBytes = Math.max(1024, opts.pageBudgetBytes ?? EXPORT_PAGE_MAX_BYTES);
 	let doneCalled = false;
 	const finish = () => {
@@ -748,7 +630,7 @@ export function createCanonicalExportStream(
 	};
 
 	let phase: "check" | "entries" | "inbox" | "done" = "check";
-	let afterId = -1;
+	let afterId = 0;
 	let inboxCursor = 0;
 
 	return new ReadableStream<Uint8Array>({
@@ -775,40 +657,19 @@ export function createCanonicalExportStream(
 					}
 
 					if (phase === "entries") {
-						const { rows, lastId } = await readRawEntriesExportPage(db, {
-							conversationId: convId,
-							afterId,
-							maxEntryId: opts.maxEntryId,
-							pageBudgetBytes,
+						const { entries } = await history.page({
+							after: afterId,
+							through: opts.maxEntryId,
+							limit: 64,
+							maxBytes: pageBudgetBytes,
 						});
-						if (rows.length === 0) {
+						if (entries.length === 0) {
 							phase = "inbox";
 							continue;
 						}
-						afterId = lastId;
-						const chunks: Uint8Array[] = [];
-						let totalLen = 0;
-						for (const row of rows) {
-							try {
-								const parsed = JSON.parse(row.record) as EntryRecord;
-								const encoded = textEncoder.encode(encodeCanonicalExportEntryLine(parsed));
-								chunks.push(encoded);
-								totalLen += encoded.byteLength;
-							} catch {
-								// Corrupt rows are already flagged via `incomplete` in Pass 1
-							}
-						}
-						if (totalLen > 0) {
-							const merged = new Uint8Array(totalLen);
-							let off = 0;
-							for (const c of chunks) {
-								merged.set(c, off);
-								off += c.byteLength;
-							}
-							controller.enqueue(merged);
-							return;
-						}
-						continue;
+						afterId = Number(entries.at(-1)!.id);
+						controller.enqueue(textEncoder.encode(entries.map(encodeCanonicalExportEntryLine).join("")));
+						return;
 					}
 
 					if (phase === "inbox") {
@@ -859,6 +720,7 @@ export function createCanonicalExportStream(
  */
 export async function buildCanonicalExportBundle(
 	db: SqliteDatabase,
+	history: HistoryReader,
 	opts?: {
 		conversationId?: number;
 		overrideInboxItems?: readonly InboxItem[];
@@ -866,9 +728,8 @@ export async function buildCanonicalExportBundle(
 		forceIncompleteReason?: string;
 	},
 ): Promise<ExportBundleResult> {
-	const manifest = await computeCanonicalExportManifest(db, opts);
-	const stream = createCanonicalExportStream(db, {
-		conversationId: opts?.conversationId,
+	const manifest = await computeCanonicalExportManifest(db, history, opts);
+	const stream = createCanonicalExportStream(db, history, {
 		maxEntryId: manifest.snapshotMaxEntryId,
 		inboxItems: manifest.inboxItems,
 	});

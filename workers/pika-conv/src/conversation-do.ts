@@ -6,7 +6,6 @@ import {
 	type CommitObservation,
 	type Conversation,
 	createRegistry,
-	type EntryId,
 	Harness,
 	InboxDoc,
 	LiveDoc,
@@ -74,6 +73,15 @@ import { buildEdgeInternalUrl, resolveSecret, signCloudConvHeaders, utf8ByteLeng
 import { executeApprovedCloudAgentTool, executeWaitRpc, isCloudAgentApprovalTool } from "./cloud-agents.ts";
 import { DOCUMENT_TOOL_NAMES, documentsAvailable, executeApprovedDocumentTool } from "./documents.ts";
 import {
+	HISTORY_COLUMNS,
+	HISTORY_DDL,
+	HISTORY_GET_TIMEOUT_MS,
+	type HistoryBucket,
+	HistoryReader,
+	HistoryUnavailableError,
+	historyPrefix,
+} from "./history.ts";
+import {
 	ControlPlaneConfigUnavailableError,
 	errorResponse,
 	isolateSemaphore,
@@ -93,7 +101,6 @@ import {
 	type ProjectorState,
 	parseFoldedSystem,
 	projectEntryRecord,
-	selectEntryIdsSizeFirst,
 } from "./projector.ts";
 import { buildCloudModels, type ResolvedProviderCredential } from "./provider.ts";
 import {
@@ -536,6 +543,9 @@ export class ConversationDO extends DurableObject<Env> {
 	#sealInFlight = false;
 	#sealPendingCount = 0;
 	#sseHub: CloudSseHub | undefined;
+	#historyReader: HistoryReader | undefined;
+	#historyBucketForTest: HistoryBucket | null | undefined;
+	#historyGetTimeoutMs = HISTORY_GET_TIMEOUT_MS;
 	#sseIdleCloseMs = SSE_IDLE_CLOSE_MS;
 
 	// RFC-014 / RFC-016 approval & cold-reload state
@@ -591,6 +601,8 @@ export class ConversationDO extends DurableObject<Env> {
 			| null;
 		simulateEvictBeforeReceiptForTest?: ((approvalId: string) => boolean) | null;
 		simulateEvictAfterReceiptForTest?: ((approvalId: string) => boolean) | null;
+		historyBucket?: HistoryBucket | null;
+		historyGetTimeoutMs?: number;
 		resetOpenHandlesForTest?: boolean;
 	}): void {
 		if (opts.now) this.#clock = opts.now;
@@ -645,6 +657,14 @@ export class ConversationDO extends DurableObject<Env> {
 		if (opts.simulateEvictAfterReceiptForTest !== undefined) {
 			this.#simulateEvictAfterReceiptForTest = opts.simulateEvictAfterReceiptForTest ?? undefined;
 		}
+		if (opts.historyBucket !== undefined) {
+			this.#historyBucketForTest = opts.historyBucket;
+			this.#historyReader = undefined;
+		}
+		if (opts.historyGetTimeoutMs !== undefined) {
+			this.#historyGetTimeoutMs = opts.historyGetTimeoutMs;
+			this.#historyReader = undefined;
+		}
 		if (opts.resetOpenHandlesForTest) {
 			this.#commitObs?.detach();
 			this.#commitObs = undefined;
@@ -660,6 +680,7 @@ export class ConversationDO extends DurableObject<Env> {
 			this.#configCache = null;
 			this.#coldRecoveryChecked = false;
 			this.#hostSchemaEnsured = false;
+			this.#historyReader = undefined;
 		}
 	}
 
@@ -768,6 +789,19 @@ export class ConversationDO extends DurableObject<Env> {
 		return row !== undefined;
 	}
 
+	#historyReaderFor(meta: HostMetaRow): HistoryReader {
+		if (!this.#historyReader) {
+			const bucket = this.#historyBucketForTest !== undefined ? (this.#historyBucketForTest ?? undefined) : this.env.PIKA_HISTORY;
+			this.#historyReader = new HistoryReader(
+				this.#ensureDb(),
+				bucket,
+				historyPrefix(meta.uid, meta.conversation_id),
+				{ getTimeoutMs: this.#historyGetTimeoutMs },
+			);
+		}
+		return this.#historyReader;
+	}
+
 	async #readHostMeta(): Promise<HostMetaRow | null> {
 		if (this.#purged) return null;
 		if (!(await this.#hasHostMetaTable())) return null;
@@ -834,6 +868,9 @@ export class ConversationDO extends DurableObject<Env> {
 			repair_target_epoch: row.repair_target_epoch ?? null,
 			repair_target_flush_gen: row.repair_target_flush_gen ?? null,
 			repair_target_project_failures: row.repair_target_project_failures ?? 0,
+			history_evicted_to: row.history_evicted_to ?? 0,
+			history_evicting: row.history_evicting ?? 0,
+			history_put_at: row.history_put_at ?? null,
 		};
 		return this.#metaCache;
 	}
@@ -1016,6 +1053,10 @@ export class ConversationDO extends DurableObject<Env> {
 				name: "repair_target_project_failures",
 				ddl: `ALTER TABLE host_meta ADD COLUMN repair_target_project_failures INTEGER NOT NULL DEFAULT 0`,
 			},
+			...HISTORY_COLUMNS.map((column) => ({
+				name: column.split(" ")[0]!,
+				ddl: `ALTER TABLE host_meta ADD COLUMN ${column}`,
+			})),
 		];
 		const pending = additions.filter((a) => !names.has(a.name));
 		await db.transaction(async (tx) => {
@@ -1030,6 +1071,7 @@ export class ConversationDO extends DurableObject<Env> {
 			}
 			await tx.exec(HOST_INTERNAL_RECEIPTS_SCHEMA);
 			await tx.exec(HOST_CLOUD_OP_DEADLINES_SCHEMA);
+			await tx.exec(HISTORY_DDL);
 		});
 		await ensureApprovalsSchema(db);
 		this.#hostSchemaEnsured = true;
@@ -1800,6 +1842,7 @@ export class ConversationDO extends DurableObject<Env> {
 				() => (this.#metaCache?.sealed ?? 0) === 1,
 				this.#sseIdleCloseMs,
 				() => (this.#metaCache?.exec_paused ?? 0) === 1,
+				() => this.#metaCache?.history_evicted_to ?? 0,
 			);
 		} catch (err) {
 			this.#noteStorageError(err);
@@ -4029,13 +4072,20 @@ export class ConversationDO extends DurableObject<Env> {
 	async #kickProjectionAndFlush(gen: number): Promise<void> {
 		if (this.#purged || this.#lifecycleGen !== gen) return;
 		const budget = this.#currentServiceBindingBudget();
-		await this.#runProjectionSerialized(gen);
+		let projectionError: unknown;
+		try {
+			await this.#runProjectionSerialized(gen);
+		} catch (err) {
+			// A failed projection (such as a failed history GET) must not skip this kick's flush and meta sync.
+			projectionError = err;
+		}
 		if (this.#purged || this.#lifecycleGen !== gen) return;
 		await this.#runFlushSerialized(gen, budget);
 		if (this.#purged || this.#lifecycleGen !== gen) return;
 		await this.#syncMetaToEdge(budget);
 		if (this.#purged || this.#lifecycleGen !== gen) return;
 		await this.#reconcileAlarm().catch(() => {});
+		if (projectionError !== undefined) throw projectionError;
 	}
 
 	async #runProjectionSerialized(gen: number): Promise<void> {
@@ -4096,19 +4146,22 @@ export class ConversationDO extends DurableObject<Env> {
 		} catch (err) {
 			const message = (err instanceof Error ? err.message : String(err)).slice(0, 256);
 			console.warn(`archive repair projector failed: ${message}`);
-			await this.#ensureDb()
-				.transaction(async (tx) => {
-					await tx.run(
-						`UPDATE host_meta
-						 SET repair_target_project_failures = repair_target_project_failures + 1,
-						     last_error = ?
-						 WHERE singleton = 1
-						   AND repair_target_entry_id IS NOT NULL
-						   AND repair_target_offset IS NULL`,
-						message,
-					);
-				})
-				.catch(() => {});
+			// A failed or late GET waits for R2 and does not count towards the 8 failures that end a repair.
+			if (!(err instanceof HistoryUnavailableError && err.transient)) {
+				await this.#ensureDb()
+					.transaction(async (tx) => {
+						await tx.run(
+							`UPDATE host_meta
+							 SET repair_target_project_failures = repair_target_project_failures + 1,
+							     last_error = ?
+							 WHERE singleton = 1
+							   AND repair_target_entry_id IS NOT NULL
+							   AND repair_target_offset IS NULL`,
+							message,
+						);
+					})
+					.catch(() => {});
+			}
 			throw err;
 		}
 	}
@@ -4145,131 +4198,96 @@ export class ConversationDO extends DurableObject<Env> {
 		const capturedCursor = meta.projected_entry_id;
 		const capturedFlushGen = meta.flush_gen;
 
-		// Size-first selection OUTSIDE db.transaction!
 		const tbl = await db.get<{ name: string }>(`SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'pi_entries'`);
 		if (!tbl) {
 			this.#hasUnprojectedHint = false;
 			return;
 		}
-
-		const selection = await selectEntryIdsSizeFirst(db, {
-			conversationId: Number(ROOT_CONVERSATION_ID),
-			order: "ascending",
-			afterId: capturedCursor,
-			maxEntries: 4,
-			maxBytes: Math.min(MAX_PROJECTOR_SLICE_BYTES, remainingOutboxBytes),
-			probeLimit: 16,
-		});
-
-		if (selection.ids.length === 0) {
-			this.#hasUnprojectedHint = false;
-			return;
-		}
-
-		if (this.#purged || this.#lifecycleGen !== gen) return;
-
-		// Load exact selected entries OUTSIDE db.transaction!
-		let entries;
-		if (this.#conversation) {
-			const page = await this.#conversation.entries(
-				{
-					minEntryId: selection.ids[0]! as EntryId,
-					maxEntryId: selection.ids.at(-1)! as EntryId,
-					order: "ascending",
-				},
-				selection.ids.length,
-				undefined,
-				BACKGROUND_CONTEXT,
-			);
-			entries = page.items;
-		} else {
-			const rows: Array<{ record: string }> = [];
-			for (const idChunk of chunkArray(selection.ids, MAX_SQLITE_BIND_PARAMS)) {
-				const placeholders = idChunk.map(() => "?").join(", ");
-				const part = await db.all<{ record: string }>(
-					`SELECT record FROM pi_entries WHERE id IN (${placeholders}) ORDER BY id ASC`,
-					...idChunk,
-				);
-				rows.push(...part);
-			}
-			entries = rows.map((r) => JSON.parse(r.record));
-		}
-
-		if (entries.length === 0) {
-			this.#hasUnprojectedHint = false;
-			return;
-		}
-
-		// Load existing `host_entry_times` for these entries (chunked <= 90 bind params)
-		const entryIds = entries.map((e) => Number(e.id));
-		const timeRows: Array<{ entry_id: number; observed_at_ms: number; timing_json: string | null }> = [];
-		for (const idChunk of chunkArray(entryIds, MAX_SQLITE_BIND_PARAMS)) {
-			const ph = idChunk.map(() => "?").join(", ");
-			const part = await db.all<{ entry_id: number; observed_at_ms: number; timing_json: string | null }>(
-				`SELECT entry_id, observed_at_ms, timing_json FROM host_entry_times WHERE entry_id IN (${ph})`,
-				...idChunk,
-			);
-			timeRows.push(...part);
-		}
-		const timeMap = new Map(timeRows.map((r) => [Number(r.entry_id), r]));
-
-		const headerTsMs = Date.parse(meta.header_timestamp) || 0;
-		const state: ProjectorState = {
-			lastProjectedPikaId: meta.last_projected_pika_id,
-			lastSnapshotHash: meta.last_snapshot_hash,
-			foldedSystem: parseFoldedSystem(meta.folded_system_json),
-			resetAfterCompaction: meta.reset_system_after_compaction === 1,
-		};
-
-		const linesToInsert: Array<{ lineUtf8: string; wireBytes: number }> = [];
-		const observedToUpsert: Array<{ entryId: number; observedAtMs: number }> = [];
-
-		// Emit Line 0 + Line 1 session header if starting fresh stream
-		if (capturedCursor === 0 && wm.next_byte_offset === 0) {
-			const headerLines = buildSessionHeaderLines(capturedSessionId, meta.header_timestamp);
-			for (const hl of headerLines) {
-				linesToInsert.push({ lineUtf8: hl.lineUtf8, wireBytes: hl.wireBytes });
-				if (hl.pikaEntryId !== null) state.lastProjectedPikaId = hl.pikaEntryId;
-			}
-		}
-
-		let highestProjectedId = capturedCursor;
-		let latestTurnAt: number | null = null;
-		let derivedAutoName: string | null = null;
-		for (const entry of entries) {
-			const eid = Number(entry.id);
-			const tRow = timeMap.get(eid);
-			const fallbackObserved =
-				tRow?.observed_at_ms ??
-				(typeof (entry.model?.[0] as { timestamp?: unknown } | undefined)?.timestamp === "number"
-					? (entry.model![0] as { timestamp: number }).timestamp
-					: headerTsMs);
-			if (!tRow) {
-				observedToUpsert.push({ entryId: eid, observedAtMs: fallbackObserved });
-			}
-			if (entry.kind === "pi.user" || entry.kind === "pi.assistant") {
-				latestTurnAt = latestTurnAt === null ? fallbackObserved : Math.max(latestTurnAt, fallbackObserved);
-			}
-			if (entry.kind === "pi.user" && !meta.auto_name && !derivedAutoName) {
-				derivedAutoName = deriveAutoNameFromUserContent((entry.model?.[0] as { content?: unknown } | undefined)?.content);
-			}
-			const projected = await projectEntryRecord(entry, state, {
-				observedAtMs: fallbackObserved,
-				timingJson: tRow?.timing_json ?? null,
-				headerTimestampMs: headerTsMs,
-				defaultProvider: meta.provider ?? "magpie",
-			});
-			for (const pl of projected) {
-				linesToInsert.push({ lineUtf8: pl.lineUtf8, wireBytes: pl.wireBytes });
-			}
-			highestProjectedId = Math.max(highestProjectedId, eid);
-		}
-
-		if (this.#purged || this.#lifecycleGen !== gen) return;
-
-		const deltaBytes = linesToInsert.reduce((sum, l) => sum + l.wireBytes, 0);
+		const history = this.#historyReaderFor(meta);
 
 		try {
+			// One reader call OUTSIDE db.transaction; its backoff is set by the catch below.
+			const page = await history.page({
+				after: capturedCursor,
+				limit: 4,
+				maxBytes: Math.min(MAX_PROJECTOR_SLICE_BYTES, remainingOutboxBytes),
+			});
+			if (page.entries.length === 0) {
+				this.#hasUnprojectedHint = false;
+				return;
+			}
+			if (this.#purged || this.#lifecycleGen !== gen) return;
+			const entries = page.entries;
+
+			// Load existing `host_entry_times` for these entries (chunked <= 90 bind params)
+			const entryIds = entries.map((e) => Number(e.id));
+			const timeRows: Array<{ entry_id: number; observed_at_ms: number; timing_json: string | null }> = [];
+			for (const idChunk of chunkArray(entryIds, MAX_SQLITE_BIND_PARAMS)) {
+				const ph = idChunk.map(() => "?").join(", ");
+				const part = await db.all<{ entry_id: number; observed_at_ms: number; timing_json: string | null }>(
+					`SELECT entry_id, observed_at_ms, timing_json FROM host_entry_times WHERE entry_id IN (${ph})`,
+					...idChunk,
+				);
+				timeRows.push(...part);
+			}
+			const timeMap = new Map(timeRows.map((r) => [Number(r.entry_id), r]));
+
+			const headerTsMs = Date.parse(meta.header_timestamp) || 0;
+			const state: ProjectorState = {
+				lastProjectedPikaId: meta.last_projected_pika_id,
+				lastSnapshotHash: meta.last_snapshot_hash,
+				foldedSystem: parseFoldedSystem(meta.folded_system_json),
+				resetAfterCompaction: meta.reset_system_after_compaction === 1,
+			};
+
+			const linesToInsert: Array<{ lineUtf8: string; wireBytes: number }> = [];
+			const observedToUpsert: Array<{ entryId: number; observedAtMs: number }> = [];
+
+			// Emit Line 0 + Line 1 session header if starting fresh stream
+			if (capturedCursor === 0 && wm.next_byte_offset === 0) {
+				const headerLines = buildSessionHeaderLines(capturedSessionId, meta.header_timestamp);
+				for (const hl of headerLines) {
+					linesToInsert.push({ lineUtf8: hl.lineUtf8, wireBytes: hl.wireBytes });
+					if (hl.pikaEntryId !== null) state.lastProjectedPikaId = hl.pikaEntryId;
+				}
+			}
+
+			let highestProjectedId = capturedCursor;
+			let latestTurnAt: number | null = null;
+			let derivedAutoName: string | null = null;
+			for (const entry of entries) {
+				const eid = Number(entry.id);
+				const tRow = timeMap.get(eid);
+				const fallbackObserved =
+					tRow?.observed_at_ms ??
+					(typeof (entry.model?.[0] as { timestamp?: unknown } | undefined)?.timestamp === "number"
+						? (entry.model![0] as { timestamp: number }).timestamp
+						: headerTsMs);
+				if (!tRow) {
+					observedToUpsert.push({ entryId: eid, observedAtMs: fallbackObserved });
+				}
+				if (entry.kind === "pi.user" || entry.kind === "pi.assistant") {
+					latestTurnAt = latestTurnAt === null ? fallbackObserved : Math.max(latestTurnAt, fallbackObserved);
+				}
+				if (entry.kind === "pi.user" && !meta.auto_name && !derivedAutoName) {
+					derivedAutoName = deriveAutoNameFromUserContent((entry.model?.[0] as { content?: unknown } | undefined)?.content);
+				}
+				const projected = await projectEntryRecord(entry, state, {
+					observedAtMs: fallbackObserved,
+					timingJson: tRow?.timing_json ?? null,
+					headerTimestampMs: headerTsMs,
+					defaultProvider: meta.provider ?? "magpie",
+				});
+				for (const pl of projected) {
+					linesToInsert.push({ lineUtf8: pl.lineUtf8, wireBytes: pl.wireBytes });
+				}
+				highestProjectedId = Math.max(highestProjectedId, eid);
+			}
+
+			if (this.#purged || this.#lifecycleGen !== gen) return;
+
+			const deltaBytes = linesToInsert.reduce((sum, l) => sum + l.wireBytes, 0);
+
 			const txOutcome = await db.transaction(async (tx): Promise<"projected" | "blocked_capacity" | "stale"> => {
 				const curMeta = await tx.get<HostMetaRow>(`SELECT * FROM host_meta WHERE singleton = 1`);
 				const curWm = await tx.get<WatermarkRow>(`SELECT * FROM host_archive_watermarks WHERE singleton = 1`);
@@ -4354,7 +4372,7 @@ export class ConversationDO extends DurableObject<Env> {
 
 			this.#projectionFailures = 0;
 			this.#projectionBackoffAt = null;
-			this.#hasUnprojectedHint = txOutcome === "projected" ? selection.hasMore : false;
+			this.#hasUnprojectedHint = txOutcome === "projected" ? page.hasMore : false;
 			await this.#readHostMeta();
 		} catch (err) {
 			this.#noteStorageError(err);
@@ -4723,7 +4741,12 @@ export class ConversationDO extends DurableObject<Env> {
 				// 4. Project committed entries & flush archive outbox & sync meta.
 				// When an active budget-yielded multi-turn run just resumed with fresh budget, keep the
 				// fresh SB calls available for the active tool run (end-of-run commit flushes coalesced batch!).
-				if (!this.#purged && this.#lifecycleGen === gen && this.#permanentOpenError === undefined) {
+				if (
+					!this.#purged &&
+					this.#lifecycleGen === gen &&
+					this.#permanentOpenError === undefined &&
+					(this.#projectionBackoffAt === null || this.#now() >= this.#projectionBackoffAt)
+				) {
 					await this.#runProjectionSerialized(gen).catch((e) => {
 						this.#noteStorageError(e);
 					});
@@ -4860,6 +4883,9 @@ export class ConversationDO extends DurableObject<Env> {
 			}
 			if (err instanceof SchemaSkewError) {
 				return errorResponse(409, "schema_version_skew", err.message);
+			}
+			if (err instanceof HistoryUnavailableError) {
+				return errorResponse(503, "history_unavailable", err.message);
 			}
 			if (isSqliteFullError(err)) {
 				return errorResponse(507, "storage_full", "Durable Object SQLite storage is full");
@@ -5861,10 +5887,19 @@ export class ConversationDO extends DurableObject<Env> {
 				await this.#flushPendingApprovalResultDeliveries().catch(() => {});
 
 				// 3. O(1)-memory streaming manifest computation (P0-02)
-				const manifestResult = await computeCanonicalExportManifest(db, {
-					forceIncomplete: this.#storageFullDetected,
-					forceIncompleteReason: this.#storageFullDetected ? "storage_full_detected" : undefined,
-				});
+				const history = this.#historyReaderFor(meta);
+				let manifestResult;
+				try {
+					manifestResult = await computeCanonicalExportManifest(db, history, {
+						forceIncomplete: this.#storageFullDetected,
+						forceIncompleteReason: this.#storageFullDetected ? "storage_full_detected" : undefined,
+					});
+				} catch (err) {
+					if (err instanceof HistoryUnavailableError) {
+						return errorResponse(409, "history_unavailable", err.message);
+					}
+					throw err;
+				}
 				if (this.#storageFullDetected) {
 					return errorResponse(507, "storage_full", "Storage full detected; refusing to commit irreversible seal");
 				}
@@ -7178,6 +7213,7 @@ export class ConversationDO extends DurableObject<Env> {
 			this.#lastRunFailureTaskId = null;
 			this.#storageFullDetected = false;
 			this.#hostSchemaEnsured = false;
+			this.#historyReader = undefined;
 			this.#coldRecoveryChecked = false;
 			this.#nextApprovalSyncRetryAt = null;
 			this.#approvalSyncRetryAttempts = 0;
@@ -7371,10 +7407,8 @@ export class ConversationDO extends DurableObject<Env> {
 
 			const order: "ascending" | "descending" = afterId !== undefined ? "ascending" : "descending";
 
-			// Size-first read path (works identically on normal AND SQLITE_FULL compatible schema!)
-			const page = await rescueReadEntriesPage(this.#ensureDb(), {
-				conversationId: Number(ROOT_CONVERSATION_ID),
-				order,
+			// The single reader: rows while above the border, one cold segment below it (works on SQLITE_FULL schema too).
+			const page = await rescueReadEntriesPage(this.#ensureDb(), this.#historyReaderFor(meta), {
 				afterId,
 				beforeId,
 				limit,
@@ -8086,9 +8120,10 @@ export class ConversationDO extends DurableObject<Env> {
 				this.#storageFullDetected || (this.#permanentOpenError !== undefined && isSqliteFullError(this.#permanentOpenError));
 			const forceIncomplete = storageFull && meta.sealed === 0;
 			const db = this.#ensureDb();
+			const history = this.#historyReaderFor(meta);
 
 			// Pass 1 (O(1) memory, atomic snapshot in ONE SQLite tx; Astra P1-02):
-			const manifest = await computeCanonicalExportManifest(db, {
+			const manifest = await computeCanonicalExportManifest(db, history, {
 				forceIncomplete,
 				forceIncompleteReason: forceIncomplete ? "sqlite_full_unsealed" : undefined,
 				onAfterAtomicSnapshotForTest: this.#onAfterExportSnapshotForTest,
@@ -8123,8 +8158,7 @@ export class ConversationDO extends DurableObject<Env> {
 			}
 
 			// Pass 2 (O(1) memory): lazy pull-based ReadableStream bounded strictly to `manifest.snapshotMaxEntryId`
-			const stream = createCanonicalExportStream(db, {
-				conversationId: Number(ROOT_CONVERSATION_ID),
+			const stream = createCanonicalExportStream(db, history, {
 				maxEntryId: manifest.snapshotMaxEntryId,
 				inboxItems: manifest.inboxItems,
 				onDone: releaseOnce,
@@ -8164,6 +8198,7 @@ export class ConversationDO extends DurableObject<Env> {
 			() => (this.#metaCache?.sealed ?? 0) === 1,
 			this.#sseIdleCloseMs,
 			() => (this.#metaCache?.exec_paused ?? 0) === 1,
+			() => this.#metaCache?.history_evicted_to ?? 0,
 		);
 		return this.#sseHub.subscribe(conversation, BACKGROUND_CONTEXT, {
 			afterEntry,

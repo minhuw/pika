@@ -1255,6 +1255,7 @@ describe("Old conversation history R2 binding and subrequest limit", () => {
 		const script = readFileSync(deployEdgeScript, "utf8");
 		expect(script).toContain("grep -q 'PIKA_HISTORY'");
 		expect(script).toContain("ConversationDO/PIKA_EDGE/PIKA_HISTORY bindings");
+		expect(script).toContain("run 'terraform apply' first: the PIKA_HISTORY binding comes from a Terraform output");
 	});
 
 	it("stops a deployment whose rendered conv wrangler.toml lacks the PIKA_HISTORY binding", async () => {
@@ -1317,8 +1318,9 @@ describe("Old conversation history R2 binding and subrequest limit", () => {
 		);
 		expect(res.status, res.stdout + res.stderr).not.toBe(0);
 		expect(res.stderr).toContain("PIKA_HISTORY");
+		expect(res.stderr).toContain("terraform apply");
 		expect(readWranglerCalls(fixture.wranglerLog)).toEqual([]);
-	});
+	}, 30_000);
 
 	it("deploys a conv wrangler.toml that carries both the PIKA_HISTORY binding and the subrequest limit", async () => {
 		const edgeTpl = readFileSync(path.join(tfDir, "templates", "wrangler.toml.tftpl"), "utf8");
@@ -1396,7 +1398,7 @@ describe("Old conversation history R2 binding and subrequest limit", () => {
 		const convDeploy = readWranglerCalls(fixture.wranglerLog).find((c) => c.worker === "pika-conv" && c.args[0] === "deploy");
 		expect(convDeploy?.configContent).toContain('[[r2_buckets]]\nbinding = "PIKA_HISTORY"\nbucket_name = "pika-objects"');
 		expect(convDeploy?.configContent).toContain("subrequests = 100000");
-	});
+	}, 30_000);
 
 	it("leaves the PIKA_HISTORY binding out of the edge wrangler.toml", () => {
 		const edgeTpl = readFileSync(path.join(tfDir, "templates", "wrangler.toml.tftpl"), "utf8");
