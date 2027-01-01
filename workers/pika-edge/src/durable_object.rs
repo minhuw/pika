@@ -4454,118 +4454,263 @@ mod wasm_do {
             }
 
             // Drain due `relay_cloud_deliveries` `#room` Bot mentions into deterministic persistent
-            // `room:<roomName>:<trustClass>` Conversations (`RFC-016` §4.1 & §5.1).
+            // `room:<roomName>:<trustClass>` Conversations (`RFC-016` §4.1 & §5.1). The recipient
+            // `conv_id` is written in the same transaction that marks the row dispatched; retries
+            // go to that id even if archived. A failed init leaves the row pending and unsent.
             let mut remaining_room_deliveries_due = plan.room_deliveries_due;
             if plan.room_deliveries_due && cloud_conv_dispatch_available {
                 let due_deliveries = counted_meta
                     .read(|r| catalog::list_due_relay_cloud_deliveries(r, now_ms, 8))
                     .unwrap_or_default();
                 for deliv in due_deliveries {
-                    let dispatched = match counted_meta.tx(|tx| {
-                        catalog::transition_relay_cloud_delivery_to_dispatched_tx(
-                            tx,
-                            &deliv.delivery_id,
-                            clock.now_ms(),
-                        )
+                    let now = clock.now_ms();
+                    let mut row = match counted_meta.tx(|tx| {
+                        catalog::validate_relay_cloud_delivery_dispatch_tx(tx, &deliv.delivery_id, now)
                     }) {
                         Ok(catalog::DispatchRelayCloudDeliveryOutcome::Dispatched(d)) => *d,
-                        _ => continue,
-                    };
-
-                    let Ok(trust_class) = catalog::CloudTrustClass::parse(&dispatched.trust_class)
-                    else {
-                        let _ = settle_room_delivery_after_admit_tx_with_ws(
-                            &counted_meta,
-                            Some(&ws_transport),
-                            &dispatched,
-                            crate::cloud_edge::InternalAdmitSendOutcome::PermanentReject,
-                            clock.now_ms(),
-                        );
-                        continue;
-                    };
-                    let trigger_kind = match dispatched.trigger_kind.as_str() {
-                        "room_mention_owner" => pika_core::policy::TriggerKind::RoomMentionOwner,
-                        "room_mention_non_owner" => {
-                            pika_core::policy::TriggerKind::RoomMentionNonOwner
+                        Ok(_) => continue,
+                        Err(e) => {
+                            console_warn!("room delivery validate failed for {}: {e}", deliv.delivery_id);
+                            continue;
                         }
-                        _ => {
+                    };
+                    let conv_id = if let Some(cid) = row.conv_id.clone().filter(|s| !s.is_empty()) {
+                        cid
+                    } else if row.status == "dispatched" {
+                        // Pre-upgrade row: use the one conversation created for this key before
+                        // dispatch, archived included; otherwise settle visibly and never send.
+                        let logical_key = format!("room:{}:{}", row.room, row.trust_class);
+                        let matches = counted_meta.read(|r| {
+                            catalog::list_bot_conversations_by_logical_key_including_archived(
+                                r,
+                                &row.bot_id,
+                                &logical_key,
+                                row.updated_at,
+                            )
+                        });
+                        match matches {
+                            Ok(rows) if rows.len() == 1 => {
+                                let cid = rows[0].id.clone();
+                                if let Err(e) = counted_meta.tx(|tx| {
+                                    catalog::bind_relay_cloud_delivery_conv_id_tx(
+                                        tx,
+                                        &row.delivery_id,
+                                        &cid,
+                                        now,
+                                    )
+                                }) {
+                                    console_warn!("room delivery bind failed for {}: {e}", row.delivery_id);
+                                    let _ = settle_room_delivery_after_admit_tx_with_ws(
+                                        &counted_meta,
+                                        Some(&ws_transport),
+                                        &row,
+                                        crate::cloud_edge::InternalAdmitSendOutcome::TransientRetry,
+                                        now,
+                                    );
+                                    continue;
+                                }
+                                cid
+                            }
+                            Ok(rows) => {
+                                console_warn!(
+                                    "room delivery {} has {} legacy recipients; settling visibly",
+                                    row.delivery_id,
+                                    rows.len()
+                                );
+                                let _ = settle_room_delivery_after_admit_tx_with_ws(
+                                    &counted_meta,
+                                    Some(&ws_transport),
+                                    &row,
+                                    crate::cloud_edge::InternalAdmitSendOutcome::PermanentReject,
+                                    now,
+                                );
+                                continue;
+                            }
+                            Err(e) => {
+                                console_warn!("room delivery legacy lookup failed for {}: {e}", row.delivery_id);
+                                let _ = settle_room_delivery_after_admit_tx_with_ws(
+                                    &counted_meta,
+                                    Some(&ws_transport),
+                                    &row,
+                                    crate::cloud_edge::InternalAdmitSendOutcome::TransientRetry,
+                                    now,
+                                );
+                                continue;
+                            }
+                        }
+                    } else {
+                        let Ok(trust_class) = catalog::CloudTrustClass::parse(&row.trust_class) else {
                             let _ = settle_room_delivery_after_admit_tx_with_ws(
                                 &counted_meta,
                                 Some(&ws_transport),
-                                &dispatched,
+                                &row,
                                 crate::cloud_edge::InternalAdmitSendOutcome::PermanentReject,
-                                clock.now_ms(),
+                                now,
                             );
                             continue;
-                        }
-                    };
-                    let logical_key =
-                        format!("room:{}:{}", dispatched.room, dispatched.trust_class);
-                    let project_id = counted_meta
-                        .read(|r| resolve_room_logical_project_id(r, &dispatched.room))
-                        .ok()
-                        .flatten();
-                    let conv_id = match self
-                        .ensure_active_bot_conversation(
-                            &counted_meta,
-                            &worker_cfg,
-                            &cfg,
-                            &uid,
-                            &dispatched.bot_id,
-                            &logical_key,
-                            None,
-                            catalog::CloudOwnerKind::BotPersistent,
-                            trust_class,
-                            project_id,
-                            format!("#{}", dispatched.room),
-                            trigger_kind,
-                            Some(dispatched.room.clone()),
-                            "alarm_room_init",
-                        )
-                        .await
-                    {
-                        Ok(cid) => cid,
-                        Err(outcome) => {
-                            let _ = settle_room_delivery_after_admit_tx_with_ws(
+                        };
+                        let trigger_kind = match row.trigger_kind.as_str() {
+                            "room_mention_owner" => pika_core::policy::TriggerKind::RoomMentionOwner,
+                            "room_mention_non_owner" => {
+                                pika_core::policy::TriggerKind::RoomMentionNonOwner
+                            }
+                            _ => {
+                                let _ = settle_room_delivery_after_admit_tx_with_ws(
+                                    &counted_meta,
+                                    Some(&ws_transport),
+                                    &row,
+                                    crate::cloud_edge::InternalAdmitSendOutcome::PermanentReject,
+                                    now,
+                                );
+                                continue;
+                            }
+                        };
+                        let logical_key = format!("room:{}:{}", row.room, row.trust_class);
+                        let project_id = match counted_meta
+                            .read(|r| resolve_room_logical_project_id(r, &row.room))
+                        {
+                            Ok(pid) => pid,
+                            Err(e) => {
+                                console_warn!("room delivery project lookup failed for {}: {e}", row.delivery_id);
+                                let shift = u32::try_from(row.attempts.clamp(0, 5)).unwrap_or(5);
+                                let retry_at = now.saturating_add(
+                                    CONTROL_PLANE_ALARM_RETRY_MS.saturating_mul(1i64 << shift),
+                                );
+                                let _ = counted_meta.tx(|tx| {
+                                    catalog::defer_relay_cloud_delivery_pending_tx(
+                                        tx,
+                                        &row.delivery_id,
+                                        retry_at,
+                                        now,
+                                    )
+                                });
+                                continue;
+                            }
+                        };
+                        let cid = match self
+                            .ensure_active_bot_conversation(
                                 &counted_meta,
-                                Some(&ws_transport),
-                                &dispatched,
-                                outcome,
-                                clock.now_ms(),
-                            );
-                            continue;
-                        }
-                    };
-
-                    let admit_body = counted_meta
-                        .read(|r| {
-                            let Some(conv) = catalog::get_cloud_conversation(r, &conv_id)? else {
-                                return Ok(None);
-                            };
-                            prepare_room_delivery_admit_body(r, &dispatched, &conv)
-                        })
-                        .ok()
-                        .flatten();
-                    let outcome = match admit_body {
-                        Some(body) => {
-                            crate::cloud_edge::wasm::send_internal_admit_to_conv(
-                                &self.env,
                                 &worker_cfg,
+                                &cfg,
                                 &uid,
-                                &conv_id,
-                                &body,
-                                "alarm_room_mention",
+                                &row.bot_id,
+                                &logical_key,
+                                None,
+                                catalog::CloudOwnerKind::BotPersistent,
+                                trust_class,
+                                project_id,
+                                format!("#{}", row.room),
+                                trigger_kind,
+                                Some(row.room.clone()),
+                                "alarm_room_init",
                             )
                             .await
+                        {
+                            Ok(cid) => cid,
+                            Err(crate::cloud_edge::InternalAdmitSendOutcome::TransientRetry) => {
+                                let shift = u32::try_from(row.attempts.clamp(0, 5)).unwrap_or(5);
+                                let retry_at = now.saturating_add(
+                                    CONTROL_PLANE_ALARM_RETRY_MS.saturating_mul(1i64 << shift),
+                                );
+                                if let Err(e) = counted_meta.tx(|tx| {
+                                    catalog::defer_relay_cloud_delivery_pending_tx(
+                                        tx,
+                                        &row.delivery_id,
+                                        retry_at,
+                                        now,
+                                    )
+                                }) {
+                                    console_warn!("room delivery defer failed for {}: {e}", row.delivery_id);
+                                }
+                                continue;
+                            }
+                            Err(outcome) => {
+                                let _ = settle_room_delivery_after_admit_tx_with_ws(
+                                    &counted_meta,
+                                    Some(&ws_transport),
+                                    &row,
+                                    outcome,
+                                    now,
+                                );
+                                continue;
+                            }
+                        };
+                        match counted_meta.tx(|tx| {
+                            catalog::dispatch_relay_cloud_delivery_with_conv_tx(
+                                tx,
+                                &row.delivery_id,
+                                &cid,
+                                now,
+                            )
+                        }) {
+                            Ok(catalog::DispatchRelayCloudDeliveryOutcome::Dispatched(d)) => {
+                                row = *d;
+                            }
+                            Ok(_) => continue,
+                            Err(e) => {
+                                console_warn!("room delivery pin write failed for {}: {e}", row.delivery_id);
+                                let shift = u32::try_from(row.attempts.clamp(0, 5)).unwrap_or(5);
+                                let retry_at = now.saturating_add(
+                                    CONTROL_PLANE_ALARM_RETRY_MS.saturating_mul(1i64 << shift),
+                                );
+                                let _ = counted_meta.tx(|tx| {
+                                    catalog::defer_relay_cloud_delivery_pending_tx(
+                                        tx,
+                                        &row.delivery_id,
+                                        retry_at,
+                                        now,
+                                    )
+                                });
+                                continue;
+                            }
                         }
-                        None => crate::cloud_edge::InternalAdmitSendOutcome::PermanentReject,
+                        cid
                     };
+
+                    let admit_body = match counted_meta.read(|r| -> anyhow::Result<Option<serde_json::Value>> {
+                        let Some(conv) = catalog::get_cloud_conversation(r, &conv_id)? else {
+                            return Ok(None);
+                        };
+                        prepare_room_delivery_admit_body(r, &row, &conv)
+                    }) {
+                        Ok(Some(body)) => body,
+                        Ok(None) => {
+                            let _ = settle_room_delivery_after_admit_tx_with_ws(
+                                &counted_meta,
+                                Some(&ws_transport),
+                                &row,
+                                crate::cloud_edge::InternalAdmitSendOutcome::PermanentReject,
+                                now,
+                            );
+                            continue;
+                        }
+                        Err(e) => {
+                            console_warn!("room delivery admit body failed for {}: {e}", row.delivery_id);
+                            let _ = settle_room_delivery_after_admit_tx_with_ws(
+                                &counted_meta,
+                                Some(&ws_transport),
+                                &row,
+                                crate::cloud_edge::InternalAdmitSendOutcome::TransientRetry,
+                                now,
+                            );
+                            continue;
+                        }
+                    };
+                    let outcome = crate::cloud_edge::wasm::send_internal_admit_to_conv(
+                        &self.env,
+                        &worker_cfg,
+                        &uid,
+                        &conv_id,
+                        &admit_body,
+                        "alarm_room_mention",
+                    )
+                    .await;
                     let _ = settle_room_delivery_after_admit_tx_with_ws(
                         &counted_meta,
                         Some(&ws_transport),
-                        &dispatched,
+                        &row,
                         outcome,
-                        clock.now_ms(),
+                        now,
                     );
                 }
                 remaining_room_deliveries_due = counted_meta

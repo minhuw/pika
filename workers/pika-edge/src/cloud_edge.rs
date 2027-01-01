@@ -863,13 +863,19 @@ pub const fn classify_internal_admit_http_status(status: u16) -> InternalAdmitSe
 /// stays exhausted. Transient `429`s (`inbox_full`, budget-check-unavailable `503`) keep
 /// backoff retry. Falls back to status-only classification for non-JSON bodies.
 pub fn classify_internal_admit_response(status: u16, body: &[u8]) -> InternalAdmitSendOutcome {
-    if status == 429
-        && let Ok(v) = serde_json::from_slice::<Value>(body)
-    {
-        let code = v.get("error").and_then(Value::as_str).unwrap_or("");
-        let exceeded = v.get("botBudgetExceeded").and_then(Value::as_bool).unwrap_or(false);
-        if code == "bot_budget_exceeded" && exceeded {
+    if let Ok(v) = serde_json::from_slice::<Value>(body) {
+        if (200..300).contains(&status)
+            && v.get("discardedStaleEpoch").and_then(Value::as_bool) == Some(true)
+        {
+            // A 200 stale-epoch discard admitted nothing; settle visibly rather than delivered.
             return InternalAdmitSendOutcome::PermanentReject;
+        }
+        if status == 429 {
+            let code = v.get("error").and_then(Value::as_str).unwrap_or("");
+            let exceeded = v.get("botBudgetExceeded").and_then(Value::as_bool).unwrap_or(false);
+            if code == "bot_budget_exceeded" && exceeded {
+                return InternalAdmitSendOutcome::PermanentReject;
+            }
         }
     }
     classify_internal_admit_http_status(status)

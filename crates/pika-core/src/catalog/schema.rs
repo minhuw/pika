@@ -65,6 +65,9 @@ pub const SETTING_MIGRATION_DELIVERY_LAST_ATTEMPT_AT: &str =
     "migration:delivery_last_attempt_at";
 /// Set once `owner_tokens.scope` exists (`NULL` is a full token, `'phone'` a phone token).
 pub const SETTING_OWNER_TOKENS_SCOPE_ADDED: &str = "migration:owner_tokens_scope";
+/// Set once `relay_cloud_deliveries.conv_id` exists.
+pub const SETTING_MIGRATION_CLOUD_DELIVERY_CONV_ID: &str =
+    "migration:relay_cloud_delivery_conv_id";
 
 /// Index and trigger of `streams.seal_due_ms`, the time from which maintenance seals the tail of a
 /// stream; `NULL` means at once. A build that does not know the column leaves it as it is when it
@@ -370,6 +373,18 @@ pub fn init_schema(tx: &mut dyn MetaTx) -> Result<()> {
             tx.execute_batch("ALTER TABLE cloud_release_barriers ADD COLUMN expires_at_ms INTEGER;")?;
         }
         set_u64_setting(tx, SETTING_MIGRATION_CLOUD_SEAL_BARRIER_EXPIRY, 1)?;
+    }
+    if get_u64_setting(tx, SETTING_MIGRATION_CLOUD_DELIVERY_CONV_ID)?.is_none() {
+        let delivery_ddl: String = tx
+            .query_scalar(
+                "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'relay_cloud_deliveries'",
+                &[],
+            )?
+            .unwrap_or_default();
+        if !delivery_ddl.is_empty() && !ddl_has_column(&delivery_ddl, "conv_id") {
+            tx.execute_batch("ALTER TABLE relay_cloud_deliveries ADD COLUMN conv_id TEXT;")?;
+        }
+        set_u64_setting(tx, SETTING_MIGRATION_CLOUD_DELIVERY_CONV_ID, 1)?;
     }
     tx.execute_batch(CLOUD_CONVERSATIONS_V2_SCHEMA_SQL)?;
 

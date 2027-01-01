@@ -2010,13 +2010,14 @@ fn webhook_outbox_and_relay_cloud_deliveries_dispatch_lifecycle() {
             next_retry_at: 2_000,
             created_at: 2_000,
             updated_at: 2_000,
+            conv_id: None,
         };
         assert!(insert_relay_cloud_delivery_tx(tx, &deliv)?);
         assert!(!insert_relay_cloud_delivery_tx(tx, &deliv)?); // UNIQUE(room, msg_id, bot_id)
         assert_eq!(count_recent_bot_room_deliveries(tx, "bot_d1", "eng", 0)?, 1);
         assert_eq!(list_due_relay_cloud_deliveries(tx, 2_000, 10)?.len(), 1);
         assert!(matches!(
-            transition_relay_cloud_delivery_to_dispatched_tx(tx, "rcd_1", 2_100)?,
+            dispatch_relay_cloud_delivery_with_conv_tx(tx, "rcd_1", "cc_test", 2_100)?,
             DispatchRelayCloudDeliveryOutcome::Dispatched(_)
         ));
         assert!(settle_relay_cloud_delivery_tx(tx, "rcd_1", "delivered", None, 2_200)?);
@@ -2111,6 +2112,206 @@ fn migration_adds_last_attempt_at_to_delivery_queues_on_012_schema() {
         assert!(indexes.iter().any(|n| n == "idx_bot_schedule_claims_dispatched_last_attempt"));
         assert!(!indexes.iter().any(|n| n == "idx_bot_schedule_claims_dispatched"));
         init_schema(tx)?;
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
+fn room_delivery_pins_conv_id_and_resolves_legacy_by_created_time() {
+    let meta = RusqliteMeta::in_memory().unwrap();
+    meta.tx(|tx| init_schema(tx)).unwrap();
+    meta.tx(|tx| {
+        let bot = BotV2Row {
+            bot_id: "bot_pin".into(),
+            slug: "pin-bot".into(),
+            name: "Pin Bot".into(),
+            description: String::new(),
+            avatar: String::new(),
+            soul_md: String::new(),
+            preset: "proposer".into(),
+            enabled: true,
+            paused: false,
+            bot_epoch: 1,
+            default_model: None,
+            default_thinking: None,
+            budget_cap_usd_micros: None,
+            budget_cap_tokens: None,
+            budget_period: "monthly".into(),
+            block_unpriced_models: false,
+            created_at: 1_000,
+            updated_at: 1_000,
+        };
+        insert_bot(tx, &bot)?;
+        let make = |id: &str, created_at: i64| CreateCloudConversationParams {
+            id: id.into(),
+            init_nonce: format!("nonce_{id}"),
+            session_id: format!("sess_{id}"),
+            init_deadline_ms: created_at + 60_000,
+            data_access_mode: CloudDataAccessMode::Unrestricted,
+            name: Some(format!("#eng {id}")),
+            name_source: CloudNameSource::Owner,
+            owner_kind: CloudOwnerKind::BotPersistent,
+            bot_id: Some("bot_pin".into()),
+            trust_class: CloudTrustClass::OwnerTrusted,
+            logical_key: Some("room:eng:owner_trusted".into()),
+            ..Default::default()
+        };
+        assert!(matches!(
+            create_cloud_conversation(tx, &make("cc_old", 1_500), 1_500)?,
+            CreateCloudConversationOutcome::Created(_)
+        ));
+        tx.execute(
+            "UPDATE cloud_conversations \
+             SET lifecycle_state = 'active', init_deadline_ms = NULL, archived = 1 \
+             WHERE id = 'cc_old'",
+            &[],
+        )?;
+        assert!(matches!(
+            create_cloud_conversation(tx, &make("cc_new", 3_000), 3_000)?,
+            CreateCloudConversationOutcome::Created(_)
+        ));
+
+        let deliv = RelayCloudDeliveryRow {
+            delivery_id: "rcd_pin".into(),
+            room: "eng".into(),
+            msg_id: "m_pin".into(),
+            bot_id: "bot_pin".into(),
+            trust_class: "owner_trusted".into(),
+            trigger_kind: "room_mention_owner".into(),
+            hops: 1,
+            sender_json: "{}".into(),
+            text: "@pin-bot hi".into(),
+            bot_epoch: 1,
+            status: "pending".into(),
+            attempts: 0,
+            next_retry_at: 2_000,
+            created_at: 2_000,
+            updated_at: 2_000,
+            conv_id: None,
+        };
+        assert!(insert_relay_cloud_delivery_tx(tx, &deliv)?);
+        let DispatchRelayCloudDeliveryOutcome::Dispatched(dispatched) =
+            dispatch_relay_cloud_delivery_with_conv_tx(tx, "rcd_pin", "cc_old", 2_100)?
+        else {
+            panic!("expected dispatched");
+        };
+        assert_eq!(dispatched.conv_id.as_deref(), Some("cc_old"));
+        assert_eq!(
+            get_relay_cloud_delivery(tx, "rcd_pin")?.unwrap().conv_id.as_deref(),
+            Some("cc_old")
+        );
+        // A retry keeps the pinned id even after settlement schedules backoff.
+        assert!(settle_relay_cloud_delivery_tx(
+            tx,
+            "rcd_pin",
+            "dispatched",
+            Some(9_000),
+            2_200
+        )?);
+        let retried = get_relay_cloud_delivery(tx, "rcd_pin")?.unwrap();
+        assert_eq!(retried.status, "dispatched");
+        assert_eq!(retried.conv_id.as_deref(), Some("cc_old"));
+        assert_eq!(retried.next_retry_at, 9_000);
+
+        // Legacy row dispatched before the upgrade: only the one conversation created for this
+        // key before dispatch (archived included) is a candidate; a later replacement is not.
+        let legacy = RelayCloudDeliveryRow {
+            delivery_id: "rcd_legacy".into(),
+            msg_id: "m_legacy".into(),
+            status: "pending".into(),
+            next_retry_at: 2_500,
+            updated_at: 2_500,
+            ..deliv.clone()
+        };
+        assert!(insert_relay_cloud_delivery_tx(tx, &legacy)?);
+        assert!(matches!(
+            dispatch_relay_cloud_delivery_with_conv_tx(tx, "rcd_legacy", "cc_old", 2_500)?,
+            DispatchRelayCloudDeliveryOutcome::Dispatched(_)
+        ));
+        tx.execute(
+            "UPDATE relay_cloud_deliveries SET conv_id = NULL WHERE delivery_id = 'rcd_legacy'",
+            &[],
+        )?;
+        let before = list_bot_conversations_by_logical_key_including_archived(
+            tx,
+            "bot_pin",
+            "room:eng:owner_trusted",
+            2_500,
+        )?;
+        assert_eq!(before.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(), vec!["cc_old"]);
+        let all = list_bot_conversations_by_logical_key_including_archived(
+            tx,
+            "bot_pin",
+            "room:eng:owner_trusted",
+            4_000,
+        )?;
+        assert_eq!(all.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(), vec!["cc_old", "cc_new"]);
+        assert!(bind_relay_cloud_delivery_conv_id_tx(tx, "rcd_legacy", "cc_old", 2_600)?);
+        assert_eq!(
+            get_relay_cloud_delivery(tx, "rcd_legacy")?.unwrap().conv_id.as_deref(),
+            Some("cc_old")
+        );
+
+        // A failed init before dispatch keeps the row pending, unsent, with a future retry.
+        let pending = RelayCloudDeliveryRow {
+            delivery_id: "rcd_pending".into(),
+            msg_id: "m_pending".into(),
+            status: "pending".into(),
+            next_retry_at: 2_000,
+            updated_at: 2_000,
+            ..deliv
+        };
+        assert!(insert_relay_cloud_delivery_tx(tx, &pending)?);
+        assert!(defer_relay_cloud_delivery_pending_tx(tx, "rcd_pending", 7_000, 2_300)?);
+        let deferred = get_relay_cloud_delivery(tx, "rcd_pending")?.unwrap();
+        assert_eq!(deferred.status, "pending");
+        assert_eq!(deferred.conv_id, None);
+        assert_eq!(deferred.attempts, 1);
+        assert_eq!(deferred.next_retry_at, 7_000);
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
+fn migration_adds_relay_cloud_delivery_conv_id_column() {
+    let meta = RusqliteMeta::in_memory().unwrap();
+    meta.tx(|tx| init_schema(tx)).unwrap();
+    meta.tx(|tx| {
+        tx.execute_batch(
+            "DROP TABLE relay_cloud_deliveries;\n\
+             CREATE TABLE relay_cloud_deliveries (\n\
+                 delivery_id TEXT PRIMARY KEY,\n\
+                 room TEXT NOT NULL,\n\
+                 msg_id TEXT NOT NULL,\n\
+                 bot_id TEXT NOT NULL,\n\
+                 trust_class TEXT NOT NULL,\n\
+                 trigger_kind TEXT NOT NULL,\n\
+                 hops INTEGER NOT NULL,\n\
+                 sender_json TEXT NOT NULL,\n\
+                 text TEXT NOT NULL,\n\
+                 bot_epoch INTEGER NOT NULL,\n\
+                 status TEXT NOT NULL DEFAULT 'pending',\n\
+                 attempts INTEGER NOT NULL DEFAULT 0,\n\
+                 next_retry_at INTEGER NOT NULL,\n\
+                 created_at INTEGER NOT NULL,\n\
+                 updated_at INTEGER NOT NULL,\n\
+                 UNIQUE (room, msg_id, bot_id)\n\
+             ) WITHOUT ROWID;\n",
+        )?;
+        tx.execute(
+            "DELETE FROM settings WHERE key = ?1",
+            sql_params!(crate::catalog::schema::SETTING_MIGRATION_CLOUD_DELIVERY_CONV_ID),
+        )?;
+        init_schema(tx)?;
+        let ddl: String = tx
+            .query_scalar(
+                "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'relay_cloud_deliveries'",
+                &[],
+            )?
+            .unwrap_or_default();
+        assert!(ddl.contains("conv_id"), "legacy table must gain conv_id: {ddl}");
         Ok(())
     })
     .unwrap();

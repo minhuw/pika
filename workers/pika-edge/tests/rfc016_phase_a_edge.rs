@@ -647,6 +647,10 @@ async fn p1_4_alarm_wait_and_schedule_admit_dispatch_settlement_and_zero_5s_spin
         classify_internal_admit_response(200, br#"{"admitted":true}"#),
         InternalAdmitSendOutcome::Delivered
     );
+    assert_eq!(
+        classify_internal_admit_response(200, br#"{"discardedStaleEpoch":true}"#),
+        InternalAdmitSendOutcome::PermanentReject
+    );
 
     // 2. Waking Wait payload builder & settlement (Delivered vs PermanentReject vs TransientRetry)
     let _ = do_cloud_conv_waits(

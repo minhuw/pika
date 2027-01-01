@@ -35,8 +35,9 @@ use pika_core::catalog::{
     MAX_BOT_ROOM_WAKES_PER_MIN, SETTING_MIGRATION_ROOMS_DROP_PROJECT_KEY_UNIQUE,
     list_due_bot_webhook_outbox, list_due_relay_cloud_deliveries,
     list_pending_cloud_agent_wakes, list_relay_cloud_deliveries_for_room,
-    next_relay_cloud_delivery_retry_at, record_cloud_agent_turn_binding_tx,
-    resolve_active_bot_by_slug, transition_relay_cloud_delivery_to_dispatched_tx,
+    dispatch_relay_cloud_delivery_with_conv_tx, next_relay_cloud_delivery_retry_at,
+    record_cloud_agent_turn_binding_tx,
+    resolve_active_bot_by_slug,
     transition_webhook_outbox_to_dispatched_tx,
 };
 use pika_core::traits::{Clock, Meta, SqlVal};
@@ -645,7 +646,7 @@ async fn phase_b_room_anti_loop_hops_spoof_rate_limit_broadcast_and_trust_inheri
     for d in &deliveries {
         let disp = h
             .meta
-            .tx(|tx| transition_relay_cloud_delivery_to_dispatched_tx(tx, &d.delivery_id, h.clock.now_ms()))
+            .tx(|tx| dispatch_relay_cloud_delivery_with_conv_tx(tx, &d.delivery_id, "cc_room_test", h.clock.now_ms()))
             .unwrap();
         assert!(matches!(disp, DispatchRelayCloudDeliveryOutcome::Dispatched(_)));
         assert!(
@@ -1375,9 +1376,10 @@ async fn phase_b_p1_6_chained_room_bot_agent_hops_propagate_and_hard_stop_at_4()
             let disp = h
                 .meta
                 .tx(|tx| {
-                    transition_relay_cloud_delivery_to_dispatched_tx(
+                    dispatch_relay_cloud_delivery_with_conv_tx(
                         tx,
                         &d.delivery_id,
+                        "cc_room_test",
                         h.clock.now_ms(),
                     )
                 })
@@ -1851,9 +1853,10 @@ async fn phase_b_p1_6_overlapping_hop3_followup_preserves_running_hop1_wake_and_
         assert_eq!(d.hops, expected_hops);
         assert!(matches!(
             h.meta
-                .tx(|tx| transition_relay_cloud_delivery_to_dispatched_tx(
+                .tx(|tx| dispatch_relay_cloud_delivery_with_conv_tx(
                     tx,
                     &d.delivery_id,
+                    "cc_room_test",
                     h.clock.now_ms()
                 ))
                 .unwrap(),
@@ -2215,7 +2218,7 @@ async fn phase_b_p1_8_transient_room_delivery_retry_arms_followup_alarm_until_se
     assert_eq!(due.len(), 1);
     let dispatched = match h
         .meta
-        .tx(|tx| transition_relay_cloud_delivery_to_dispatched_tx(tx, &due[0].delivery_id, t0))
+        .tx(|tx| dispatch_relay_cloud_delivery_with_conv_tx(tx, &due[0].delivery_id, "cc_retry_test", t0))
         .unwrap()
     {
         DispatchRelayCloudDeliveryOutcome::Dispatched(d) => *d,
@@ -2725,5 +2728,134 @@ async fn wait_retry_rotates_backs_off_and_arms_an_idle_alarm() {
         h.meta
             .read(|r| should_arm_control_plane_alarm(r, hello_at + 1_000, false, true, false))
             .unwrap()
+    );
+}
+
+
+#[tokio::test]
+async fn room_delivery_alarm_pins_recipient_and_retries_pinned_archived_conv() {
+    let mut h = WorkerHarness::rfc008();
+    configure_cloud(&mut h);
+    assert_eq!(
+        h.post_json("/api/v1/relay/rooms", vec![], json!({ "name": "pin-room" }))
+            .await
+            .status,
+        200
+    );
+    let bot_id = json_body(
+        &h.post_json(
+            "/api/v1/bots",
+            vec![],
+            json!({ "name": "Pin Bot", "slug": "pin-bot" }),
+        )
+        .await,
+    )["bot"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let old_conv = create_and_activate_conv(
+        &h,
+        CloudConvCreateRpcReq {
+            uid: "default".to_owned(),
+            name: Some("#pin-room".to_owned()),
+            owner_kind: Some(CloudOwnerKind::BotPersistent),
+            bot_id: Some(bot_id.clone()),
+            trust_class: Some(CloudTrustClass::OwnerTrusted),
+            logical_key: Some("room:pin-room:owner_trusted".to_owned()),
+            ..Default::default()
+        },
+    );
+    let msg = h
+        .post_json(
+            "/api/v1/relay/messages",
+            vec![],
+            json!({ "room": "pin-room", "text": "hello @pin-bot" }),
+        )
+        .await;
+    assert_eq!(msg.status, 200);
+    assert_eq!(json_body(&msg)["wokenBots"][0]["botId"], bot_id);
+    let t0 = h.clock.now_ms();
+    let plan = plan_alarm_jobs(&h.engine_cfg, &h.meta, t0, "default").unwrap();
+    assert!(plan.room_deliveries_due);
+    let due = h
+        .meta
+        .read(|r| list_due_relay_cloud_deliveries(r, t0, 10))
+        .unwrap();
+    assert_eq!(due.len(), 1);
+    let row = match h
+        .meta
+        .tx(|tx| dispatch_relay_cloud_delivery_with_conv_tx(tx, &due[0].delivery_id, &old_conv, t0))
+        .unwrap()
+    {
+        DispatchRelayCloudDeliveryOutcome::Dispatched(row) => *row,
+        other => panic!("expected dispatched: {other:?}"),
+    };
+    assert_eq!(row.conv_id.as_deref(), Some(old_conv.as_str()));
+    assert!(
+        settle_room_delivery_after_admit_tx(
+            &h.meta,
+            &row,
+            InternalAdmitSendOutcome::TransientRetry,
+            t0,
+        )
+        .unwrap()
+    );
+    let retry_at = t0 + CONTROL_PLANE_ALARM_RETRY_MS;
+    let armed = plan_alarm_jobs(&h.engine_cfg, &h.meta, t0, "default").unwrap();
+    assert_eq!(armed.next_alarm_ms, Some(retry_at));
+
+    // Archive the pinned chat and make a fresh one under the same key: the retry still goes to
+    // the pinned id, archived or not.
+    h.meta
+        .tx(|tx| {
+            tx.execute(
+                "UPDATE cloud_conversations SET archived = 1 WHERE id = ?1",
+                &[SqlVal::Text(old_conv.clone())],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let new_conv = create_and_activate_conv(
+        &h,
+        CloudConvCreateRpcReq {
+            uid: "default".to_owned(),
+            name: Some("#pin-room".to_owned()),
+            owner_kind: Some(CloudOwnerKind::BotPersistent),
+            bot_id: Some(bot_id.clone()),
+            trust_class: Some(CloudTrustClass::OwnerTrusted),
+            logical_key: Some("room:pin-room:owner_trusted".to_owned()),
+            ..Default::default()
+        },
+    );
+    assert_ne!(new_conv, old_conv);
+    let due_again = h
+        .meta
+        .read(|r| list_due_relay_cloud_deliveries(r, retry_at, 10))
+        .unwrap();
+    assert_eq!(due_again.len(), 1);
+    assert_eq!(due_again[0].conv_id.as_deref(), Some(old_conv.as_str()));
+    let admit = h
+        .meta
+        .read(|r| {
+            let conv = catalog::get_cloud_conversation(r, &old_conv)?.unwrap();
+            prepare_room_delivery_admit_body(r, &due_again[0], &conv)
+        })
+        .unwrap()
+        .expect("pinned archived conversation still receives the retry body");
+    assert_eq!(admit["recipient"], old_conv);
+    assert!(
+        settle_room_delivery_after_admit_tx(
+            &h.meta,
+            &due_again[0],
+            InternalAdmitSendOutcome::Delivered,
+            retry_at,
+        )
+        .unwrap()
+    );
+    assert!(
+        h.meta
+            .read(|r| list_due_relay_cloud_deliveries(r, retry_at, 10))
+            .unwrap()
+            .is_empty()
     );
 }

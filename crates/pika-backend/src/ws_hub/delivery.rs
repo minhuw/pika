@@ -779,6 +779,7 @@ pub(super) fn deliver_room_message<M: Meta>(
                 next_retry_at: msg.now,
                 created_at: msg.now,
                 updated_at: msg.now,
+                conv_id: None,
             };
             if insert_relay_cloud_delivery_tx(tx, &delivery_row)? {
                 enqueued_bot_deliveries.push(delivery_id);

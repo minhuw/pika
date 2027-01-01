@@ -18,7 +18,7 @@ use crate::traits::{MAX_SQL_INT, MetaRead, MetaReadExt, MetaTx, SqlVal};
 
 use super::assert_row_bound;
 use super::cloud::{
-    CloudLifecycleState, delete_cloud_model_meta_hints, get_cloud_conversation,
+    CloudConversationRow, CloudLifecycleState, delete_cloud_model_meta_hints, get_cloud_conversation,
     insert_withdrawn_cloud_session, is_cloud_conv_sealing_or_releasing,
     list_active_bot_conversation_ids, upsert_pending_cloud_purge,
 };
@@ -4421,6 +4421,8 @@ sql_table_row! {
         pub next_retry_at: i64,
         pub created_at: i64,
         pub updated_at: i64,
+        /// Conversation chosen before the first send; retries go to this id even if archived.
+        pub conv_id: Option<String>,
     }
 }
 
@@ -4439,8 +4441,8 @@ pub fn insert_relay_cloud_delivery_tx(
         "INSERT OR IGNORE INTO relay_cloud_deliveries ( \
             delivery_id, room, msg_id, bot_id, trust_class, trigger_kind, hops, \
             sender_json, text, bot_epoch, status, attempts, next_retry_at, \
-            created_at, updated_at \
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+            created_at, updated_at, conv_id \
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
         sql_params!(
             &row.delivery_id,
             &row.room,
@@ -4457,6 +4459,7 @@ pub fn insert_relay_cloud_delivery_tx(
             row.next_retry_at,
             row.created_at,
             row.updated_at,
+            row.conv_id.as_deref(),
         ),
     )? > 0)
 }
@@ -4566,15 +4569,14 @@ pub enum DispatchRelayCloudDeliveryOutcome {
     NotFound,
 }
 
-/// Serialized `pending -> dispatched` (or retry reconciliation) gate for `relay_cloud_deliveries`:
-/// enforces `bots.enabled && !bots.paused && bot.bot_epoch <= delivery.bot_epoch` before dispatch,
-/// cancelling cleanly if the Bot was disabled, paused, deleted, or epoch-fenced.
-pub fn transition_relay_cloud_delivery_to_dispatched_tx(
+/// Validates whether a due delivery may be dispatched (bot enabled, unpaused, epoch current),
+/// cancelling it if not, without changing its `status`.
+pub fn validate_relay_cloud_delivery_dispatch_tx(
     tx: &mut dyn MetaTx,
     delivery_id: &str,
     now_ms: i64,
 ) -> Result<DispatchRelayCloudDeliveryOutcome> {
-    let Some(mut row) = get_relay_cloud_delivery(tx, delivery_id)? else {
+    let Some(row) = get_relay_cloud_delivery(tx, delivery_id)? else {
         return Ok(DispatchRelayCloudDeliveryOutcome::NotFound);
     };
     if !matches!(row.status.as_str(), "pending" | "dispatched") {
@@ -4595,16 +4597,93 @@ pub fn transition_relay_cloud_delivery_to_dispatched_tx(
         )?;
         return Ok(DispatchRelayCloudDeliveryOutcome::Cancelled { reason });
     }
+    Ok(DispatchRelayCloudDeliveryOutcome::Dispatched(Box::new(row)))
+}
+
+/// Marks a pending room delivery dispatched and writes its chosen `conv_id` in the same
+/// transaction, so every retry goes to that conversation.
+pub fn dispatch_relay_cloud_delivery_with_conv_tx(
+    tx: &mut dyn MetaTx,
+    delivery_id: &str,
+    conv_id: &str,
+    now_ms: i64,
+) -> Result<DispatchRelayCloudDeliveryOutcome> {
+    let mut row = match validate_relay_cloud_delivery_dispatch_tx(tx, delivery_id, now_ms)? {
+        DispatchRelayCloudDeliveryOutcome::Dispatched(row) => *row,
+        other => return Ok(other),
+    };
     if row.status == "pending" {
         tx.execute(
-            "UPDATE relay_cloud_deliveries SET status = 'dispatched', updated_at = ?2 \
+            "UPDATE relay_cloud_deliveries \
+             SET status = 'dispatched', conv_id = ?2, updated_at = ?3 \
              WHERE delivery_id = ?1 AND status = 'pending'",
-            sql_params!(delivery_id, now_ms),
+            sql_params!(delivery_id, conv_id, now_ms),
         )?;
         row.status = "dispatched".to_owned();
+        row.conv_id = Some(conv_id.to_owned());
+        row.updated_at = now_ms;
+    } else if row.conv_id.as_deref() != Some(conv_id) {
+        tx.execute(
+            "UPDATE relay_cloud_deliveries \
+             SET conv_id = ?2, updated_at = ?3 \
+             WHERE delivery_id = ?1 AND status = 'dispatched'",
+            sql_params!(delivery_id, conv_id, now_ms),
+        )?;
+        row.conv_id = Some(conv_id.to_owned());
         row.updated_at = now_ms;
     }
     Ok(DispatchRelayCloudDeliveryOutcome::Dispatched(Box::new(row)))
+}
+
+/// Binds a legacy dispatched row to the one conversation proven to be its recipient.
+pub fn bind_relay_cloud_delivery_conv_id_tx(
+    tx: &mut dyn MetaTx,
+    delivery_id: &str,
+    conv_id: &str,
+    now_ms: i64,
+) -> Result<bool> {
+    Ok(tx.execute(
+        "UPDATE relay_cloud_deliveries SET conv_id = ?2, updated_at = ?3 \
+         WHERE delivery_id = ?1 AND status = 'dispatched' AND conv_id IS NULL",
+        sql_params!(delivery_id, conv_id, now_ms),
+    )? > 0)
+}
+
+/// Keeps an unsent pending row pending after a failed init and schedules its next attempt.
+pub fn defer_relay_cloud_delivery_pending_tx(
+    tx: &mut dyn MetaTx,
+    delivery_id: &str,
+    next_retry_at: i64,
+    now_ms: i64,
+) -> Result<bool> {
+    Ok(tx.execute(
+        "UPDATE relay_cloud_deliveries \
+         SET attempts = attempts + 1, next_retry_at = ?2, updated_at = ?3 \
+         WHERE delivery_id = ?1 AND status = 'pending'",
+        sql_params!(delivery_id, next_retry_at, now_ms),
+    )? > 0)
+}
+
+/// Lists conversations with this `(bot_id, logical_key)`, archived included, created no later
+/// than `created_before_ms` (the dispatch time). Used to resolve rows dispatched before the
+/// upgrade that carry no `conv_id`.
+pub fn list_bot_conversations_by_logical_key_including_archived(
+    r: &dyn MetaRead,
+    bot_id: &str,
+    logical_key: &str,
+    created_before_ms: i64,
+) -> Result<Vec<CloudConversationRow>> {
+    r.query_map(
+        &format!(
+            "SELECT {} FROM {} \
+             WHERE bot_id = ?1 AND logical_key = ?2 AND created_at <= ?3 \
+             ORDER BY created_at ASC, id ASC",
+            CloudConversationRow::COLS,
+            CloudConversationRow::TABLE,
+        ),
+        sql_params!(bot_id, logical_key, created_before_ms),
+        CloudConversationRow::from_row,
+    )
 }
 
 /// Settles or schedules retry backoff for a `relay_cloud_deliveries` row.

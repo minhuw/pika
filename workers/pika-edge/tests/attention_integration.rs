@@ -611,10 +611,11 @@ async fn alarm_terminal_failures_project_bot_failure_and_broadcast_ws() {
                 next_retry_at: now,
                 created_at: now,
                 updated_at: now,
+                conv_id: None,
             };
             catalog::insert_relay_cloud_delivery_tx(tx, &d)?;
             let DispatchRelayCloudDeliveryOutcome::Dispatched(disp) =
-                catalog::transition_relay_cloud_delivery_to_dispatched_tx(tx, "rcd_dead_1", now)?
+                catalog::dispatch_relay_cloud_delivery_with_conv_tx(tx, "rcd_dead_1", "cc_dead_test", now)?
             else {
                 panic!("expected dispatched room delivery");
             };

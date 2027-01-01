@@ -1229,6 +1229,7 @@ CREATE TABLE IF NOT EXISTS relay_cloud_deliveries (
     next_retry_at INTEGER NOT NULL,
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL,
+    conv_id TEXT,
     UNIQUE (room, msg_id, bot_id)
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS idx_relay_cloud_deliveries_due
