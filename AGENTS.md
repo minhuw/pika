@@ -55,7 +55,7 @@ Run from the repository root with Node `>=22.19.0`, `pnpm` `>=10`, and stable Ru
 - Follow [COMPATIBILITY.md](COMPATIBILITY.md) for every HTTP API, WebSocket frame, E2E RPC, SQLite schema, R2 object format, and `$PIKA_NODE_HOME` state change (forward-only, update every caller, old peer gets "update Pika", last-release data survives, remote node upgrade works). **Never bump SemVer versions or `BUILD_NUMBER` silently** — propose the bump level to the user and wait for explicit confirmation.
 - Canonical domain & ownership: [`docs/specs/DOMAIN.md`](docs/specs/DOMAIN.md) is the single source of truth for Pika's core nouns, cardinalities, forbidden aliases, and authoritative writers (with [`docs/specs/DOCUMENTS.md`](docs/specs/DOCUMENTS.md) for `Document` backings). Any PR that adds or renames a core noun, changes a fact's authoritative writer, or adds a cross-worker binding MUST update `docs/specs/DOMAIN.md` in the same commit.
 - Web UI: `docs/specs/DESIGN_SYSTEM.md` says how it looks and behaves.
-  - Use only the closed scales: text `12 / 13 / 15 / 18 / 24px` without letter spacing, icons `14 / 16px` (`uiIcon`), radii `4 / 6 / 12px`, controls `24 / 28px`, bars `44px`.
+  - Use only the closed scales: text `12 / 13 / 16 / 20 / 24px` on line heights `20 / 22 / 26 / 28 / 32px` and weights `400 / 500 / 600`, without letter spacing; icons `14 / 16px` (`uiIcon`), radii `4 / 6 / 12px`, controls `24 / 28px`, bars `44px`.
   - Amber waits for the owner or needs attention; blue is running, a link to a file or a place in the app, a search hit, focus, or selection; green is added or done; red is removed or failed.
   - The one sidebar holds the places of the app and the words that lead through a document, never its pictures or tools.
   - Comments and changes of agents share one column of cards, never a panel.
@@ -77,7 +77,7 @@ Run from the repository root with Node `>=22.19.0`, `pnpm` `>=10`, and stable Ru
 | Inputs, textareas & fields | `Input` (sans-serif default; pass `mono` ONLY for code, keys, URLs, slugs, paths, branches, or IDs), `Textarea`, `Field` (`label`, `hint`, `error`) |
 | Segmented switches & toggles | `SegmentedControl` / `SegmentedControlItem` (Base UI `ToggleGroup`) & `Switch` |
 | Disclosures & collapsibles | `Disclosure` (`variant="inline"` or `"row"`, Base UI `Collapsible`) & `Collapsible` |
-| Settings sections & lists | `Section` (15 px `text-section` heading), `RowList` (`divide-y divide-line`), `Row` (`split` or `form`; never row-owned `border-b`) |
+| Settings sections & lists | `Section` (16 px `text-section` heading), `RowList` (`divide-y divide-line`), `Row` (`split` or `form`; never row-owned `border-b`) |
 | List rows with actions | `ActionRow` (title, `MetaLine`, single quiet primary action + `DropdownMenu` overflow `⋯`) |
 | Top pane bars | `PaneHeader` (canonical `h-11` 44 px bar) |
 | Status, badges & metadata | `StatusDot`, `StatusLabel`, `MetaLine`, `Badge` |

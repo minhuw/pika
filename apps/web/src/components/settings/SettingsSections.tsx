@@ -33,10 +33,10 @@ const THEME_OPTIONS: readonly { id: ThemePreference; label: string; icon: "sun" 
 
 /** Fixed miniature surface previews per theme (token values from `styles.css`, so a card reads the same in either app theme). */
 const THEME_PREVIEWS: Readonly<Record<ThemePreference, { sidebar: string; canvas: string; card: string; line: string; ink: string }>> = {
-	light: { sidebar: "#f5f3ee", canvas: "#fcfbf8", card: "#ffffff", line: "#d4d0c6", ink: "#181816" },
-	dark: { sidebar: "#121211", canvas: "#181816", card: "#252523", line: "#41413d", ink: "#eeeeea" },
+	light: { sidebar: "#f5f1ea", canvas: "#fbf8f3", card: "#ffffff", line: "#d8d2c5", ink: "#181816" },
+	dark: { sidebar: "#141312", canvas: "#1a1917", card: "#252523", line: "#43403a", ink: "#eeeeea" },
 	// System previews the light ladder; the OS picks the real one.
-	system: { sidebar: "#f5f3ee", canvas: "#fcfbf8", card: "#ffffff", line: "#d4d0c6", ink: "#181816" },
+	system: { sidebar: "#f5f1ea", canvas: "#fbf8f3", card: "#ffffff", line: "#d8d2c5", ink: "#181816" },
 };
 
 function ThemePreview({ pref }: { pref: ThemePreference }) {

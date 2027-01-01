@@ -716,7 +716,7 @@ function ConversationPane({
 	};
 
 	return (
-		<div ref={paneRef} className="flex min-h-0 min-w-0 flex-1 flex-col" data-bot-chat-active={conversationId}>
+		<div ref={paneRef} className="@container flex min-h-0 min-w-0 flex-1 flex-col" data-bot-chat-active={conversationId}>
 			<BotTranscript
 				conversationId={conversationId}
 				botName={bot.name}
@@ -738,7 +738,7 @@ function ConversationPane({
 				)}
 			</BotTranscript>
 
-			<div className="shrink-0 px-5 pb-4 pt-2">
+			<div className="shrink-0 px-5 pb-4 pt-2" data-bot-composer-dock="">
 				<div className="mx-auto w-full max-w-chat">
 					{showStorageNotice && (
 						<div className="mb-2" data-bot-storage-notice={storageFull ? "full" : "warning"}>

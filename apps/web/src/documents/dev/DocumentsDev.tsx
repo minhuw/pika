@@ -298,7 +298,7 @@ function AgentBar({ backend, documentId, agent }: { backend: MemoryDocuments; do
 				aria-label="Agent operations"
 				value={ops}
 				onChange={(event) => setOps(event.target.value)}
-				className="h-6 min-w-0 flex-1 border-line bg-page px-1.5 text-[11px] shadow-none"
+				className="h-6 min-w-0 flex-1 border-line bg-page px-1.5 text-meta shadow-none"
 			/>
 			<Button
 				size="sm"
@@ -347,7 +347,7 @@ function AgentBar({ backend, documentId, agent }: { backend: MemoryDocuments; do
 			>
 				{theme === "dark" ? "Light" : "Dark"}
 			</Button>
-			<output className={cn("max-w-[280px] truncate font-mono text-[11px] text-muted")}>{result}</output>
+			<output className={cn("max-w-[280px] truncate font-mono text-meta text-muted")}>{result}</output>
 		</div>
 	);
 }

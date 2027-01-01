@@ -315,7 +315,7 @@ export function AgentHoverCardBody({
 					packOverride={facePackOverride}
 				/>
 				<div className="min-w-0 flex-1">
-					<div className="line-clamp-3 text-ui leading-[18px] font-medium text-ink [overflow-wrap:anywhere]" data-hover-title="">
+					<div className="line-clamp-3 text-ui font-medium text-ink [overflow-wrap:anywhere]" data-hover-title="">
 						{agent.name?.trim() ? sanitize(agent.name) : agent.agentId}
 					</div>
 					<div className="mt-0.5 flex flex-wrap items-center gap-1 text-meta" data-hover-state-line="">
@@ -354,7 +354,7 @@ export function AgentHoverCardBody({
 
 			{callout && (
 				<div
-					className="line-clamp-3 rounded-sm bg-soft px-2 py-1.5 text-meta leading-[18px] text-muted [overflow-wrap:anywhere]"
+					className="line-clamp-3 rounded-sm bg-soft px-2 py-1.5 text-meta text-muted [overflow-wrap:anywhere]"
 					data-hover-callout=""
 				>
 					{callout}
@@ -495,7 +495,7 @@ function ContextRing({ percent, compactions }: { percent: number; compactions: n
 				x="12"
 				y="12.8"
 				textAnchor="middle"
-				fontSize="8"
+				fontSize="12"
 				fontWeight={600}
 				fill={compactions === 0 ? "var(--color-subtle)" : "currentColor"}
 				className="tnum"

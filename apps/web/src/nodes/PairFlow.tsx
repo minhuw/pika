@@ -55,7 +55,7 @@ export function PairErrorView({ code, machineName, onBack, onPairWithFingerprint
 	if (code === "pair_cancelled") {
 		return (
 			<div data-pair-cancelled="">
-				<h1 ref={headingRef} tabIndex={-1} className="text-[18px] font-semibold text-ink outline-none">
+				<h1 ref={headingRef} tabIndex={-1} className="text-heading font-semibold text-ink outline-none">
 					Connection cancelled
 				</h1>
 				<p className="mt-2 text-ui text-muted">You cancelled connecting this browser to {machineName}, so nothing was connected.</p>
@@ -72,7 +72,7 @@ export function PairErrorView({ code, machineName, onBack, onPairWithFingerprint
 	if (code === "pair_token_conflict") {
 		return (
 			<div data-pair-error="pair_token_conflict">
-				<h1 ref={headingRef} tabIndex={-1} className="text-[18px] font-semibold text-ink outline-none">
+				<h1 ref={headingRef} tabIndex={-1} className="text-heading font-semibold text-ink outline-none">
 					This invite was cancelled
 				</h1>
 				<div className="mt-4">
@@ -96,7 +96,7 @@ export function PairErrorView({ code, machineName, onBack, onPairWithFingerprint
 	if (code === "node_key_mismatch") {
 		return (
 			<div data-pair-error="node_key_mismatch">
-				<h1 ref={headingRef} tabIndex={-1} className="text-[18px] font-semibold text-ink outline-none">
+				<h1 ref={headingRef} tabIndex={-1} className="text-heading font-semibold text-ink outline-none">
 					Could not verify {machineName}
 				</h1>
 				<div className="mt-4">
@@ -122,7 +122,7 @@ export function PairErrorView({ code, machineName, onBack, onPairWithFingerprint
 	if (code === "node_key_changed") {
 		return (
 			<div data-pair-error="node_key_changed">
-				<h1 ref={headingRef} tabIndex={-1} className="text-[18px] font-semibold text-ink outline-none">
+				<h1 ref={headingRef} tabIndex={-1} className="text-heading font-semibold text-ink outline-none">
 					{machineName}&apos;s key changed
 				</h1>
 				<div className="mt-4">
@@ -147,7 +147,7 @@ export function PairErrorView({ code, machineName, onBack, onPairWithFingerprint
 	if (code === "pair_denied") {
 		return (
 			<div data-pair-error="pair_denied">
-				<h1 ref={headingRef} tabIndex={-1} className="text-[18px] font-semibold text-ink outline-none">
+				<h1 ref={headingRef} tabIndex={-1} className="text-heading font-semibold text-ink outline-none">
 					Invite closed or request denied
 				</h1>
 				<div className="mt-4">
@@ -170,7 +170,7 @@ export function PairErrorView({ code, machineName, onBack, onPairWithFingerprint
 	if (code === "pair_token_used") {
 		return (
 			<div data-pair-error="pair_token_used">
-				<h1 ref={headingRef} tabIndex={-1} className="text-[18px] font-semibold text-ink outline-none">
+				<h1 ref={headingRef} tabIndex={-1} className="text-heading font-semibold text-ink outline-none">
 					This link was already used
 				</h1>
 				<div className="mt-4">
@@ -191,7 +191,7 @@ export function PairErrorView({ code, machineName, onBack, onPairWithFingerprint
 	if (code === "pair_token_expired") {
 		return (
 			<div data-pair-error="pair_token_expired">
-				<h1 ref={headingRef} tabIndex={-1} className="text-[18px] font-semibold text-ink outline-none">
+				<h1 ref={headingRef} tabIndex={-1} className="text-heading font-semibold text-ink outline-none">
 					This link expired
 				</h1>
 				<div className="mt-4">
@@ -212,7 +212,7 @@ export function PairErrorView({ code, machineName, onBack, onPairWithFingerprint
 	if (code === "node_offline" || code === "unknown_node") {
 		return (
 			<div data-pair-error={code}>
-				<h1 ref={headingRef} tabIndex={-1} className="text-[18px] font-semibold text-ink outline-none">
+				<h1 ref={headingRef} tabIndex={-1} className="text-heading font-semibold text-ink outline-none">
 					{machineName} is offline
 				</h1>
 				<div className="mt-4">
@@ -234,7 +234,7 @@ export function PairErrorView({ code, machineName, onBack, onPairWithFingerprint
 	if (code === "too_many_channels") {
 		return (
 			<div data-pair-error="too_many_channels">
-				<h1 ref={headingRef} tabIndex={-1} className="text-[18px] font-semibold text-ink outline-none">
+				<h1 ref={headingRef} tabIndex={-1} className="text-heading font-semibold text-ink outline-none">
 					Too many open connections
 				</h1>
 				<div className="mt-4">
@@ -254,7 +254,7 @@ export function PairErrorView({ code, machineName, onBack, onPairWithFingerprint
 	if (code === "handshake_timeout") {
 		return (
 			<div data-pair-error="handshake_timeout">
-				<h1 ref={headingRef} tabIndex={-1} className="text-[18px] font-semibold text-ink outline-none">
+				<h1 ref={headingRef} tabIndex={-1} className="text-heading font-semibold text-ink outline-none">
 					Connection timed out
 				</h1>
 				<div className="mt-4">
@@ -277,7 +277,7 @@ export function PairErrorView({ code, machineName, onBack, onPairWithFingerprint
 	if (code === "handshake_failed" || code === "decrypt_failed" || code === "protocol_error" || code === "replay") {
 		return (
 			<div data-pair-error={code}>
-				<h1 ref={headingRef} tabIndex={-1} className="text-[18px] font-semibold text-ink outline-none">
+				<h1 ref={headingRef} tabIndex={-1} className="text-heading font-semibold text-ink outline-none">
 					Secure handshake failed
 				</h1>
 				<div className="mt-4">
@@ -297,7 +297,7 @@ export function PairErrorView({ code, machineName, onBack, onPairWithFingerprint
 	if (code === "unsupported_version") {
 		return (
 			<div data-pair-error="unsupported_version">
-				<h1 ref={headingRef} tabIndex={-1} className="text-[18px] font-semibold text-ink outline-none">
+				<h1 ref={headingRef} tabIndex={-1} className="text-heading font-semibold text-ink outline-none">
 					Update required
 				</h1>
 				<div className="mt-4">
@@ -319,7 +319,7 @@ export function PairErrorView({ code, machineName, onBack, onPairWithFingerprint
 	if (code === "client_removed") {
 		return (
 			<div data-pair-error="client_removed">
-				<h1 ref={headingRef} tabIndex={-1} className="text-[18px] font-semibold text-ink outline-none">
+				<h1 ref={headingRef} tabIndex={-1} className="text-heading font-semibold text-ink outline-none">
 					This browser was removed
 				</h1>
 				<div className="mt-4">
@@ -337,7 +337,7 @@ export function PairErrorView({ code, machineName, onBack, onPairWithFingerprint
 	if (code === "client_not_allowed") {
 		return (
 			<div data-pair-error="client_not_allowed">
-				<h1 ref={headingRef} tabIndex={-1} className="text-[18px] font-semibold text-ink outline-none">
+				<h1 ref={headingRef} tabIndex={-1} className="text-heading font-semibold text-ink outline-none">
 					Browser not allowed
 				</h1>
 				<div className="mt-4">
@@ -357,7 +357,7 @@ export function PairErrorView({ code, machineName, onBack, onPairWithFingerprint
 	if (code === "closed" || code === "disconnected" || code === "client_gone" || code === "fatal") {
 		return (
 			<div data-pair-error={code}>
-				<h1 ref={headingRef} tabIndex={-1} className="text-[18px] font-semibold text-ink outline-none">
+				<h1 ref={headingRef} tabIndex={-1} className="text-heading font-semibold text-ink outline-none">
 					Connection interrupted
 				</h1>
 				<div className="mt-4">
@@ -376,7 +376,7 @@ export function PairErrorView({ code, machineName, onBack, onPairWithFingerprint
 
 	return (
 		<div data-pair-error={code}>
-			<h1 ref={headingRef} tabIndex={-1} className="text-[18px] font-semibold text-ink outline-none">
+			<h1 ref={headingRef} tabIndex={-1} className="text-heading font-semibold text-ink outline-none">
 				This link is no longer valid
 			</h1>
 			<div className="mt-4">
@@ -537,7 +537,7 @@ export function PairFlow({ client, parsed, view, onCancel, onConnected }: PairFl
 	if (!submitted && view?.link.kind === "ready") {
 		return (
 			<div data-pair-already-connected="">
-				<h1 className="text-[18px] font-semibold text-ink">Already connected to {machineName}</h1>
+				<h1 className="text-heading font-semibold text-ink">Already connected to {machineName}</h1>
 				<p className="mt-2 text-ui text-muted">This browser is already connected end-to-end to {machineName}.</p>
 				<div className="mt-5 flex items-center gap-2 max-sm:flex-col max-sm:items-stretch">
 					<Button
@@ -571,7 +571,7 @@ export function PairFlow({ client, parsed, view, onCancel, onConnected }: PairFl
 		if (link?.kind === "ready") {
 			return (
 				<div data-pair-connected="">
-					<h1 ref={stageHeadingRef} tabIndex={-1} className="text-[18px] font-semibold text-ink outline-none">
+					<h1 ref={stageHeadingRef} tabIndex={-1} className="text-heading font-semibold text-ink outline-none">
 						Connected to {machineName}
 					</h1>
 				</div>
@@ -583,7 +583,7 @@ export function PairFlow({ client, parsed, view, onCancel, onConnected }: PairFl
 			if (requestEnded) {
 				return (
 					<div data-pair-ended={link.pid}>
-						<h1 ref={stageHeadingRef} tabIndex={-1} className="text-[18px] font-semibold text-ink outline-none">
+						<h1 ref={stageHeadingRef} tabIndex={-1} className="text-heading font-semibold text-ink outline-none">
 							This request has ended.
 						</h1>
 						<div className="mt-4">
@@ -605,7 +605,7 @@ export function PairFlow({ client, parsed, view, onCancel, onConnected }: PairFl
 						<span className="size-1.5 rounded-full bg-yellow-glyph" aria-hidden="true" />
 						<span>Waiting for approval</span>
 					</div>
-					<h1 ref={stageHeadingRef} tabIndex={-1} className="mt-3 text-[18px] font-semibold text-ink outline-none">
+					<h1 ref={stageHeadingRef} tabIndex={-1} className="mt-3 text-heading font-semibold text-ink outline-none">
 						Allow on your other browser
 					</h1>
 					<p className="mt-2 text-ui text-muted">
@@ -614,7 +614,7 @@ export function PairFlow({ client, parsed, view, onCancel, onConnected }: PairFl
 
 					<div className="mt-5 rounded-md bg-soft px-6 py-5 text-center">
 						<div className="text-meta text-muted">Check code</div>
-						<div className="mt-1.5 font-mono text-[24px] font-semibold text-ink tnum" data-pair-check-code={link.checkCode}>
+						<div className="mt-1.5 font-mono text-title font-semibold text-ink tnum" data-pair-check-code={link.checkCode}>
 							{link.checkCode}
 						</div>
 					</div>
@@ -660,7 +660,7 @@ export function PairFlow({ client, parsed, view, onCancel, onConnected }: PairFl
 		if (link?.kind === "opening" || link?.kind === "handshaking" || waitingForSocket) {
 			return (
 				<div data-pair-connecting="">
-					<h1 ref={stageHeadingRef} tabIndex={-1} className="text-[18px] font-semibold text-ink outline-none">
+					<h1 ref={stageHeadingRef} tabIndex={-1} className="text-heading font-semibold text-ink outline-none">
 						Connecting to {machineName}…
 					</h1>
 					<p className="mt-2 text-ui text-muted" role="status">
@@ -705,7 +705,7 @@ export function PairFlow({ client, parsed, view, onCancel, onConnected }: PairFl
 
 	return (
 		<div data-pair-confirm={parsed.nodeId}>
-			<h1 className="text-[18px] font-semibold text-ink">Connect this browser to {machineName}?</h1>
+			<h1 className="text-heading font-semibold text-ink">Connect this browser to {machineName}?</h1>
 			<p className="mt-2 text-ui text-muted">
 				{isQrInvite
 					? `Once approved on your other browser, this browser can run terminals, start agents, and read files on ${machineName}. You can remove it at any time in Settings.`

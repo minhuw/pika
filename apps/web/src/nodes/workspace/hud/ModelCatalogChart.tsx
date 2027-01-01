@@ -405,7 +405,7 @@ const StaticChartScene = memo(function StaticChartScene({
 				return (
 					<g key={`y-${val}`}>
 						<line x1={padL} y1={y} x2={W - padR} y2={y} stroke="var(--color-line)" strokeDasharray="2 3" />
-						<text x={padL - 7} y={y + 3.5} textAnchor="end" fill="var(--color-subtle)" fontSize={11} fontWeight={500}>
+						<text x={padL - 7} y={y + 3.5} textAnchor="end" fill="var(--color-subtle)" fontSize={12} fontWeight={500}>
 							{val}
 						</text>
 					</g>
@@ -416,7 +416,7 @@ const StaticChartScene = memo(function StaticChartScene({
 			{layout.xTicks.map((tk) => (
 				<g key={`x-${tk.label}`}>
 					<line x1={tk.x} y1={H - padB} x2={tk.x} y2={H - padB + 3.5} stroke="var(--color-line-strong)" />
-					<text x={tk.x} y={H - 3} textAnchor="middle" fill="var(--color-subtle)" fontSize={11} fontWeight={500}>
+					<text x={tk.x} y={H - 3} textAnchor="middle" fill="var(--color-subtle)" fontSize={12} fontWeight={500}>
 						{tk.label}
 					</text>
 				</g>
@@ -480,7 +480,7 @@ const StaticChartScene = memo(function StaticChartScene({
 							textAnchor={lbl.textAnchor}
 							fill={lbl.color}
 							opacity={lbl.opacity}
-							fontSize={11}
+							fontSize={12}
 							fontWeight={lbl.weight}
 							paintOrder="stroke"
 							stroke="var(--color-hud-float, var(--color-float))"
@@ -818,7 +818,7 @@ export const ModelCatalogChart = memo(function ModelCatalogChart({
 									strokeOpacity={pill.op}
 									strokeWidth={1}
 								/>
-								<text x={pill.x + pill.w / 2} y={pill.ty} textAnchor="middle" fill="var(--color-ink)" fontSize={11} fontWeight={600}>
+								<text x={pill.x + pill.w / 2} y={pill.ty} textAnchor="middle" fill="var(--color-ink)" fontSize={12} fontWeight={600}>
 									{pill.text}
 								</text>
 							</g>

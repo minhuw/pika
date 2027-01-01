@@ -90,7 +90,7 @@ function MemberRow({
 					{badge}
 					{state && <span className="sr-only">{state}</span>}
 				</span>
-				{line && <span className="truncate text-meta leading-4 text-subtle">{line}</span>}
+				{line && <span className="truncate text-meta text-subtle">{line}</span>}
 			</span>
 			<span className="-ml-2 flex w-0 shrink-0 items-center overflow-hidden opacity-0 group-hover:ml-0 group-hover:w-auto group-hover:overflow-visible group-hover:opacity-100 group-has-[:focus-visible]:ml-0 group-has-[:focus-visible]:w-auto group-has-[:focus-visible]:overflow-visible group-has-[:focus-visible]:opacity-100 max-sm:hidden [@media(hover:none)]:hidden">
 				{mention && (

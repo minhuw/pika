@@ -113,13 +113,6 @@
 	font-display: swap;
 	src: url("./assets/fonts/aileron-latin-600-normal.woff2") format("woff2");
 }
-@font-face {
-	font-family: "Aileron";
-	font-style: normal;
-	font-weight: 700;
-	font-display: swap;
-	src: url("./assets/fonts/aileron-latin-700-normal.woff2") format("woff2");
-}
 /*
  * Nerd Font icons for the Nodes terminal and editor: Symbols Nerd Font Mono (MIT and the icon sets' licenses, see
  * assets/fonts/LICENSE-SymbolsNerdFont.txt), cut to the Private Use Area. pi's footer and other TUIs print these
@@ -139,29 +132,28 @@
 @theme {
 	/*
 	 * Two-voice typography (`docs/specs/DESIGN_SYSTEM.md`):
-	 * - `--font-sans`: Native SF Pro Text (optical 400/500/600 cuts ahead of `-apple-system` to avoid Blink weight collapse) for UI chrome, sidebars, toolbars, menus, and controls.
-	 * - `--font-reading`: SF Pro Text, with PingFang SC for Chinese and the self-hosted Google Sans where SF Pro is missing, for reading prose, chat content, and composer text.
-	 * - `--font-display`: Native SF Pro Display for `16px+` UI display headings.
+	 * - `--font-sans`: the macOS system font (`system-ui`: SF Pro with optical sizing, weights 400/500/600 kept distinct) for UI chrome, sidebars, toolbars, menus, and controls. Named SF Pro cuts are not listed first: a Mac with the static files in `/Library/Fonts` would use wider unadjusted glyphs, and Chromium's `-apple-system` alias collapses 500 into 400 (and falls back to Times in Chrome 157).
+	 * - `--font-reading`: the same system font, with PingFang SC for Chinese and the self-hosted Google Sans where no system font exists, for reading prose, chat content, and composer text.
+	 * - `--font-display`: the system font at display sizes for `16px+` UI display headings.
 	 * - `--font-mono`: Self-hosted Google Sans Code for code, diffs, paths, and terminals.
 	 */
 	--font-sans:
-		"SF Pro Text", "SF Pro", -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Segoe UI", Roboto, "Helvetica Neue",
-		Arial, sans-serif;
-	--font-reading:
-		"SF Pro Text", "SF Pro", -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Google Sans", "Segoe UI", Roboto,
+		system-ui, -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Segoe UI", Roboto, "Helvetica Neue", Arial,
 		sans-serif;
+	--font-reading:
+		system-ui, -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Google Sans", "Segoe UI", Roboto, sans-serif;
 	--font-display:
-		"SF Pro Display", "SF Pro", -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Segoe UI", Roboto, sans-serif;
+		system-ui, -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Segoe UI", Roboto, sans-serif;
 	--font-brand: "Aileron", "Google Sans", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
 	--font-mono:
 		"Google Sans Code", "Symbols Nerd Font Mono", ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, "PingFang SC",
 		"Hiragino Sans GB", "Noto Sans CJK SC", "Microsoft YaHei", monospace;
 
 	/* Warm Paper light surface ladder (`sidebar < page < raised/float`) and crisp ink hierarchy. */
-	--color-page: #fcfbf8;
-	--color-sidebar: #f5f3ee;
-	--color-soft: #f0eee7;
-	--color-soft-hover: #e6e3da;
+	--color-page: #fbf8f3;
+	--color-sidebar: #f5f1ea;
+	--color-soft: #f1ede5;
+	--color-soft-hover: #e8e4da;
 	--color-hover: rgb(28 26 23 / 0.055);
 	--color-active: rgb(28 26 23 / 0.09);
 	--color-nav-active: rgb(28 26 23 / 0.075);
@@ -173,17 +165,21 @@
 	--color-muted: #575550;
 	--color-subtle: #67645e;
 	--color-faint: #928e85;
-	--color-line: #e7e4dc;
-	--color-line-strong: #d4d0c6;
+	--color-line: #e9e4da;
+	--color-line-strong: #d8d2c5;
 	--color-menu-line: rgb(28 26 23 / 0.1);
 	--color-menu-hi: rgb(28 26 23 / 0.06);
 	--color-tip: #111110;
 	--color-tip-ink: #f5f3ee;
 	--color-chip: #111110;
 	--color-skeleton: #e6e3db;
+	--color-prose: #37332d;
+	--color-code-ink: #6a6050;
+	--color-question: #ffffff;
+	--color-code-block: rgb(70 52 20 / 0.045);
 
 	/* App masthead band aligned with the warm paper sidebar ground. */
-	--color-band: #f5f3ee;
+	--color-band: #f5f1ea;
 	--color-band-ink: #181816;
 	--color-band-muted: #575550;
 	--color-band-hover: rgb(28 26 23 / 0.055);
@@ -231,7 +227,7 @@
 
 	/* Telemetry & frosted chart tooltip glass surfaces, plus tight architectural elevation shadows (no 1px border rings). */
 	--color-hud: #ffffff;
-	--color-hud-bezel: #f5f3ee;
+	--color-hud-bezel: #f5f1ea;
 	--color-hud-float: #ffffff;
 	--color-hud-think: #6e56cf;
 	--color-hud-think-soft: rgb(110 86 207 / 0.11);
@@ -310,14 +306,12 @@
 	--text-ui--line-height: 20px;
 	--text-talk: 13px;
 	--text-talk--line-height: 22px;
-	--text-section: 15px;
+	--text-section: 16px;
 	--text-section--line-height: 22px;
-	--text-read: 15px;
+	--text-read: 16px;
 	--text-read--line-height: 26px;
-	--text-kpi: 18px;
-	--text-kpi--line-height: 24px;
-	--text-heading: 18px;
-	--text-heading--line-height: 26px;
+	--text-heading: 20px;
+	--text-heading--line-height: 28px;
 	--text-title: 24px;
 	--text-title--line-height: 32px;
 
@@ -340,7 +334,8 @@
 	--color-on-add: #11592b;
 	--color-add-line: rgb(21 128 61 / 0.45);
 
-	--container-chat: 680px;
+	--container-chat: 760px;
+	--container-chat-wide: 960px;
 
 	--radius-xs: 4px;
 	--radius-sm: 6px;
@@ -397,10 +392,10 @@
 }
 
 [data-theme="dark"] {
-	--color-page: #181816;
-	--color-sidebar: #121211;
-	--color-soft: #21211f;
-	--color-soft-hover: #2c2c29;
+	--color-page: #1a1917;
+	--color-sidebar: #141312;
+	--color-soft: #24221f;
+	--color-soft-hover: #2e2c28;
 	--color-hover: rgb(248 246 240 / 0.06);
 	--color-active: rgb(248 246 240 / 0.11);
 	--color-nav-active: rgb(248 246 240 / 0.11);
@@ -412,16 +407,20 @@
 	--color-muted: #a8a69f;
 	--color-subtle: #9d9b94;
 	--color-faint: #6c6a64;
-	--color-line: #2c2c29;
-	--color-line-strong: #41413d;
+	--color-line: #2e2c28;
+	--color-line-strong: #43403a;
 	--color-menu-line: rgb(255 255 255 / 0.11);
 	--color-menu-hi: rgb(255 255 255 / 0.085);
 	--color-tip: #f2f2ee;
 	--color-tip-ink: #0b0b0a;
 	--color-chip: #f0f0ec;
 	--color-skeleton: #2e2e2b;
+	--color-prose: #d8d4cb;
+	--color-code-ink: #b5ae9f;
+	--color-question: #262421;
+	--color-code-block: rgb(250 240 220 / 0.045);
 
-	--color-band: #121211;
+	--color-band: #141312;
 	--color-band-ink: #eeeeea;
 	--color-band-muted: #a8a69f;
 	--color-band-hover: rgb(255 255 255 / 0.065);
@@ -466,7 +465,7 @@
 	--color-cli-blue-bg: rgb(117 178 248 / 0.14);
 
 	--color-hud: #151513;
-	--color-hud-bezel: #181816;
+	--color-hud-bezel: #1a1917;
 	--color-hud-float: #1c1c1a;
 	--color-hud-think: #9e8cfc;
 	--color-hud-think-soft: rgb(158 140 252 / 0.15);
@@ -556,9 +555,9 @@
 		caret-color: var(--color-accent);
 		accent-color: var(--color-accent);
 		font-family: var(--font-sans);
-		font-size: 13px;
+		font-size: var(--text-ui);
 		/* 20 px at 13 px. Chinese needs the height, and no negative spacing; `text-autospace` parts it from Latin words. */
-		line-height: 1.5385;
+		line-height: var(--text-ui--line-height);
 		text-autospace: normal;
 		/* Native macOS light-mode stem darkening for crisp SF Pro ink-on-paper legibility. */
 		-webkit-font-smoothing: auto;
@@ -705,14 +704,27 @@
 		--color-soft-hover: #3b3b37;
 	}
 
-	/* Tabular KPI numeral typography helper (18px / 24px, aligned digits). */
-	.text-kpi {
-		font-variant-numeric: tabular-nums;
-	}
-
 	/* Reserve stable scrollbar width on tabbed/settings canvases so tab switches never shift horizontally. */
 	.scroll-stable {
 		scrollbar-gutter: stable;
+	}
+
+	/* Centred conversation columns keep the gutter on both edges so prose and composer share one left and right edge, with or without a scrollbar. */
+	.scroll-stable-both,
+	[data-cloud-transcript],
+	[data-bot-chat-transcript],
+	[data-bot-chat-draft] {
+		scrollbar-gutter: stable both-edges;
+	}
+
+	/* Composer textareas are inline-block by default; the baseline gap follows the font and moves the resting composer height. Fix the gap at 6px and keep the cloud two-row box at its former 52px rest height with the 26px reading leading. */
+	[data-composer-textarea],
+	[data-cloud-composer-input] {
+		display: block;
+		margin-bottom: 6px;
+	}
+	[data-cloud-composer-input] {
+		min-height: 52px;
 	}
 
 	/*
@@ -723,20 +735,31 @@
 	.inspector-safe-stream,
 	.inspector-safe-draft {
 		--inspector-card-width: 288px;
-		padding-right: 1.25rem;
+		--inspector-pad: 1.25rem;
+		padding-right: var(--inspector-pad);
 	}
 	@container (min-width: 640px) {
 		:has(> [data-floating-highlights]) .inspector-safe-stream,
 		:has(> [data-floating-highlights]) .inspector-safe-draft {
-			padding-right: max(
+			--inspector-pad: max(
 				20px,
 				min(
-					calc(756px + 2 * var(--inspector-card-width) - 100cqi),
+					calc(var(--container-chat) + 76px + 2 * var(--inspector-card-width) - 100cqi),
 					calc(var(--inspector-card-width) + 28px),
 					calc(100cqi - 240px)
 				)
 			);
+			padding-right: var(--inspector-pad);
 		}
+	}
+	[data-agent-stream],
+	[data-conversation-stream],
+	[data-cloud-transcript],
+	[data-bot-chat-transcript] {
+		--stream-pad-right: 1.25rem;
+	}
+	.inspector-safe-stream {
+		--stream-pad-right: var(--inspector-pad);
 	}
 	:has(> [data-floating-highlights]:not([data-inspector-mode="overview"])) .inspector-safe-stream,
 	:has(> [data-floating-highlights]:not([data-inspector-mode="overview"])) .inspector-safe-draft {
@@ -745,20 +768,21 @@
 
 	.mono {
 		font-family: var(--font-mono);
-		font-size: 12px;
-		line-height: 20px;
+		font-size: var(--text-meta);
+		line-height: var(--text-meta--line-height);
 	}
 
 	.code-chip {
 		font-family: var(--font-mono);
 		font-size: 0.86em;
+		/* One-line inline code chip: `line-height: 1` keeps rows from growing. */
 		line-height: 1;
-		padding: 1px 5px;
-		margin: 0 1px;
+		padding: 0;
+		margin: 0;
 		border-radius: var(--radius-xs);
 		border: 0;
-		background: var(--color-soft);
-		color: var(--color-chip);
+		background: none;
+		color: var(--color-code-ink);
 		font-variant-numeric: normal;
 		box-decoration-break: clone;
 		-webkit-box-decoration-break: clone;
@@ -767,10 +791,16 @@
 	.code-chip-file {
 		display: inline-flex;
 		align-items: center;
-		gap: 0.32em;
+		gap: 4px;
 		vertical-align: -0.17em;
-		padding: 0.04em 0.38em 0.04em 0.28em;
-		line-height: 1.35;
+		padding: 0;
+		border-radius: var(--radius-xs);
+		/* One-line file chip beside the text. */
+		line-height: 1;
+	}
+	.code-chip-file :is(svg, img) {
+		filter: grayscale(1);
+		opacity: 0.6;
 	}
 	button.code-chip-file-openable {
 		cursor: pointer;
@@ -782,12 +812,46 @@
 	}
 	button.code-chip-file-openable:hover {
 		background: var(--color-blue-soft);
-		border-color: color-mix(in srgb, var(--color-blue) 22%, transparent);
+		border-color: transparent;
 		color: var(--color-blue);
 	}
 	button.code-chip-file-openable:focus-visible {
 		outline: 2px solid var(--color-blue-glyph);
 		outline-offset: 2px;
+	}
+
+	.question-row {
+		position: relative;
+		display: flex;
+		justify-content: flex-end;
+		margin-top: 16px;
+		margin-bottom: 12px;
+	}
+	.question-row:first-child {
+		margin-top: 0;
+	}
+	.question-slip {
+		position: relative;
+		width: fit-content;
+		max-width: 82%;
+		border: 1px solid var(--color-line);
+		border-radius: var(--radius-md);
+		background: var(--color-question);
+		padding: 9px 15px;
+		font-family: var(--font-reading);
+		font-size: var(--text-read);
+		line-height: var(--text-read--line-height);
+		color: var(--color-ink);
+	}
+	.question-slip-text {
+		font-weight: 400;
+		white-space: pre-wrap;
+		overflow-wrap: break-word;
+	}
+	.question-slip-actions {
+		position: absolute;
+		right: calc(100% + 6px);
+		bottom: 6px;
 	}
 
 	.cli-chip {
@@ -798,9 +862,10 @@
 		border-radius: var(--radius-xs);
 		padding: 1px 6px;
 		font-family: var(--font-mono);
-		font-size: 12px;
+		font-size: var(--text-meta);
 		font-weight: 500;
-		line-height: 1.35;
+		/* One-line CLI badge. */
+		line-height: 1;
 		background: var(--color-soft);
 		color: var(--color-ink);
 	}
@@ -1308,7 +1373,7 @@
 		font-size: 0.92em;
 	}
 	.file-ref-label {
-		line-height: 1.3;
+		line-height: var(--text-ui--line-height);
 	}
 
 	.file-icon-folder {
@@ -1425,18 +1490,19 @@
 		--prose-cell-y: 7px;
 		--prose-h1: var(--text-heading);
 		--prose-h1-line: var(--text-heading--line-height);
-		--prose-h1-above: 24px;
+		--prose-h1-above: 22px;
 		--prose-h2: var(--text-read);
-		--prose-h2-line: 24px;
+		--prose-h2-line: var(--text-read--line-height);
 		--prose-h2-above: 20px;
 		--prose-h3: var(--text-talk);
 		--prose-h3-line: var(--text-talk--line-height);
-		--prose-h3-above: 12px;
+		--prose-h3-above: 16px;
 		--prose-code: var(--text-meta);
 		font-family: var(--font-reading);
 		overflow-wrap: break-word;
 		word-break: normal;
 		line-height: var(--text-talk--line-height);
+		color: var(--color-prose);
 		font-variant-numeric: proportional-nums;
 	}
 	.text-read .prose-pika,
@@ -1444,17 +1510,23 @@
 		line-height: var(--text-read--line-height);
 		--prose-h1: var(--text-title);
 		--prose-h1-line: var(--text-title--line-height);
-		--prose-h1-above: 28px;
+		--prose-h1-above: 36px;
 		--prose-h2: var(--text-heading);
 		--prose-h2-line: var(--text-heading--line-height);
-		--prose-h2-above: 24px;
+		--prose-h2-above: 34px;
 		--prose-h3: var(--text-read);
 		--prose-h3-line: var(--text-read--line-height);
-		--prose-h3-above: 16px;
+		--prose-h3-above: 28px;
 		--prose-code: var(--text-ui);
 	}
 	.prose-pika > * + * {
-		margin-top: 10px;
+		margin-top: 14px;
+	}
+	.prose-pika :is(h1, h2, h3, h4, h5, h6, strong, th) {
+		color: var(--color-ink);
+	}
+	.prose-pika :is(table, blockquote) {
+		color: var(--color-prose);
 	}
 	/* Level 3 and below; levels 1 and 2 follow. */
 	.prose-pika :is(h1, h2, h3, h4, h5, h6) {
@@ -1507,6 +1579,16 @@
 		color: var(--color-subtle);
 	}
 	.prose-pika li + li {
+		margin-top: 8px;
+	}
+	.text-read .prose-pika li + li {
+		margin-top: 7px;
+	}
+	/* A nested list is one block inside its parent item: its items stay 4 px apart. */
+	.prose-pika :is(ul, ol) :is(ul, ol) > li + li {
+		margin-top: 4px;
+	}
+	.text-read .prose-pika :is(ul, ol) :is(ul, ol) > li + li {
 		margin-top: 4px;
 	}
 	.prose-pika ul ul,
@@ -1514,6 +1596,9 @@
 	.prose-pika ul ol,
 	.prose-pika ol ul {
 		margin-top: 0.2em;
+	}
+	.text-read .prose-pika :is(ul, ol) :is(ul, ol) {
+		margin-top: 4px;
 	}
 	.prose-pika a {
 		color: inherit;
@@ -1533,22 +1618,25 @@
 	.prose-pika blockquote {
 		border-left: 2px solid var(--color-line-strong);
 		padding-left: 0.9em;
-		color: var(--color-muted);
+		color: inherit;
+	}
+	.text-read .prose-pika blockquote {
+		padding-left: 13px;
 	}
 	.prose-pika hr {
 		border: 0;
 		border-top: 1px solid var(--color-line);
 	}
 	.prose-pika [data-markdown-table] {
-		margin-top: 0.75rem;
-		margin-bottom: 0.75rem;
+		margin-top: 14px;
+		margin-bottom: 14px;
 	}
 	.prose-pika table {
 		width: 100%;
 		border-collapse: collapse;
-		font-size: 13px;
+		font-size: var(--text-ui);
 		line-height: var(--text-talk--line-height);
-		color: var(--color-ink);
+		color: var(--color-prose);
 		font-variant-numeric: tabular-nums;
 	}
 	.prose-pika th,
@@ -1567,6 +1655,15 @@
 		font-weight: 500;
 		color: var(--color-subtle);
 		border-bottom: 1px solid var(--color-line-strong);
+		white-space: nowrap;
+	}
+	.text-read .prose-pika th {
+		line-height: var(--text-talk--line-height);
+	}
+	.text-read .prose-pika td:first-child {
+		font-weight: 400;
+	}
+	.text-read .prose-pika :is(th, td):first-child {
 		white-space: nowrap;
 	}
 	/* Editorial table: the first column stands flush with the text edge, like in a document. */
@@ -1622,17 +1719,17 @@
 
 	/* Compact Markdown prose tuned for expanded Thinking disclosures (`12px` subtle scale). */
 	.prose-thinking {
-		font-size: 12px;
-		line-height: 20px;
+		font-size: var(--text-meta);
+		line-height: var(--text-meta--line-height);
 		color: var(--color-muted);
 	}
 	.prose-thinking > * + * {
 		margin-top: 0.45em;
 	}
 	.prose-thinking :is(h1, h2, h3, h4, h5, h6) {
-		font-size: 12px;
+		font-size: var(--text-meta);
 		font-weight: 600;
-		line-height: 1.4;
+		line-height: var(--text-meta--line-height);
 		color: var(--color-ink);
 		margin-top: 0.7em;
 		margin-bottom: 0.2em;
@@ -1650,19 +1747,15 @@
 	}
 	.prose-thinking .code-chip {
 		font-size: 12px;
-		padding: 0.08em 0.34em;
-	}
-	.prose-thinking .code-chip-file {
-		padding: 0.05em 0.34em 0.05em 0.24em;
 	}
 	.prose-thinking .code-block {
-		font-size: 12px;
-		line-height: 1.5;
+		font-size: var(--text-meta);
+		line-height: var(--text-meta--line-height);
 		padding: 0.45rem 0.65rem;
 	}
 	.prose-thinking table {
-		font-size: 12px;
-		line-height: 1.45;
+		font-size: var(--text-meta);
+		line-height: var(--text-meta--line-height);
 	}
 	.prose-thinking th,
 	.prose-thinking td {
@@ -1671,8 +1764,8 @@
 
 	.code-block {
 		font-family: var(--font-mono);
-		font-size: 12px;
-		line-height: 1.58;
+		font-size: var(--text-meta);
+		line-height: var(--text-meta--line-height);
 		background: var(--color-soft);
 		border: 1px solid var(--color-line);
 		border-radius: var(--radius-sm);
@@ -1719,6 +1812,159 @@
 	}
 }
 
+/* Direction B: the large conversation's blocks, wide content, worklog row, jump disc and finished-message wrapping.
+   Unlayered so they win over Tailwind utilities on the same elements (code block wrapper, table wrapper, jump button). */
+.text-read .prose-pika [data-code-block] {
+	border: 0;
+	border-radius: var(--radius-md);
+	background: var(--color-code-block);
+}
+.text-read .prose-pika [data-code-block] > div:first-child {
+	border: 0;
+	height: 2rem;
+	padding: 4px 8px 0 16px;
+}
+.text-read .prose-pika [data-code-block] > div:first-child .mono {
+	font-family: var(--font-sans);
+	color: var(--color-subtle);
+}
+.text-read .prose-pika [data-code-block] > pre.code-block {
+	background: transparent;
+	font-size: var(--text-ui);
+	line-height: var(--text-ui--line-height);
+	padding: 2px 16px 14px;
+}
+:is([data-agent-stream], [data-conversation-stream], [data-cloud-transcript], [data-bot-chat-transcript]) {
+	--wide-w: min(var(--container-chat-wide), calc(100cqi - 1.25rem - var(--stream-pad-right, 1.25rem) - 22px));
+}
+.inspector-safe-stream {
+	--wide-w: min(
+		var(--container-chat-wide),
+		max(0px, calc(100cqi + var(--inspector-pad, 1.25rem) - 2 * var(--inspector-card-width, 288px) - 76px))
+	);
+}
+.text-read .prose-pika :is([data-markdown-table], [data-code-block]) {
+	position: relative;
+	left: 50%;
+	transform: translateX(-50%);
+	width: max-content;
+	min-width: 100%;
+	max-width: var(--wide-w);
+}
+.text-read .prose-pika :is(p > img:only-child, p > a:only-child > img:only-child) {
+	display: block;
+	position: relative;
+	left: 50%;
+	transform: translateX(-50%);
+	width: max-content;
+	max-width: var(--wide-w);
+}
+:is([data-agent-stream], [data-conversation-stream], [data-cloud-transcript], [data-bot-chat-transcript]) [data-diff],
+:is([data-agent-stream], [data-conversation-stream], [data-cloud-transcript], [data-bot-chat-transcript])
+	[data-agent-approval]:has([data-card-diff-review]) {
+	position: relative;
+	left: 50%;
+	transform: translateX(-50%);
+	width: max-content;
+	min-width: 100%;
+	max-width: var(--wide-w, 100%);
+}
+.text-read .prose-pika [data-markdown-table] table {
+	width: auto;
+	min-width: 100%;
+}
+.text-read .prose-pika [data-markdown-table] [data-markdown-table-scroll] {
+	max-width: 100%;
+}
+[data-worklog-summary] {
+	font-size: 13px;
+}
+[data-worklog-summary] > svg:first-child {
+	order: 1;
+}
+[data-worklog-summary] > [data-worklog-toggle-label] {
+	order: 2;
+}
+[data-run-receipt] {
+	margin-left: -8px;
+}
+[data-jump-to-bottom] {
+	width: 28px;
+	height: 28px;
+	padding: 0;
+	justify-content: center;
+}
+[data-jump-to-bottom] > [data-jump-unread-dot] {
+	position: absolute;
+	top: -1px;
+	right: -1px;
+}
+[data-jump-room] {
+	--jump-pad-right: 1.25rem;
+}
+@container (min-width: 640px) {
+	:has(> [data-floating-highlights]) [data-jump-room] {
+		--inspector-card-width: 288px;
+		--jump-pad-right: max(
+			20px,
+			min(
+				calc(var(--container-chat) + 76px + 2 * var(--inspector-card-width) - 100cqi),
+				calc(var(--inspector-card-width) + 28px),
+				calc(100cqi - 240px)
+			)
+		);
+	}
+}
+:has(> [data-floating-highlights]:not([data-inspector-mode="overview"])) [data-jump-room] {
+	--inspector-card-width: 360px;
+}
+@container (min-width: 880px) {
+	[data-jump-room][data-jump-beside="true"] {
+		background: transparent;
+	}
+	[data-jump-room][data-jump-beside="true"] [data-jump-to-bottom] {
+		transform: translateX(calc(var(--container-chat) / 2 + 26px - (var(--jump-pad-right) - 1.25rem) / 2));
+	}
+}
+/* With the Inspector open the gap to its card is only 4 px until the pane is wide enough for the 28 px arrow. */
+@container (max-width: 1607px) {
+	:has(> [data-floating-highlights]:not([data-inspector-mode="overview"])) [data-jump-room][data-jump-beside="true"] {
+		background: var(--color-page);
+	}
+	:has(> [data-floating-highlights]:not([data-inspector-mode="overview"])) [data-jump-room][data-jump-beside="true"] [data-jump-to-bottom] {
+		transform: none;
+	}
+}
+@container (max-width: 1463px) {
+	:has(> [data-floating-highlights]) [data-jump-room][data-jump-beside="true"] {
+		background: var(--color-page);
+	}
+	:has(> [data-floating-highlights]) [data-jump-room][data-jump-beside="true"] [data-jump-to-bottom] {
+		transform: none;
+	}
+}
+/* Below the 760 column plus its margins the column fills the pane; keep one right gutter on the transcript and the
+   composer dock so both share the same left and right edges whether or not a scrollbar is present. */
+@container (max-width: 839px) {
+	.scroll-stable-both,
+	[data-cloud-transcript],
+	[data-bot-chat-transcript] {
+		scrollbar-gutter: stable;
+	}
+	[data-agent-composer-dock],
+	[data-cloud-composer-dock],
+	[data-bot-composer-dock] {
+		overflow-y: auto;
+		scrollbar-gutter: stable;
+	}
+}
+[data-agent-assistant] .prose-pika :is(p, li),
+[data-cloud-message-role="assistant"] .prose-pika :is(p, li),
+[data-bot-chat-message="assistant"] .prose-pika :is(p, li),
+.question-slip .question-slip-text {
+	text-wrap: pretty;
+}
+
 @keyframes pika-row-in {
 	from {
 		opacity: 0;
@@ -1751,11 +1997,11 @@
 @keyframes hud-pop-in {
 	from {
 		opacity: 0;
-		transform: translateY(5px);
+		translate: 0 5px;
 	}
 	to {
 		opacity: 1;
-		transform: translateY(0);
+		translate: 0 0;
 	}
 }
 

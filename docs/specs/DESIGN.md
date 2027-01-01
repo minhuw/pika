@@ -28,52 +28,52 @@ typography:
   docs-display:
     fontFamily: '"Aileron", "Docs Public Sans", sans-serif'
     fontSize: "32px"
-    fontWeight: 700
+    fontWeight: 600
     lineHeight: 1.12
     letterSpacing: "-0.03em"
   docs-display-mobile:
     fontFamily: '"Aileron", "Docs Public Sans", sans-serif'
     fontSize: "27px"
-    fontWeight: 700
+    fontWeight: 600
     lineHeight: 1.12
     letterSpacing: "-0.025em"
   docs-headline:
     fontFamily: '"Aileron", "Docs Public Sans", sans-serif'
-    fontSize: "18px"
-    fontWeight: 700
-    lineHeight: 1.35
+    fontSize: "20px"
+    fontWeight: 600
+    lineHeight: 1.4
     letterSpacing: "-0.02em"
   docs-title:
     fontFamily: '"Aileron", "Docs Public Sans", sans-serif'
     fontSize: "16px"
     fontWeight: 600
-    lineHeight: 1.4
+    lineHeight: 1.375
     letterSpacing: "-0.01em"
   docs-subheading:
     fontFamily: '"Aileron", "Docs Public Sans", sans-serif'
-    fontSize: "15px"
+    fontSize: "16px"
     fontWeight: 600
-    lineHeight: 1.45
+    lineHeight: 1.375
   docs-body:
     fontFamily: '"Docs Public Sans", "Aileron", sans-serif'
-    fontSize: "15.5px"
+    fontSize: "16px"
     fontWeight: 400
-    lineHeight: 1.62
+    lineHeight: 1.625
   docs-label:
     fontFamily: '"Aileron", "Docs Public Sans", sans-serif'
     fontSize: "13.5px"
     fontWeight: 600
-    lineHeight: 1.62
+    lineHeight: 1.625
   docs-filter-label:
     fontFamily: '"Aileron", "Docs Public Sans", sans-serif'
     fontSize: "12.5px"
     fontWeight: 600
-    lineHeight: 1.62
+    lineHeight: 1.625
   docs-directory:
     fontFamily: '"Docs Public Sans", "Aileron", sans-serif'
-    fontSize: "13.5px"
+    fontSize: "13px"
     fontWeight: 400
-    lineHeight: 1.38
+    lineHeight: 1.538
   docs-contents:
     fontFamily: '"Docs Public Sans", "Aileron", sans-serif'
     fontSize: "12.5px"
@@ -83,12 +83,12 @@ typography:
     fontFamily: '"Docs Public Sans", "Aileron", sans-serif'
     fontSize: "11.5px"
     fontWeight: 500
-    lineHeight: 1.62
+    lineHeight: 1.625
   docs-command-label:
     fontFamily: '"Aileron", "Docs Public Sans", sans-serif'
-    fontSize: "11px"
-    fontWeight: 700
-    lineHeight: 1.62
+    fontSize: "12px"
+    fontWeight: 600
+    lineHeight: 1.625
     letterSpacing: "0.05em"
   docs-code:
     fontFamily: 'ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, monospace'
@@ -236,9 +236,9 @@ Links use a 4px underline offset and gain an underline on hover. Focusable links
 
 ## Typography
 
-**Display & Structural Font:** Aileron (`"Aileron", "Docs Public Sans", sans-serif`), self-hosted WOFF2 faces (400, 400 italic, 600, 700) in `web/src/assets/fonts/`.
+**Display & Structural Font:** Aileron (`"Aileron", "Docs Public Sans", sans-serif`), self-hosted WOFF2 faces (400, 400 italic, 600) in `web/src/assets/fonts/`.
 
-**Body Font:** Public Sans, registered as `Docs Public Sans` (`"Docs Public Sans", "Aileron", sans-serif`), self-hosted variable WOFF2 faces (normal and italic, weights 400–700) in `web/src/docs/fonts/` with `font-display: swap`.
+**Body Font:** Public Sans, registered as `Docs Public Sans` (`"Docs Public Sans", "Aileron", sans-serif`), self-hosted variable WOFF2 faces (normal and italic, weights 400–600) in `web/src/docs/fonts/` with `font-display: swap`.
 
 **Code Font:** the native monospace stack recorded in `docs-code` (`ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, monospace`).
 
@@ -258,10 +258,10 @@ Aileron gives headings, masthead navigation, filter tabs, table headers, and ind
 | Directory | `docs-directory` | Left directory links; active entries use weight 600. |
 | Contents | `docs-contents` | Right-margin outline links; active entries use weight 600. |
 | Caption | `docs-caption` | Code toolbar status and Copy button label. |
-| Command heading | `docs-command-label` | Uppercase table headers (`th`), directory group headings, and margin section headings (`11px`, weight 700, uppercase; `0.05em` tracking on `th`, `0.06em` on rail headings). |
+| Command heading | `docs-command-label` | Uppercase table headers (`th`), directory group headings, and margin section headings (`12px`, weight 600, uppercase; `0.05em` tracking on `th`, `0.06em` on rail headings). |
 | Code | `docs-code` | Preformatted code blocks (`12.5px/1.55`), inline code, and command badges (`12.5px`). |
 
-Component Aileron titles use 16px (`17px` mobile) for the wordmark, 17px for search result titles, 14.5px for extension matrix links, 14px for guide strip links, and 13px for the search label (all weight 700). Intro copy and search descriptions are 14.5px; table cells and extension descriptions are 13.5px.
+Component Aileron titles use 16px for the wordmark and mobile wordmark, 20px for search result titles, 16px for extension matrix links, 13px for guide strip links, and 13px for the search label (all weight 600). Intro copy and search descriptions are 16px; table cells and extension descriptions are 13px.
 
 ### Named Rules
 
@@ -286,7 +286,7 @@ Anchor targets use `calc(var(--docs-header-height) + 28px)` of `scroll-margin-to
 | At or below 1100px | `.docs-margin` hides and `.docs-main` drops its right border (`32px` side padding). In-flow `.docs-mobile-contents` ("On this page", `260px` max scroll height) appears at the top of `.docs-main`. Masthead tab gap is 18px, search is 196px, and the GitHub link hides. |
 | At or below 760px | Masthead becomes two rows totaling `92px` (50px top bar with wordmark and 38×38px icon buttons; 41px tab bar with `22px` gap and top rule). Directory opens as a sticky two-column drawer (`padding: 20px 22px`, `24px` column gap, `max-height: min(65dvh, 500px)`, ink bottom rule). `.docs-main` padding is `22px 20px 44px`; `h1` uses `docs-display-mobile`; the 3-column guide strip and 2-column extension list collapse to single columns. |
 
-At `<=760px`, `.docs-command-table` uses `table-layout: fixed` with **two visible columns: Command (`44%`) and Purpose**. The standalone Extension column hides, and `.docs-command-owner` appears beneath each command badge (`margin-top: 4px`, `11.5px` weight 500, muted link) with `12px` vertical cell padding and top alignment. On `@media print`, navigation and toolbars hide and `.docs-main` prints unbordered in `#141413` on `#ffffff`.
+At `<=760px`, `.docs-command-table` uses `table-layout: fixed` with **two visible columns: Command (`44%`) and Purpose**. The standalone Extension column hides, and `.docs-command-owner` appears beneath each command badge (`margin-top: 4px`, `12px` weight 500, muted link) with `12px` vertical cell padding and top alignment. On `@media print`, navigation and toolbars hide and `.docs-main` prints unbordered in `#141413` on `#ffffff`.
 
 ## Elevation & Depth
 
@@ -321,20 +321,20 @@ Code containers (`.docs-code`) use `docs-ground`, `1px solid var(--docs-strong-r
 
 Both search inputs use `docs-input`, `1px solid var(--docs-strong-rule)`, `2px` radius, `docs-muted` placeholders, `docs-accent` caret, and single-frame focus (`outline-offset: -1px`):
 - **Masthead search** (`docs-header-search`): `256×32px` (`13px` text, `padding: 0 11px`) inside a `1px solid var(--docs-rule)` left-bordered cell; hidden on `/docs/search` via `.docs-header-search-hidden`.
-- **Content search** (`docs-content-search`): `100%×42px` (`15px` text, `padding: 0 13px`) beneath an Aileron `13px` weight 700 `.docs-search-label`.
-- **Search results** (`.docs-search-results`): framed by `border-top: 1px solid var(--docs-ink-rule)` and `1px solid var(--docs-rule)` row dividers (`16px 0` link padding), stacking an Aileron `17px` weight 700 ink title (`docs-accent` + underlined on hover), `12px` muted context, and `14.5px` ink description (`68ch` max).
+- **Content search** (`docs-content-search`): `100%×42px` (`16px` text, `padding: 0 13px`) beneath an Aileron `13px` weight 600 `.docs-search-label`.
+- **Search results** (`.docs-search-results`): framed by `border-top: 1px solid var(--docs-ink-rule)` and `1px solid var(--docs-rule)` row dividers (`16px 0` link padding), stacking an Aileron `20px` weight 600 ink title (`docs-accent` + underlined on hover), `12px` muted context, and `16px` ink description (`68ch` max).
 
 ### Masthead tabs, directory, and outline rails
 
 - **Masthead tabs** (`.docs-tabs`): Aileron `13.5px` weight 600 (`gap: 26px`, `padding-left: 18px`), `docs-muted` at rest and `docs-ink` on hover or `[aria-current]`, with a `2px` `docs-accent` bottom rule (`bottom: -1px`).
-- **Directory rail** (`.docs-directory`): `11px` weight 700 uppercase headers (`0.06em` tracking, `docs-muted`) above `13.5px/1.38` links (`padding: 4px 10px`, `margin-left: -10px`, `border-left: 1px solid transparent`). `[aria-current]` uses `docs-selected` fill, `docs-selection-ink` text, `border-left-color: var(--docs-accent)`, and weight 600.
+- **Directory rail** (`.docs-directory`): `12px` weight 600 uppercase headers (`0.06em` tracking, `docs-muted`) above `13px/20px` links (`padding: 4px 10px`, `margin-left: -10px`, `border-left: 1px solid transparent`). `[aria-current]` uses `docs-selected` fill, `docs-selection-ink` text, `border-left-color: var(--docs-accent)`, and weight 600.
 - **Page outline & Quick reference** (`.docs-margin`): `12.5px/1.42` links (`gap: 8px`) along a `1px solid var(--docs-rule)` left line (`padding-left: 13px`, nested `h3` at `23px`); `[aria-current="location"]` uses `docs-accent` text, `border-left-color: var(--docs-accent)`, and weight 600. A `1px solid var(--docs-rule)` top border separates "Quick reference" below.
 
 ### Category filter strip, command concordance, and reference matrices
 
 - **Category filter strip** (`.docs-filter-strip`): flex toolbar (`gap: 2px 18px`, `border-top: 1px solid var(--docs-rule)`) with inline `.docs-filter-chip` buttons (`padding: 5px 0 6px`, `margin-bottom: -1px`, `border-bottom: 2px solid transparent`, Aileron `12.5px` weight 600, `docs-muted`) that turn `docs-ink` with a `docs-accent` bottom bar when `aria-pressed="true"`.
-- **Command concordance** (`.docs-command-table`): semantic `100%` table (`13.5px`, `tabular-nums`, `border-top: 1px solid var(--docs-ink-rule)`) with Aileron `11px` weight 700 uppercase headers (`padding: 7px 14px 7px 0`, `border-bottom: 1px solid var(--docs-strong-rule)`). Desktop rows use `7.5px` vertical padding (`170px` Command, `130px` Extension). Command `<code>` tokens sit in a `2px`-rounded stone badge (`padding: 1px 6px`, `background: var(--docs-ground)`, `border: 1px solid var(--docs-rule)`) whose border and ink turn `docs-accent` on hover.
-- **Guide strip** (`.docs-guide-strip`) & **Extension matrix** (`.docs-page-list`): `.docs-guide-strip` is a 3-column grid (`border-top: 1px solid var(--docs-ink-rule)`, `border-bottom: 1px solid var(--docs-rule)`, `1px solid var(--docs-rule)` vertical dividers, `11px 16px` cell padding, Aileron `14px` weight 700 titles, `12.5px` descriptions). `.docs-page-list` is a 2-column grid (`column-gap: 32px`, `border-top: 1px solid var(--docs-ink-rule)`, `12px 0` item padding with `1px solid var(--docs-rule)` bottom borders, Aileron `14.5px` weight 700 titles, `13.5px` descriptions capped at `65ch`).
+- **Command concordance** (`.docs-command-table`): semantic `100%` table (`13px`, `tabular-nums`, `border-top: 1px solid var(--docs-ink-rule)`) with Aileron `12px` weight 600 uppercase headers (`padding: 7px 14px 7px 0`, `border-bottom: 1px solid var(--docs-strong-rule)`). Desktop rows use `7.5px` vertical padding (`170px` Command, `130px` Extension). Command `<code>` tokens sit in a `2px`-rounded stone badge (`padding: 1px 6px`, `background: var(--docs-ground)`, `border: 1px solid var(--docs-rule)`) whose border and ink turn `docs-accent` on hover.
+- **Guide strip** (`.docs-guide-strip`) & **Extension matrix** (`.docs-page-list`): `.docs-guide-strip` is a 3-column grid (`border-top: 1px solid var(--docs-ink-rule)`, `border-bottom: 1px solid var(--docs-rule)`, `1px solid var(--docs-rule)` vertical dividers, `11px 16px` cell padding, Aileron `13px` weight 600 titles, `12px` descriptions). `.docs-page-list` is a 2-column grid (`column-gap: 32px`, `border-top: 1px solid var(--docs-ink-rule)`, `12px 0` item padding with `1px solid var(--docs-rule)` bottom borders, Aileron `16px` weight 600 titles, `13px` descriptions capped at `65ch`).
 
 ## Do's and Don'ts
 

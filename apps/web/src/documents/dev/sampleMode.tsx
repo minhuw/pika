@@ -182,7 +182,7 @@ function SampleCanvas({ session, shell }: ModeProps) {
 		return () => node?.removeEventListener("select", select);
 	});
 
-	const box = "absolute inset-0 px-10 py-8 font-reading text-[14px] leading-[1.65] whitespace-pre-wrap break-words";
+	const box = "absolute inset-0 px-10 py-8 font-reading text-read whitespace-pre-wrap break-words";
 	return (
 		<div className="relative min-h-0 flex-1 overflow-hidden">
 			<div ref={mirror} aria-hidden="true" className={`${box} text-transparent`}>

@@ -313,7 +313,7 @@ describe("A docked conversation", () => {
 		expect(q("[data-turn-head]")).toBeNull();
 		expect(q("[data-worklog-group]")!.dataset.worklogExpanded).toBe("false");
 		expect(q("[data-worklog-step]")).toBeNull();
-		expect(q("[data-run-directive='1']")!.textContent).toContain("#1");
+		expect(q("[data-run-directive='1']")!.textContent).not.toContain("#1");
 	});
 
 	it("renders document_output, document_links, document_picture, and document_script with friendly verbs and DocumentChip instead of raw doc IDs", () => {

@@ -212,9 +212,9 @@ function BotBranch({
 						dim={32}
 					/>
 					<span className="min-w-0 flex-1">
-						<span className="block truncate text-ui leading-[18px] font-medium text-ink">{name}</span>
+						<span className="block truncate text-ui font-medium text-ink">{name}</span>
 						{line && (
-							<span className={cn("block truncate text-meta leading-4 tnum", line.tone)} data-bot-line="">
+							<span className={cn("block truncate text-meta tnum", line.tone)} data-bot-line="">
 								{line.text}
 							</span>
 						)}

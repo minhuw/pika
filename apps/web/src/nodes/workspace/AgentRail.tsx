@@ -1992,7 +1992,7 @@ function PinnedNeedsYou(props: ViewProps) {
 									telemetrySource={props.telemetrySource}
 								/>
 								<span
-									className="line-clamp-2 min-w-0 flex-1 text-ui leading-[18px] font-medium text-ink [overflow-wrap:anywhere]"
+									className="line-clamp-2 min-w-0 flex-1 text-ui font-medium text-ink [overflow-wrap:anywhere]"
 									data-agent-label=""
 								>
 									{label}
@@ -3478,7 +3478,7 @@ function AgentRow({
 				<span
 					className={cn(
 						"min-w-0 flex-1 text-ui",
-						quiet ? "truncate text-muted" : "line-clamp-2 leading-[18px] text-ink [overflow-wrap:anywhere]",
+						quiet ? "truncate text-muted" : "line-clamp-2 text-ink [overflow-wrap:anywhere]",
 						!quiet && (current || unread ? "font-medium" : "font-normal"),
 					)}
 					data-agent-label=""

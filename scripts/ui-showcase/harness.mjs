@@ -178,7 +178,11 @@ function findChrome() {
 
 export async function launchBrowser(playwright) {
 	const executablePath = findChrome();
-	const options = { headless: true, args: ["--force-color-profile=srgb", "--font-render-hinting=none"] };
+	const options = {
+		headless: true,
+		args: ["--force-color-profile=srgb", "--font-render-hinting=none"],
+		ignoreDefaultArgs: ["--hide-scrollbars"],
+	};
 	if (executablePath) {
 		try {
 			return await playwright.chromium.launch({ ...options, executablePath });

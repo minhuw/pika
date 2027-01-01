@@ -102,7 +102,7 @@ export function Ladder({ record }: { record: TraceLlmRecord }) {
 			{open && (
 				<div id={diagramId} className="flex flex-wrap items-start gap-x-6 gap-y-2 pt-0.5">
 					<svg width={WIDTH} height={height} viewBox={`0 0 ${WIDTH} ${height}`} role="img" aria-label={label} className="shrink-0 text-ink">
-						<g className="tnum" fontSize="11" textAnchor="middle">
+						<g className="tnum" fontSize="12" textAnchor="middle">
 							<text x={PI_X} y={12} fill="currentColor" fontWeight={600}>
 								pi
 							</text>
@@ -136,7 +136,7 @@ export function Ladder({ record }: { record: TraceLlmRecord }) {
 						<text
 							x={PI_X - 17}
 							y={(arrows[0].y + first.y + SLANT) / 2 + 3.5}
-							fontSize="10"
+							fontSize="12"
 							fontWeight={600}
 							textAnchor="end"
 							fill="currentColor"
@@ -156,13 +156,13 @@ export function Ladder({ record }: { record: TraceLlmRecord }) {
 										strokeWidth={arrow.name === "first token" ? 1.5 : 1}
 									/>
 									<Head x={x1} y={arrow.y + SLANT} left={arrow.up} />
-									<text x={PROVIDER_X + 10} y={arrow.y + SLANT / 2 + 3.5} fontSize="10.5" fill="var(--color-muted)">
+									<text x={PROVIDER_X + 10} y={arrow.y + SLANT / 2 + 3.5} fontSize="12" fill="var(--color-muted)">
 										{arrow.name}
 									</text>
 									<text
 										x={WIDTH - 2}
 										y={arrow.y + SLANT / 2 + 3.5}
-										fontSize="10.5"
+										fontSize="12"
 										textAnchor="end"
 										fill="currentColor"
 										fontWeight={arrow.name === "first token" ? 600 : 400}

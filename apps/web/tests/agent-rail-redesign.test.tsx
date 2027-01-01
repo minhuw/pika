@@ -154,7 +154,7 @@ describe("the redesigned agent rail", () => {
 		const face = row.querySelector<HTMLElement>("[data-agent-face]")!;
 		expect([face.getAttribute("data-size"), face.className.includes("agent-face")]).toEqual(["24", true]);
 		const title = row.querySelector<HTMLElement>("[data-agent-label]")!;
-		expect(title.className.split(" ")).toEqual(expect.arrayContaining(["text-ui", "line-clamp-2", "leading-[18px]", "[overflow-wrap:anywhere]"]));
+		expect(title.className.split(" ")).toEqual(expect.arrayContaining(["text-ui", "line-clamp-2", "[overflow-wrap:anywhere]"]));
 		expect(row.querySelector("[data-agent-row-meta]")).toBeNull();
 		expect(row.querySelector("[data-agent-model]")).toBeNull();
 		expect(row.querySelector("[data-agent-diff-stat]")).toBeNull();

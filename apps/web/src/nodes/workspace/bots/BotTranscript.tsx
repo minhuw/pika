@@ -6,6 +6,7 @@ import { Wrench } from "lucide-react";
 import { type ReactNode, useEffect, useLayoutEffect, useMemo, useRef } from "react";
 import { uiIcon } from "../../../components/icons";
 import { Markdown } from "../../../components/Markdown";
+import { QuestionSlip } from "../../../components/QuestionSlip";
 import { Disclosure } from "../../../components/ui/section";
 import { type CloudMessageEntry, normalizeCloudMessageEntry } from "../../../lib/cloud";
 import { formatDuration } from "../../../lib/format";
@@ -218,11 +219,7 @@ export function buildTranscript(entries: readonly CloudMessageEntry[]): Transcri
 // ---------------------------------------------------------------------------
 
 function OwnerBubble({ text, ...attrs }: { text: string; "data-bot-chat-entry-id"?: number; "data-bot-chat-optimistic"?: string }) {
-	return (
-		<div className="flex justify-end" data-bot-chat-message="user" {...attrs}>
-			<div className="max-w-[82%] rounded-md bg-soft px-3.5 py-2 text-read whitespace-pre-wrap break-words text-ink">{text}</div>
-		</div>
-	);
+	return <QuestionSlip text={text} attrs={{ "data-bot-chat-message": "user", ...attrs }} />;
 }
 
 function ToolDetail({ name, input, output }: { name: string; input?: string | undefined; output?: string | undefined }) {
@@ -246,6 +243,7 @@ function WorkedRow({ item }: { item: WorkedItem }) {
 	return (
 		<Disclosure
 			className="-mb-2.5"
+			chevronAfter
 			triggerClassName="h-7 text-ui text-muted"
 			triggerAttrs={{ "data-bot-worked": "" }}
 			panelClassName="mt-0 mb-2.5"
@@ -373,7 +371,7 @@ export function BotTranscript({
 	}, [tailSignal, streamingText, loaded, onContentMutate]);
 
 	return (
-		<div className="relative flex min-h-0 flex-1 flex-col">
+		<div className="@container relative flex min-h-0 flex-1 flex-col">
 			<div ref={scrollerRef} className="min-h-0 flex-1 overflow-y-auto scroll-stable px-5 pt-5 pb-10" data-bot-chat-transcript="">
 				<div ref={columnRef} className="mx-auto flex w-full max-w-chat flex-col gap-5">
 					{loading && entries.length === 0 && !pendingText && (
@@ -404,7 +402,7 @@ export function BotTranscript({
 					{children}
 				</div>
 			</div>
-			<JumpToBottomChip visible={loaded && isDetached} hasUnread={hasUnread} onClick={() => scrollToBottom()} />
+			<JumpToBottomChip visible={loaded && isDetached} hasUnread={hasUnread} onClick={() => scrollToBottom()} beside />
 		</div>
 	);
 }

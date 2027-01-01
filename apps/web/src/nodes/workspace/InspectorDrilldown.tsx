@@ -305,7 +305,7 @@ export function InspectorRoomDrilldown({
 										{senderName(parent.from)}: {plainLine(parent.text)}
 									</div>
 								)}
-								<div className="font-reading text-ui leading-[1.5] text-ink">
+								<div className="font-reading text-ui text-ink">
 									<MessageText text={msg.text} />
 								</div>
 								{msg.notified && msg.notified.length > 0 && <div className="text-meta text-muted">Notified {names(msg.notified)}</div>}
@@ -437,7 +437,7 @@ function MemoryNoteDrillCard({
 				className="flex w-full flex-col items-stretch gap-1 rounded-sm px-2 py-2 text-left transition-colors duration-[120ms] hover:bg-hover max-sm:min-h-11"
 			>
 				<div className="flex items-start justify-between gap-2">
-					<span className="font-reading text-ui leading-[1.35] font-medium text-ink">{note.title}</span>
+					<span className="font-reading text-ui font-medium text-ink">{note.title}</span>
 					{note.sessionAction === "saved" ? (
 						<span className="shrink-0 rounded-xs bg-green-soft px-1.5 py-px font-sans text-meta font-medium text-green">saved</span>
 					) : note.sessionAction === "read" ? (
@@ -446,7 +446,7 @@ function MemoryNoteDrillCard({
 						<span className="shrink-0 rounded-xs bg-yellow-soft px-1.5 py-px font-sans text-meta font-medium text-yellow">archival</span>
 					) : null}
 				</div>
-				{note.hook && <p className={cn("text-meta leading-[1.4] text-muted", !expanded && "truncate")}>{note.hook}</p>}
+				{note.hook && <p className={cn("text-meta text-muted", !expanded && "truncate")}>{note.hook}</p>}
 				<div className="flex items-center justify-between gap-2 font-sans text-meta text-muted tnum">
 					<span className="inline-flex min-w-0 items-center gap-1.5">
 						<span className="truncate">{scopeTag}</span>
@@ -459,7 +459,7 @@ function MemoryNoteDrillCard({
 			{expanded && (
 				<div className="px-2 pt-1 pb-2 select-text">
 					{note.body ? (
-						<div className="max-h-48 overflow-y-auto font-reading text-meta leading-[1.55] text-ink">
+						<div className="max-h-48 overflow-y-auto font-reading text-meta text-ink">
 							<Markdown text={note.body} />
 						</div>
 					) : (
@@ -1106,7 +1106,7 @@ export function InspectorProcessDrilldown({
 							) : logs?.text ? (
 								<pre
 									data-inspector-process-logs=""
-									className="max-h-64 overflow-auto font-mono text-meta leading-[1.5] break-words whitespace-pre-wrap text-ink"
+									className="max-h-64 overflow-auto font-mono text-meta break-words whitespace-pre-wrap text-ink"
 								>
 									{sanitize(logs.text)}
 								</pre>

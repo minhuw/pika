@@ -204,7 +204,7 @@ function BashStageLine({
 	const isPiped = Boolean(stage.pipeFrom);
 	return (
 		<div
-			className={cn("flex flex-wrap items-baseline gap-x-1.5 gap-y-1 leading-[1.5]", isPiped && "pl-3.5")}
+			className={cn("flex flex-wrap items-baseline gap-x-1.5 gap-y-1 leading-5", isPiped && "pl-3.5")}
 			data-bash-stage={stage.binary}
 			data-bash-piped={isPiped ? "true" : "false"}
 		>

@@ -474,8 +474,8 @@ function canvas(over: Partial<BotsCanvasProps> = {}) {
 describe("the canvas", () => {
 	const width = (value: number) => vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockReturnValue(value);
 
-	it("docks Bot Home from 1032 px, and below opens it in a sheet that is no choice for the dock", async () => {
-		width(1032);
+	it("docks Bot Home from 1112 px, and below opens it in a sheet that is no choice for the dock", async () => {
+		width(1112);
 		const onBotHomeOpenChange = vi.fn();
 		canvas({ botHomeOpen: true, onBotHomeOpenChange });
 		const toggle = () => q("[data-bot-home-toggle]")!;
@@ -485,7 +485,7 @@ describe("the canvas", () => {
 		expect(onBotHomeOpenChange).toHaveBeenCalledWith(false);
 
 		cleanup();
-		width(1031);
+		width(1111);
 		onBotHomeOpenChange.mockClear();
 		canvas({ botHomeOpen: true, onBotHomeOpenChange });
 		expect(q("[data-bot-home]")).toBeNull();

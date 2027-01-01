@@ -14,7 +14,7 @@ export const ICON = { size: 16, strokeWidth: 1.5, absoluteStrokeWidth: true, "ar
 export function Sheet({ title, className, children }: { title: string; className?: string; children: ReactNode }) {
 	return (
 		<DialogContent className={cn("flex max-h-[calc(100dvh-48px)] flex-col gap-4 rounded-md p-6 text-ui", className)}>
-			<DialogTitle className="text-[15px] leading-6 tracking-normal">{title}</DialogTitle>
+			<DialogTitle className="text-section tracking-normal">{title}</DialogTitle>
 			{children}
 		</DialogContent>
 	);

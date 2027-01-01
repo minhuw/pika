@@ -235,6 +235,8 @@ export interface DisclosureProps {
 	onOpenChange?: (open: boolean) => void;
 	/** `inline` for compact disclosures inside transcripts/drawers; `row` for full-width settings disclosures. */
 	variant?: "inline" | "row";
+	/** Place the chevron after the label instead of before it (e.g. a Worked row). */
+	chevronAfter?: boolean;
 	iconSize?: UiIconSize;
 	className?: string;
 	labelClassName?: string;
@@ -255,6 +257,7 @@ export function Disclosure({
 	open: controlledOpen,
 	onOpenChange,
 	variant = "inline",
+	chevronAfter = false,
 	iconSize = 14,
 	className,
 	labelClassName,
@@ -319,14 +322,25 @@ export function Disclosure({
 					triggerClassName,
 				)}
 			>
-				<ChevronRight
-					size={iconSize}
-					strokeWidth={UI_ICON_STROKE}
-					absoluteStrokeWidth
-					aria-hidden="true"
-					className={cn("shrink-0 text-muted transition-transform duration-150", open && "rotate-90")}
-				/>
+				{!chevronAfter && (
+					<ChevronRight
+						size={iconSize}
+						strokeWidth={UI_ICON_STROKE}
+						absoluteStrokeWidth
+						aria-hidden="true"
+						className={cn("shrink-0 text-muted transition-transform duration-150", open && "rotate-90")}
+					/>
+				)}
 				<span className="min-w-0 truncate">{heading}</span>
+				{chevronAfter && (
+					<ChevronRight
+						size={iconSize}
+						strokeWidth={UI_ICON_STROKE}
+						absoluteStrokeWidth
+						aria-hidden="true"
+						className={cn("shrink-0 text-muted transition-transform duration-150", open && "rotate-90")}
+					/>
+				)}
 			</CollapsibleTrigger>
 			<CollapsiblePanel className={cn("mt-1 pl-[18px]", panelClassName)} {...panelAttrs}>
 				{children}

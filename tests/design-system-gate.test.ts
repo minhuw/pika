@@ -61,12 +61,15 @@ const webSrc = path.join(repoRoot, "apps", "web", "src");
 const baselinePath = path.join(repoRoot, "tests", "design-scale-baseline.json");
 
 /**
- * The closed scales of `styles.css` and `icons.tsx`. Text 12, 13, 15, 18, 24 px; icons 14 and 16 px; controls 24, 28,
- * and 44 px; radii 0, 4, 6, and 12 px or a circle; no letter spacing. Heights of other things (avatars, panels) are free,
- * so only the usual heights of controls beside the scale are counted.
+ * The closed scales of `styles.css` and `icons.tsx`. Text 12, 13, 16, 20, 24 px on line heights 20, 22, 26, 28, 32 px and
+ * weights 400, 500, 600; icons 14 and 16 px; controls 24, 28, and 44 px; radii 0, 4, 6, and 12 px or a circle; no letter
+ * spacing. Heights of other things (avatars, panels) are free, so only the usual heights of controls beside the scale are counted.
  */
 const SCALE_RULES = {
-	text: /\btext-(?:\[(?!(?:12|13|15|18|24)px\])[\d.]+(?:px|r?em)\]|(?:xs|sm|base|lg|xl|[2-9]xl)\b)|\bfont-size:\s*(?!(?:12|13|15|18|24)px)[\d.]+px/g,
+	text: /\btext-(?:\[(?!(?:12|13|16|20|24)px\])[\d.]+(?:px|r?em)\]|(?:xs|sm|base|lg|xl|[2-9]xl)\b)|\bfont-size:\s*(?!(?:12|13|16|20|24)px)[\d.]+px/g,
+	lineHeight: /(?<![\w-])line-height:\s*(?!(?:var\(|(?:20|22|26|28|32)px\b|1(?![.\d])|normal\b|inherit\b))[\d.]+(?:px)?|\bleading-(?!none\b|5\b|\[(?:20|22|26|28|32)px\]|var\(--text-[\w-]+\))[\w.\[\]()-]+/g,
+	weight: /(?<![\w-])font-weight:\s*(?!(?:(?:400|500|600)\b|\d+\s+\d+\b|var\(|inherit\b|normal\b))[\w.]+|\bfont-(?:thin|extralight|light|bold|extrabold|black)\b/g,
+	fontSize: /\bfontSize=(?:"(?!(?:12|13|16|20|24))[\d.]+"|\{(?!(?:12|13|16|20|24)\})[\d.]+\})/g,
 	icon: /(?<=<[A-Z][\w.]*\b[^<>]{0,200}?)\bsize=\{(?!(?:14|16)\})[\d.]+\}/g,
 	height: /\b(?:min-)?h-(?:8|9|10|\[(?:22|26|30|32|34|36|38|40)px\])(?![\w.[-])/g,
 	radius:
@@ -440,7 +443,7 @@ describe("Pika Design System ratchet gate (`docs/specs/DESIGN_SYSTEM.md`)", { ti
 
 		expect(
 			violations,
-			`Off-scale micro font sizes violate the integer type scale (12 / 13 / 15 / 18 / 24px):\n${violations
+			`Off-scale micro font sizes violate the integer type scale (12 / 13 / 16 / 20 / 24px):\n${violations
 				.map((v) => `  ${v.file}:${v.line} -> ${v.token}`)
 				.join("\n")}`,
 		).toEqual([]);
@@ -667,15 +670,17 @@ describe("Pika Design System ratchet gate (`docs/specs/DESIGN_SYSTEM.md`)", { ti
 		expect('text-amber accent-blue checked ? "border-blue bg-page" : "" text-yellow accent-accent'.match(COLOUR_RE)).toHaveLength(3);
 		expect(
 			countOffScale(
-				'<Check size={13} /> <Mark author={a} size={14} /> className="text-[11px] text-[13px] text-[18px] text-[20px] text-sm text-ink h-8 h-7 h-[26px] h-[320px] rounded-[6px] rounded-[8px] rounded-full tracking-[-0.01em]"',
+				'<Check size={13} /> <Mark author={a} size={14} /> className="text-[11px] text-[13px] text-[18px] text-[20px] text-sm leading-[18px] font-bold text-ink h-8 h-7 h-[26px] h-[320px] rounded-[6px] rounded-[8px] rounded-full tracking-[-0.01em]" /> <text fontSize="11" fontSize={10} fontSize="12" fontSize={16} />',
 			),
-		).toEqual({ text: 3, icon: 1, height: 2, radius: 1, tracking: 1 });
+		).toEqual({ text: 3, lineHeight: 1, weight: 1, fontSize: 2, icon: 1, height: 2, radius: 1, tracking: 1 });
 		expect(
 			countOffScale(
-				"a { font-size: 12.5px; border-radius: 10px; letter-spacing: -0.006em; } b { font-size: 24px; border-radius: 9999px; letter-spacing: 0; }",
+				"a { font-size: 12.5px; line-height: 24px; font-weight: 700; border-radius: 10px; letter-spacing: -0.006em; } b { font-size: 24px; line-height: 26px; font-weight: 600; border-radius: 9999px; letter-spacing: 0; } c { font-weight: bold; }",
 			),
 		).toEqual({
 			text: 1,
+			lineHeight: 1,
+			weight: 2,
 			radius: 1,
 			tracking: 1,
 		});

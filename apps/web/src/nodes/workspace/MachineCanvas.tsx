@@ -435,7 +435,7 @@ export function MachineCanvas({
 
 					{/* Resource Usage Strip */}
 					<section aria-label="Resource usage" data-machine-resources="">
-						<div className="grid grid-cols-1 divide-y divide-line overflow-hidden rounded-sm border border-line bg-raised sm:grid-cols-2 sm:divide-y-0 lg:grid-cols-4 lg:divide-x">
+						<div className="grid grid-cols-1 divide-y divide-line overflow-hidden rounded-sm border border-line bg-raised sm:grid-cols-2 sm:divide-y-0 lg:grid-cols-[1fr_1.25fr_1fr_1fr] lg:divide-x">
 							{/* Memory */}
 							<div
 								className="flex flex-col justify-between gap-2 px-4 py-3.5 sm:border-b sm:border-line lg:border-b-0"
@@ -449,7 +449,7 @@ export function MachineCanvas({
 									{hostMemRatio !== undefined && <span className="font-mono text-subtle tnum">{Math.round(hostMemRatio * 100)}%</span>}
 								</div>
 								<div
-									className="truncate font-mono text-kpi font-semibold text-ink tabular-nums"
+									className="truncate font-mono text-heading font-semibold text-ink tabular-nums"
 									{...(hasHostMem ? tip(`${formatBytes(hostUsedMem)} / ${formatBytes(diagnostics!.hostTotalMemBytes)}`) : {})}
 								>
 									{hasHostMem
@@ -485,7 +485,7 @@ export function MachineCanvas({
 									</span>
 									{diagnostics?.cpuCount !== undefined && <span className="font-mono text-subtle tnum">{diagnostics.cpuCount} cores</span>}
 								</div>
-								<div className="font-mono text-kpi font-semibold text-ink tabular-nums">
+								<div className="font-mono text-heading font-semibold text-ink tabular-nums whitespace-nowrap">
 									{diagnostics?.loadAvg
 										? diagnostics.loadAvg.map((v) => v.toFixed(2)).join(" · ")
 										: diagnostics
@@ -519,7 +519,7 @@ export function MachineCanvas({
 										</span>
 									)}
 								</div>
-								<div className="font-mono text-kpi font-semibold text-ink tabular-nums">
+								<div className="font-mono text-heading font-semibold text-ink tabular-nums">
 									{primaryDisk ? `${formatBytes(primaryDisk.freeBytes)} free` : loading ? "Loading…" : "—"}
 								</div>
 								{primaryDiskUsedRatio !== undefined && (
@@ -547,7 +547,7 @@ export function MachineCanvas({
 									</span>
 									<span className="font-mono text-subtle">{diagnostics?.iceCandidateType ?? "Plane 1"}</span>
 								</div>
-								<div className="font-mono text-kpi font-semibold text-ink tabular-nums">
+								<div className="font-mono text-heading font-semibold text-ink tabular-nums">
 									{diagnostics?.rttMs !== undefined ? `${diagnostics.rttMs} ms` : online ? "Connected" : NODE_STATE_LABELS[state]}
 								</div>
 								<div className="truncate text-meta text-subtle tnum">

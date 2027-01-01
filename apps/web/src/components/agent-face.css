@@ -58,6 +58,7 @@
 }
 .agent-face-letter {
 	font-size: 12px;
+	/* One-line avatar letter. */
 	line-height: 1;
 	font-weight: 500;
 }

@@ -77,8 +77,8 @@ export type { BotChatSpawnInput } from "./bots/BotChatTab";
 export { NewBotDialog } from "./bots/NewBotDialog";
 export type { BotDetailData, BotViewRecord, WebhookDeliveriesMap } from "./bots/types";
 
-/** The chat column of 680 px, 20 px on each side of it, and Bot Home of 312 px. */
-export const BOT_HOME_DOCK_MIN_WIDTH = 1032;
+/** The chat column of 760 px, 20 px on each side of it, and Bot Home of 312 px. */
+export const BOT_HOME_DOCK_MIN_WIDTH = 1112;
 
 const NO_CONVERSATIONS: readonly BotConversationSummary[] = [];
 const NO_BOTS: readonly string[] = [];

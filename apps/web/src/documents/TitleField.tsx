@@ -346,7 +346,7 @@ export function TitleField(props: TitleFieldProps) {
 				<span
 					id={problem}
 					role="alert"
-					className={cn("min-w-0 text-meta text-red", below ? "break-words" : "truncate leading-4 sm:leading-normal")}
+					className={cn("min-w-0 text-meta text-red", below ? "break-words" : "truncate")}
 					title={`Not saved: ${reason}.`}
 					data-name-refused=""
 				>

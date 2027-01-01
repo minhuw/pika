@@ -36,6 +36,7 @@ import {
 import { uiIcon } from "../components/icons";
 import { KubaiConversationHero } from "../components/KubaiIcons";
 import { Markdown } from "../components/Markdown";
+import { QuestionSlip } from "../components/QuestionSlip";
 import { StreamingMarkdown } from "../components/StreamingMarkdown";
 import { Badge, Callout, ConfirmDialog, cn } from "../components/ui";
 import { Button, IconButton } from "../components/ui/button";
@@ -274,33 +275,33 @@ function CloudTranscriptEntry({ entry }: { entry: CloudMessageEntry }) {
 		const texts = blocks.filter((b) => b.kind === "text" && b.text).map((b) => b.text!);
 		const parsed = parseSurfaceContextPrefix(texts.join("\n"));
 		const images = blocks.filter((b) => b.kind === "image");
-		return (
-			<div className="flex justify-end" data-cloud-message-role="user" data-cloud-entry-id={entry.id}>
-				<div className="max-w-[82%] rounded-md border border-line bg-soft px-3.5 py-2.5 text-read text-ink">
-					{images.length > 0 && (
-						<div className="mb-2 flex flex-wrap gap-2">
-							{images.map((img, idx) => {
-								const classified = classifyImageContent({
-									...(img.src ? { src: img.src } : {}),
-									...(img.data ? { data: img.data } : {}),
-									...(img.mimeType ? { mimeType: img.mimeType } : {}),
-								});
-								if (classified.kind !== "allowed") return null;
-								return (
-									<img
-										key={idx}
-										src={classified.src}
-										alt="User attachment"
-										className="max-h-[180px] max-w-[240px] rounded-sm border border-line object-contain"
-									/>
-								);
-							})}
-						</div>
-					)}
-					<MessageContextChips chips={parsed.chips} className={parsed.text ? "mb-1.5" : undefined} />
-					{parsed.text && <div className="whitespace-pre-wrap break-words">{parsed.text}</div>}
-				</div>
+		const media = images.length > 0 && (
+			<div className={cn("flex flex-wrap gap-2", (parsed.text || parsed.chips.length > 0) && "mt-2")}>
+				{images.map((img, idx) => {
+					const classified = classifyImageContent({
+						...(img.src ? { src: img.src } : {}),
+						...(img.data ? { data: img.data } : {}),
+						...(img.mimeType ? { mimeType: img.mimeType } : {}),
+					});
+					if (classified.kind !== "allowed") return null;
+					return (
+						<img
+							key={idx}
+							src={classified.src}
+							alt="User attachment"
+							className="max-h-[180px] max-w-[240px] rounded-sm border border-line object-contain"
+						/>
+					);
+				})}
 			</div>
+		);
+		return (
+			<QuestionSlip
+				text={parsed.text}
+				chips={parsed.chips.length > 0 ? <MessageContextChips chips={parsed.chips} /> : undefined}
+				media={media}
+				attrs={{ "data-cloud-message-role": "user", "data-cloud-entry-id": entry.id }}
+			/>
 		);
 	}
 
@@ -1128,7 +1129,7 @@ export function CloudConversationCanvas({
 
 	return (
 		<section
-			className="flex min-h-0 min-w-0 flex-1 flex-col bg-page text-ink"
+			className="@container flex min-h-0 min-w-0 flex-1 flex-col bg-page text-ink"
 			aria-label="Cloud Conversation"
 			data-cloud-conversation-canvas=""
 			data-cloud-conversation-id={detail?.id ?? "draft"}
@@ -1414,7 +1415,7 @@ export function CloudConversationCanvas({
 			)}
 
 			{/* Transcript / empty draft canvas */}
-			<div className="relative flex min-h-0 flex-1 flex-col">
+			<div className="@container relative flex min-h-0 flex-1 flex-col">
 			<div ref={scrollRef} className="min-h-0 flex-1 overflow-y-auto px-5 pt-5 pb-10" data-cloud-transcript="">
 				<div ref={contentRef} className="mx-auto flex w-full max-w-chat flex-col gap-4">
 					{isDraft ? (
@@ -1547,7 +1548,7 @@ export function CloudConversationCanvas({
 					)}
 				</div>
 			</div>
-			<JumpToBottomChip visible={cloudLoaded && isDetached} hasUnread={hasUnread} onClick={() => scrollToBottom()} />
+			<JumpToBottomChip visible={cloudLoaded && isDetached} hasUnread={hasUnread} onClick={() => scrollToBottom()} beside />
 			</div>
 
 			{/* Bottom Composer dock (Graphite Flat Compact `.surface-composer`) */}

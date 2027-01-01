@@ -5,6 +5,7 @@ import { describe, expect, it } from "vitest";
 import { AssistantMessageSurface } from "../src/nodes/workspace/AgentThreadView";
 
 const css = readFileSync("src/styles.css", "utf8");
+const documentCss = readFileSync("src/documents/modes/text/text.css", "utf8");
 
 /** The body of the first rule with this selector, its tokens replaced by their values. */
 function rule(selector: string): Record<string, string> {
@@ -27,12 +28,33 @@ const scale = (selector: string) => {
 describe("the two sizes of Markdown", () => {
 	it("sets the headings and the code of 15 px and of 13 px text on the closed scale", () => {
 		expect(scale(".text-read .prose-pika,\n\t.prose-pika.text-read")).toEqual([
-			"24px 32px 28px",
-			"18px 26px 24px",
-			"15px 26px 16px",
+			"24px 32px 36px",
+			"20px 28px 34px",
+			"16px 26px 28px",
 			"13px",
 		]);
-		expect(scale(".prose-pika")).toEqual(["18px 26px 24px", "15px 24px 20px", "13px 22px 12px", "12px"]);
+		expect(scale(".prose-pika")).toEqual(["20px 28px 22px", "16px 26px 20px", "13px 22px 16px", "12px"]);
+	});
+
+	it("keeps the spacing order and the compact chip pill", () => {
+		expect(rule(".prose-pika > * + *")["margin-top"]).toBe("14px");
+		expect(rule(".prose-pika li + li")["margin-top"]).toBe("8px");
+		expect(rule(".prose-pika :is(ul, ol) :is(ul, ol) > li + li")["margin-top"]).toBe("4px");
+		expect(rule(".prose-pika [data-markdown-table]")["margin-top"]).toBe("14px");
+		expect(rule(".prose-pika [data-markdown-table]")["margin-bottom"]).toBe("14px");
+		const chip = rule(".code-chip");
+		expect(chip["padding"]).toBe("0");
+		expect(chip["margin"]).toBe("0");
+	});
+
+	it("keeps document prose on the conversation reading scale", () => {
+		expect(css).toContain("--text-read: 16px;");
+		expect(css).toContain("--text-read--line-height: 26px;");
+		expect(css).not.toContain("--text-document");
+		expect(css).not.toContain("--text-subhead");
+		expect(css).not.toContain("--text-kpi");
+		expect(documentCss).toContain("font-size: var(--text-read);");
+		expect(documentCss).toContain("line-height: var(--text-read--line-height);");
 	});
 
 	it.each([true, false])("chooses 15 px in a conversation and 13 px in a docked one, streaming: %s", (streaming) => {

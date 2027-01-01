@@ -34,7 +34,7 @@
 	background: var(--docs-ground);
 	color: var(--docs-ink);
 	font:
-		400 15px / 1.7333 "Docs Public Sans",
+		400 16px / 1.625 "Docs Public Sans",
 		"Aileron",
 		sans-serif;
 	min-height: 100dvh;
@@ -146,20 +146,20 @@
 .docs-app h1 {
 	font-size: 24px;
 	line-height: 32px;
-	font-weight: 700;
+	font-weight: 600;
 	margin: 0;
 }
 
 .docs-app h2 {
-	font-size: 18px;
-	line-height: 1.35;
-	font-weight: 700;
+	font-size: 20px;
+	line-height: 28px;
+	font-weight: 600;
 	margin: 0 0 8px;
 }
 
 .docs-app h3 {
-	font-size: 15px;
-	line-height: 1.4;
+	font-size: 16px;
+	line-height: 22px;
 	font-weight: 600;
 	margin: 24px 0 8px;
 }
@@ -167,8 +167,8 @@
 .docs-app h4,
 .docs-app h5,
 .docs-app h6 {
-	font-size: 15px;
-	line-height: 1.45;
+	font-size: 16px;
+	line-height: 22px;
 	font-weight: 600;
 	margin: 20px 0 6px;
 }
@@ -200,7 +200,7 @@
 
 .docs-app .docs-intro {
 	color: var(--docs-muted);
-	font-size: 15px;
+	font-size: 16px;
 	margin: 0;
 }
 
@@ -273,8 +273,8 @@
 	align-items: center;
 	gap: 4px;
 	color: var(--docs-ink);
-	font-size: 15px;
-	font-weight: 700;
+	font-size: 16px;
+	font-weight: 600;
 	white-space: nowrap;
 }
 
@@ -398,7 +398,7 @@
 	overflow-y: auto;
 	padding: 20px 18px 28px 24px;
 	font-size: 13px;
-	line-height: 1.38;
+	line-height: 20px;
 	overscroll-behavior: contain;
 	background: var(--docs-ground);
 }
@@ -417,7 +417,7 @@
 
 .docs-app .docs-directory h2 {
 	font-size: 12px;
-	font-weight: 700;
+	font-weight: 600;
 	text-transform: uppercase;
 	color: var(--docs-muted);
 	margin: 0 0 6px;
@@ -471,7 +471,7 @@
 	font-size: 12px;
 	text-transform: uppercase;
 	color: var(--docs-muted);
-	font-weight: 700;
+	font-weight: 600;
 	margin: 0 0 10px;
 }
 
@@ -485,7 +485,7 @@
 
 .docs-app .docs-contents-links a {
 	color: var(--docs-muted);
-	line-height: 1.42;
+	line-height: 20px;
 	margin-left: -14px;
 	padding-left: 13px;
 	border-left: 1px solid transparent;
@@ -606,7 +606,7 @@
 .docs-app th {
 	font-family: "Aileron", "Docs Public Sans", sans-serif;
 	font-size: 12px;
-	font-weight: 700;
+	font-weight: 600;
 	text-transform: uppercase;
 	color: var(--docs-muted);
 	padding: 7px 14px 7px 0;
@@ -618,7 +618,7 @@
 	padding: 8.5px 14px 8.5px 0;
 	border-bottom: 1px solid var(--docs-rule);
 	vertical-align: top;
-	line-height: 1.45;
+	line-height: 22px;
 }
 
 .docs-app th:last-child,
@@ -914,7 +914,7 @@
 .docs-guide-item a {
 	font-family: "Aileron", "Docs Public Sans", sans-serif;
 	font-size: 13px;
-	font-weight: 700;
+	font-weight: 600;
 	color: var(--docs-ink);
 }
 
@@ -924,7 +924,7 @@
 
 .docs-guide-item p {
 	font-size: 12px;
-	line-height: 1.42;
+	line-height: 20px;
 	color: var(--docs-muted);
 	margin: 3px 0 0;
 }
@@ -952,8 +952,8 @@
 
 .docs-page-list li > a {
 	font-family: "Aileron", "Docs Public Sans", sans-serif;
-	font-size: 15px;
-	font-weight: 700;
+	font-size: 16px;
+	font-weight: 600;
 	color: var(--docs-ink);
 }
 
@@ -965,7 +965,7 @@
 	color: var(--docs-muted);
 	margin: 3px 0 0;
 	font-size: 13px;
-	line-height: 1.45;
+	line-height: 22px;
 }
 
 /* Canonical Markdown prose spans the full reading column */
@@ -1127,7 +1127,7 @@
 	display: block;
 	font-family: "Aileron", "Docs Public Sans", sans-serif;
 	font-size: 13px;
-	font-weight: 700;
+	font-weight: 600;
 	margin-bottom: 8px;
 }
 
@@ -1138,7 +1138,7 @@
 	border-radius: 4px;
 	background: var(--docs-input);
 	padding: 0 13px;
-	font-size: 15px;
+	font-size: 16px;
 }
 
 .docs-app .docs-search-count {
@@ -1174,8 +1174,8 @@
 
 .docs-result-title {
 	font-family: "Aileron", "Docs Public Sans", sans-serif;
-	font-size: 18px;
-	font-weight: 700;
+	font-size: 20px;
+	font-weight: 600;
 	color: var(--docs-ink);
 }
 
@@ -1189,7 +1189,7 @@
 .docs-result-description {
 	display: block;
 	color: var(--docs-ink);
-	font-size: 15px;
+	font-size: 16px;
 }
 
 .docs-browse-links {
@@ -1297,7 +1297,7 @@
 		margin-right: auto;
 	}
 	.docs-app .docs-wordmark {
-		font-size: 15px;
+		font-size: 16px;
 	}
 	.docs-tabs {
 		order: 5;

@@ -22,8 +22,9 @@ import { CodeDiffViewer } from "../../components/CodeDiffViewer";
 import { Icon, uiIcon } from "../../components/icons";
 import { KeycapGroup } from "../../components/Keycap";
 import { Markdown, MarkdownFileResolverContext } from "../../components/Markdown";
+import { QuestionSlip } from "../../components/QuestionSlip";
 import { StreamingMarkdown } from "../../components/StreamingMarkdown";
-import { Badge, Button, Callout, Checkbox, cn, IconButton, Input, Pressable, Textarea } from "../../components/ui";
+import { Badge, Button, Callout, Checkbox, cn, IconButton, Input, Textarea } from "../../components/ui";
 import {
 	DropdownMenu,
 	DropdownMenuContent,
@@ -1065,7 +1066,6 @@ export const UserPromptBubble = memo(function UserPromptBubble({
 	onFork,
 	onNavigateTree,
 }: UserPromptBubbleProps) {
-	const [expanded, setExpanded] = useState(false);
 	const [failedImages, setFailedImages] = useState<ReadonlySet<string>>(() => new Set());
 	const requestedEntryIdRef = useRef<string | null>(null);
 	useEffect(() => {
@@ -1077,7 +1077,6 @@ export const UserPromptBubble = memo(function UserPromptBubble({
 
 	const parsed = parseSurfaceContextPrefix(text);
 	const displayText = parsed.text;
-	const isLong = !compact && (displayText.length > 260 || displayText.split("\n").length > 5);
 	const hasRichImages = Boolean(images && images.length > 0);
 	const showLegacyImageCount = !hasRichImages && imageCount > 0;
 	const actions = !optimistic && entryId && onFork && onNavigateTree && (
@@ -1087,7 +1086,6 @@ export const UserPromptBubble = memo(function UserPromptBubble({
 			connected={connected}
 			onFork={onFork}
 			onNavigateTree={onNavigateTree}
-			className={compact ? undefined : "mt-px shrink-0"}
 		/>
 	);
 	const mediaNodes = hasRichImages && images && (
@@ -1145,21 +1143,22 @@ export const UserPromptBubble = memo(function UserPromptBubble({
 		</div>
 	);
 
-	return (
-		<div
-			className={cn("group/entry relative first:mt-0", compact ? "mt-4" : "mt-5", optimistic && "pika-bubble-morph")}
-			data-user-surface={surfaceId}
-			data-agent-user-prompt=""
-			{...(runIndex !== undefined ? { "data-run-directive": String(runIndex) } : {})}
-			{...(optimistic
-				? surface === "conversation"
-					? { "data-conversation-optimistic-prompt": surfaceId }
-					: { "data-agent-optimistic-prompt": surfaceId }
-				: entryId
-					? { "data-entry-id": entryId }
-					: {})}
-		>
-			{compact ? (
+	const surfaceAttrs = {
+		"data-user-surface": surfaceId,
+		"data-agent-user-prompt": "",
+		...(runIndex !== undefined ? { "data-run-directive": String(runIndex) } : {}),
+		...(optimistic
+			? surface === "conversation"
+				? { "data-conversation-optimistic-prompt": surfaceId }
+				: { "data-agent-optimistic-prompt": surfaceId }
+			: entryId
+				? { "data-entry-id": entryId }
+				: {}),
+	};
+
+	if (compact) {
+		return (
+			<div className={cn("group/entry relative first:mt-0 mt-4", optimistic && "pika-bubble-morph")} {...surfaceAttrs}>
 				<div className="relative rounded-md bg-soft px-2.5 py-2">
 					<span className="sr-only">You{at !== undefined ? `, ${formatDateTime(at)}` : ""}</span>
 					{actions && <div className={DOCKED_ACTIONS}>{actions}</div>}
@@ -1168,48 +1167,21 @@ export const UserPromptBubble = memo(function UserPromptBubble({
 					{mediaNodes}
 					{showLegacyImageCount && <p className="mt-1 text-meta text-subtle">{imageCount} attached image(s)</p>}
 				</div>
-			) : (
-				<div className="flex items-start gap-2.5 rounded-sm border border-line/70 bg-soft px-3.5 py-2 transition-colors">
-					{runIndex !== undefined && (
-						<span
-							className={cn("mt-[3px] shrink-0 font-mono text-meta font-medium leading-none text-subtle tnum", optimistic && "text-blue")}
-						>
-							#{runIndex}
-						</span>
-					)}
-					<div className="min-w-0 flex-1">
-						<MessageContextChips chips={parsed.chips} className={displayText ? "mb-1.5" : undefined} />
-						{displayText && (
-							<p
-								className={cn(
-									"whitespace-pre-wrap break-words font-reading text-read font-medium text-ink",
-									isLong && !expanded && "line-clamp-4",
-								)}
-							>
-								{displayText}
-							</p>
-						)}
-						{mediaNodes}
-						{(showLegacyImageCount || isLong) && (
-							<div className="mt-1 flex items-center gap-2.5 text-meta text-subtle">
-								{showLegacyImageCount && <span>{imageCount} attached image(s)</span>}
-								{isLong && (
-									<Pressable
-										type="button"
-										aria-expanded={expanded}
-										onClick={() => setExpanded((v) => !v)}
-										className="font-medium text-muted hover:text-ink"
-									>
-										{expanded ? "Show less" : "Show full directive"}
-									</Pressable>
-								)}
-							</div>
-						)}
-					</div>
-					{actions}
-				</div>
-			)}
-		</div>
+			</div>
+		);
+	}
+
+	return (
+		<QuestionSlip
+			text={displayText}
+			chips={parsed.chips.length > 0 ? <MessageContextChips chips={parsed.chips} /> : undefined}
+			media={mediaNodes}
+			legacyImageCount={showLegacyImageCount ? imageCount : undefined}
+			actions={actions}
+			optimistic={optimistic}
+			srLabel={`You${at !== undefined ? `, ${formatDateTime(at)}` : ""}`}
+			attrs={surfaceAttrs}
+		/>
 	);
 });
 
@@ -1342,7 +1314,7 @@ function estimateTranscriptItemHeight(item: TranscriptGroupItem | undefined, com
 	if (item.kind === "approval_resolution") return 76;
 	if (item.kind === "assistant") {
 		const lines = Math.min(20, Math.max(2, Math.ceil(item.text.length / 78)));
-		return Math.round(lines * (compact ? 20 : 26) + 32);
+		return Math.round(lines * (compact ? 22 : 26) + 32);
 	}
 	return compact ? 72 : 64;
 }
@@ -1641,10 +1613,10 @@ interface HistoricalTranscriptListProps extends SharedTranscriptRenderParams {
 
 function VirtualizedHistoricalTranscriptList(props: HistoricalTranscriptListProps) {
 	"use no memo";
-	const { scrollEl, grouped, count, surface, compact } = props;
+	const { scrollEl, grouped, count, compact } = props;
 	const mode = useTranscriptViewportMode(scrollEl);
 	const virtualized = mode === "virtualized";
-	const gapPx = surface === "conversation" ? 10 : compact ? 8 : 12;
+	const gapPx = compact ? 8 : 14;
 
 	const virtualizer = useVirtualizer({
 		count,
@@ -1696,8 +1668,8 @@ function VirtualizedHistoricalTranscriptList(props: HistoricalTranscriptListProp
 						ref={virtualizer.measureElement}
 						className={cn(
 							"absolute top-0 left-0 flex w-full flex-col",
-							surface === "conversation" ? "gap-2.5" : compact ? "gap-2" : "gap-3",
-							compact && vItem.index > 0 && item.kind === "entry" && isUserAttachEntry(item.entry) && "pt-4",
+							compact ? "gap-2" : "gap-3.5",
+							vItem.index > 0 && item.kind === "entry" && isUserAttachEntry(item.entry) && "pt-4",
 						)}
 						style={{ transform: `translateY(${vItem.start}px)` }}
 					>
@@ -3076,6 +3048,7 @@ export const AgentThreadTranscriptBody = memo(function AgentThreadTranscriptBody
 						className={cn(
 							"min-h-0 flex-1 overflow-y-auto select-text",
 							"pb-10",
+							!compact && "scroll-stable-both",
 							isConversation
 								? "px-5 pt-5"
 								: compact
@@ -3091,7 +3064,7 @@ export const AgentThreadTranscriptBody = memo(function AgentThreadTranscriptBody
 							ref={contentRef}
 							className={cn(
 								"mx-auto flex w-full flex-col",
-								isConversation ? "max-w-chat gap-2.5" : compact ? "gap-2 [&_.ws-working-ring]:text-blue-glyph" : "max-w-chat gap-3",
+								isConversation ? "max-w-chat gap-3.5" : compact ? "gap-2 [&_.ws-working-ring]:text-blue-glyph" : "max-w-chat gap-3.5",
 							)}
 						>
 							{liveThread?.hasMoreBefore && entries.length > 0 && onLoadMore && (
@@ -3157,7 +3130,12 @@ export const AgentThreadTranscriptBody = memo(function AgentThreadTranscriptBody
 						data-stream-fade-bottom=""
 						className={cn("pointer-events-none absolute inset-x-0 z-[1] h-7 bg-gradient-to-t from-page to-transparent", "bottom-0")}
 					/>
-					<JumpToBottomChip visible={isDetached} hasUnread={hasUnread} onClick={() => scrollToBottom()} />
+					<JumpToBottomChip
+						visible={isDetached}
+						hasUnread={hasUnread}
+						onClick={() => scrollToBottom()}
+						beside={!compact}
+					/>
 				</div>
 				{renderInspector && !compact && !isConversation && !inspectedDescendant && (
 					<AgentHighlightsCard
@@ -3560,7 +3538,10 @@ export function AgentThreadView(props: AgentThreadViewProps) {
 							)}
 						</div>
 
-						<div className={cn("shrink-0 bg-page", compact ? "px-3 pt-2 pb-3" : "px-5 pt-1 pb-5")}>
+						<div
+							className={cn("shrink-0 bg-page", compact ? "px-3 pt-2 pb-3" : "px-5 pt-1 pb-5")}
+							{...(!compact ? { "data-agent-composer-dock": "" } : {})}
+						>
 							{activeError && (
 								<div className={cn("mx-auto mb-2 w-full", !compact && "max-w-chat")}>
 									<ComposerAlertBanner

@@ -102,7 +102,7 @@ export function PairPage() {
 			<main className="mx-auto w-full max-w-[560px] flex-1 px-6 py-10 max-sm:px-4 max-sm:py-6">
 				{!parsed ? (
 					<div data-pair-invalid="">
-						<h1 className="text-[18px] font-semibold text-ink">This link is incomplete</h1>
+						<h1 className="text-heading font-semibold text-ink">This link is incomplete</h1>
 						<div className="mt-4">
 							<Callout tone="red" icon="alert">
 								<p className="text-ui text-red">The pairing token is missing or invalid. Nothing was connected.</p>

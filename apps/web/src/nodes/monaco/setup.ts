@@ -154,7 +154,7 @@ for (const theme of ["light", "dark"] as const) {
 			"editorCursor.foreground": tokens.accent,
 			"editor.selectionBackground": selectionGround(theme),
 			// Grey while the keyboard is elsewhere; Monaco's own is bluish.
-			"editor.inactiveSelectionBackground": blend(tokens.ink, tokens.ground, 0.12),
+			"editor.inactiveSelectionBackground": blend(tokens.ink, tokens.ground, 0.1),
 			"editor.lineHighlightBackground": tokens.chrome,
 			"editor.lineHighlightBorder": tokens.chrome,
 			"editorLineNumber.foreground": tokens.subtle,

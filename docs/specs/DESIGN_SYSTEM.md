@@ -23,19 +23,24 @@ The scales are closed. A size outside them is a mistake, not a variant.
 
 | What | Sizes in px |
 | --- | --- |
-| Text | 12, 13, 15, 18, 24, without letter spacing |
+| Text | 12, 13, 16, 20, 24, without letter spacing |
+| Line heights | 20, 22, 26, 28, 32 |
+| Weights | 400, 500, 600 |
 | Icons | 14 beside text and for states, 16 in navigation and bars |
 | Corners | 4 for small parts, 6 for controls and rows, 12 for what floats and for the composer |
 | Controls | 24 inside a card, 28 elsewhere |
 | Bars | 44 |
 
 - The tab strip of a split is 36, because every stacked group would lose the height again. Status lines and the heads of terminal panes are 24 or 28, and 44 on a phone.
-- 12 is for facts about a thing (`text-meta`), 13 for labels and controls (`text-ui`) and chat sentences (`text-talk`), 15 for section and dialog headings (`text-section`, 22 px leading) and reading prose (`text-read`, 26 px leading), 18 for headings (`text-heading`) and tabular KPI numerals (`text-kpi`, `tabular-nums`), and 24 for page titles (`text-title`).
+- 12 is for facts about a thing (`text-meta`, 20 px leading), 13 for labels and controls (`text-ui`, 20 px) and chat sentences (`text-talk`, 22 px), 16 for section and dialog headings (`text-section`, 22 px) and reading prose (`text-read`, 26 px), 20 for headings and key figures (`text-heading`, 28 px), and 24 for page titles (`text-title`, 32 px). Line heights are 20, 22, 26, 28 and 32 px; only one-line icons and badges use `line-height: 1`, and are named where they stand.
 - Monospace (`--font-mono`) includes CJK fallbacks (`PingFang SC`, `Hiragino Sans GB`, `Noto Sans CJK SC`, `Microsoft YaHei`) so Chinese inside code, logs, and paths never falls back to serif or jagged system faces.
-- Headings are 24, 18 and 15 in documents and the large conversation, and 18, 15 and 13 in the docked one. Code in a conversation is 13, and 12 in the docked one. Inline code is a borderless 4px (`rounded-xs`) soft pill, `1px 5px` with `line-height: 1` so rows never grow.
+- Text uses the macOS system font first (`system-ui`: SF Pro with optical sizing and 400 / 500 / 600 kept distinct), with `PingFang SC` for Chinese; the static SF Pro cuts are not requested by name, so every Mac reads the same.
+- Document prose and conversation prose both read at 16 / 26 (`text-read`); documents keep their own measure.
+- Headings are 24, 20 and 16 in documents and the large conversation, and 20, 16 and 13 in the docked one. Code in a conversation is 13, and 12 in the docked one. Inline code in a conversation is unboxed: no ground, 13 px in the large conversation and 12 px in the docked one, in `--color-code-ink`; documents keep the soft pill (`padding: 1px 5px`, `--color-soft`). File icons are grey and links in code keep their link treatment.
+- In a conversation, the line pitch is 26 px in the large one and 22 px in the docked one; top-level list items add 7 px in the large one and 8 px when docked, nested list items 4 px, paragraphs 14 px, the space above headings 36, 34 and 28 px in the large one and 22, 20 and 16 px when docked. A question is a right-aligned slip, at most 82% wide, with a hairline, corner 12, padding 9 / 15 and 16 px above and 12 px below it. Tables, code blocks and quotes keep the paragraph rhythm; the first column of a table does not wrap and wide tables scroll in their own box.
 - Secondary actions inside panes use a borderless soft fill (`bg-soft hover:bg-soft-hover text-ink`), reserving `outline` for controls that sit on soft-tinted grounds. Disabled primary and destructive actions drop to a quiet soft fill (`bg-soft text-faint`) so a disabled CTA is never louder than enabled secondary controls.
-- `Send` and `Stop` are round in every composer. Chips and inline code take the 4px (`rounded-xs`) corner. Other buttons are not round.
-- The large conversation reads at 680 px (`--container-chat`) at every window size; documents read at their own measure. Telemetry takes one form by the width of its composer, not the window: from 480 px a strip at the top of the composer, its parts opening their panels on hover or click and left out when they have no data (TTFT, then tool time, drop as room runs out; context and cost stay longest); below 480 px no strip, and the context ring with its percentage stands in the controls before Send while usage is shown, opening the same panels (below 320 px only the ring, the percentage in its name and tooltip). `usage.toggle` or the strip's collapse button folds the large form to today's ring in the controls and the small form to today's compact meter (nothing below 75 %); the ring popover's button brings the large strip back.
+- `Send` and `Stop` are round in every composer; `Jump to bottom` is a round arrow beside the column when there is room and above the composer otherwise. Chips and inline code take the 4px (`rounded-xs`) corner. Other buttons are not round.
+- The large conversation reads at 760 px (`--container-chat`) at every window size; a table, code block, diff or picture that needs more may grow to 960 px (`--container-chat-wide`), centred on the column, never under the floating panel or past the pane; a small one keeps the text width. In a narrower pane the column fills it with the usual margin, with no step when the panel opens or closes. Documents read at their own measure. Telemetry takes one form by the width of its composer, not the window: from 480 px a strip at the top of the composer, its parts opening their panels on hover or click and left out when they have no data (TTFT, then tool time, drop as room runs out; context and cost stay longest); below 480 px no strip, and the context ring with its percentage stands in the controls before Send while usage is shown, opening the same panels (below 320 px only the ring, the percentage in its name and tooltip). `usage.toggle` or the strip's collapse button folds the large form to today's ring in the controls and the small form to today's compact meter (nothing below 75 %); the ring popover's button brings the large strip back.
 - Icons are line icons of one set. No emoji and no Unicode signs as icons.
 - Numbers that change have digits of equal width.
 
@@ -57,7 +62,8 @@ The scales are closed. A size outside them is a mistake, not a variant.
 
 ### Surfaces and motion
 
-- Light mode uses a Warm Paper elevation ladder: recessed sidebar (`#f5f3ee`) < page canvas (`#fcfbf8`) < raised cards and floating sheets (`#ffffff`), with borderless soft fills (`#f0eee7`) and warm hairline dividers (`#e7e4dc` / `#d4d0c6`).
+- Light mode uses a Warm Paper elevation ladder: recessed sidebar (`#f5f1ea`) < page canvas (`#fbf8f3`) < raised cards and floating sheets (`#ffffff`), with borderless soft fills (`#f1ede5`) and warm hairline dividers (`#e9e4da` / `#d8d2c5`). Dark mode uses page `#1a1917`, sidebar `#141312`, soft `#24221f`, lines `#2e2c28` / `#43403a`.
+- Prose text is softer than full ink (`--color-prose`: `#37332d` light, `#d8d4cb` dark); headings, bold and table heads keep full ink. Inline code uses `--color-code-ink` (`#6a6050` light, `#b5ae9f` dark).
 - Dark mode pairs a subtle `1px` top specular highlight (`inset 0 1px 0 rgb(255 255 255 / 0.07)`) with restrained shadows on elevated popovers, dialogs, drawers, and floating inspectors, and steps `--color-soft` up inside elevated dark surfaces so nested chips and soft buttons keep clear separation.
 - Primary tabbed and settings scroll containers reserve `scrollbar-gutter: stable` so switching tabs never shifts layout horizontally.
 - Only the composer, what floats and the card in use have a shadow. Their edge is a border, never a ring inside the shadow, or it is double.
@@ -141,7 +147,7 @@ The scales are closed. A size outside them is a mistake, not a variant.
 - There the cards of a document become marks at the edge. They also do in a wider window where the canvas would get too small beside the docked agent, and in a text whose view is under 816.
 - There the bar of a document loses the way back while the sidebar is shown, except when edits would be lost.
 - When the owner opens `History` and the canvas would keep less than 460, the docked agent gives way until it closes. Slides and diagrams need 560, Typst source beside its pages 720.
-- Bot Home is docked from 1032 of canvas: 680 for the chat, 20 at each side of it, and 312. Below that it is a `Sheet` from the right, closed at first. Whether the owner closed the docked one is remembered; folding it for want of room is not a choice.
+- Bot Home is docked from 1112 of canvas: 760 for the chat, 20 at each side of it, and 312. Below that it is a `Sheet` from the right, closed at first. Whether the owner closed the docked one is remembered; folding it for want of room is not a choice.
 - Canvas under 640, with its strip: `History` lies over it.
 
 The bar of a document gives up, in this order:

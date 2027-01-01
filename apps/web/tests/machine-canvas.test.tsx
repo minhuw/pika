@@ -151,11 +151,11 @@ describe("MachineCanvas", () => {
 		fireEvent.click(container.querySelector("[data-machine-terminal='term-1'] button")!);
 		expect(onSelectTerminal).toHaveBeenCalledWith("homelab", "term-1");
 
-		// Calm metrics: 18px KPI numerals with hairline bars, no Idle pill on the idle row.
+		// Calm metrics: 20px KPI numerals with hairline bars, no Idle pill on the idle row.
 		const idleRow = container.querySelector("[data-machine-agent-row='ag-idle']")!;
 		expect(idleRow.textContent).not.toContain("Idle");
 		for (const metric of ["memory", "cpu", "disk"] as const) {
-			const kpi = container.querySelector(`[data-metric='${metric}'] .text-kpi`);
+			const kpi = container.querySelector(`[data-metric='${metric}'] .text-heading`);
 			expect(kpi).not.toBeNull();
 			expect(kpi!.className).toContain("tabular-nums");
 		}

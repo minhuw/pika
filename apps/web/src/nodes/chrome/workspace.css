@@ -7,8 +7,8 @@
  */
 
 [data-workspace] {
-	font-size: 13px;
-	line-height: 1.5385;
+	font-size: var(--text-ui);
+	line-height: var(--text-ui--line-height);
 	/* Desktop chrome: arrow cursor everywhere, nothing selects by accident. */
 	cursor: default;
 	-webkit-user-select: none;

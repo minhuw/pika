@@ -157,7 +157,7 @@ function ReadyCard({ summary, fromDevice, places }: { summary: SummaryFacts; fro
 						<span className="truncate text-ui font-medium text-ink" title={title}>
 							{title}
 						</span>
-						<span className="truncate text-meta leading-4 text-subtle">{factsLine(summary, now)}</span>
+						<span className="truncate text-meta text-subtle">{factsLine(summary, now)}</span>
 					</span>
 					{isOpen ? null : proposals > 0 ? (
 						<StatusLabel tone="yellow" className={cn(giveWay, "tnum")}>

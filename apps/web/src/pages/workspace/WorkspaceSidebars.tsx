@@ -614,7 +614,7 @@ export function NodeGate({ client, view, fingerprint }: { client: NodesClient; v
 	if (link.kind === "enrol" && fingerprint && view.legacyEnrolRequested) {
 		return (
 			<Panel>
-				<h2 className="text-[18px] font-semibold text-ink">Allow this browser on {name}</h2>
+				<h2 className="text-heading font-semibold text-ink">Allow this browser on {name}</h2>
 				<p className="mt-2 text-muted">
 					{name} does not know this browser's key yet. On {name}, run:
 				</p>
@@ -633,7 +633,7 @@ export function NodeGate({ client, view, fingerprint }: { client: NodesClient; v
 	if (link.kind === "confirm") {
 		return (
 			<Panel>
-				<h2 className="text-[18px] font-semibold text-ink">Confirm {name}'s key</h2>
+				<h2 className="text-heading font-semibold text-ink">Confirm {name}'s key</h2>
 				<p className="mt-2 text-muted">
 					{name} allows this browser. Before anything is sent to it, confirm that this is the node fingerprint{" "}
 					<code className="code-chip">pika-node clients add</code> printed (or <code className="code-chip">pika-node fingerprint</code>{" "}
@@ -667,7 +667,7 @@ export function NodeGate({ client, view, fingerprint }: { client: NodesClient; v
 
 	return (
 		<Panel>
-			{!showUnpairedPairV2 && <h2 className="text-[18px] font-semibold text-ink">{name}</h2>}
+			{!showUnpairedPairV2 && <h2 className="text-heading font-semibold text-ink">{name}</h2>}
 			<NodeLinkState view={view} client={client} onPastedLink={handlePastedLink} />
 		</Panel>
 	);
@@ -697,7 +697,7 @@ function PairAwaitingBanner({
 	if (monoNow >= expiresMono) {
 		return (
 			<div data-pair-ended={pid}>
-				<h2 className="text-[18px] font-semibold text-ink">This request has ended.</h2>
+				<h2 className="text-heading font-semibold text-ink">This request has ended.</h2>
 				<div className="mt-4">
 					<Callout tone="red" icon="clock">
 						<p className="text-ui text-red">This request has ended. Make a fresh invite before trying again.</p>
@@ -718,13 +718,13 @@ function PairAwaitingBanner({
 				<span className="size-1.5 rounded-full bg-yellow-glyph" aria-hidden="true" />
 				<span>Waiting for approval</span>
 			</div>
-			<h2 className="mt-3 text-[18px] font-semibold text-ink">Allow on your other browser</h2>
+			<h2 className="mt-3 text-heading font-semibold text-ink">Allow on your other browser</h2>
 			<p className="mt-2 text-ui text-muted">
 				Check that this 4-digit code matches what appears on your other device before pressing Allow.
 			</p>
 			<div className="mt-5 rounded-md bg-soft px-6 py-5 text-center">
 				<div className="text-meta text-muted">Check code</div>
-				<div className="mt-1.5 font-mono text-[24px] font-semibold text-ink tnum" data-pair-check-code={checkCode}>
+				<div className="mt-1.5 font-mono text-title font-semibold text-ink tnum" data-pair-check-code={checkCode}>
 					{checkCode}
 				</div>
 			</div>
@@ -903,7 +903,7 @@ export function NodeLinkState({
 					</div>
 				)}
 
-				<h2 className="text-[18px] font-semibold text-ink">Connect this browser to {view.info.name}</h2>
+				<h2 className="text-heading font-semibold text-ink">Connect this browser to {view.info.name}</h2>
 				<p className="mt-2 text-ui text-muted">
 					Run this command in a terminal on {view.info.name}. It opens a one-time link that connects this browser — no codes to compare by
 					eye.

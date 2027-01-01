@@ -54,7 +54,7 @@ describe.each(["light", "dark"] as const)("selected text in %s", (theme) => {
 		const active = StandaloneServices.get<ThemeService>(IStandaloneThemeService).getColorTheme();
 		const color = (id: string) => active.getColor(id)!.toString();
 		const grounds = [ground, color("editor.selectionBackground"), color("editor.inactiveSelectionBackground")];
-		expect(grounds).toEqual([ground, selectionGround(theme), blend(ink, ground, 0.12)]);
+		expect(grounds).toEqual([ground, selectionGround(theme), blend(ink, ground, 0.1)]);
 
 		const map = active.tokenTheme.getColorMap();
 		// Bits 15 to 23 of what a token gets are its foreground.
