@@ -1,4 +1,5 @@
 import type { SqliteDatabase } from "@earendil-works/chord/sqlite";
+import { ensureApprovalsSchema } from "./approvals.ts";
 import { utf8ByteLength } from "./auth.ts";
 import { isRpcErrorBody } from "./cloud-agents.ts";
 import { errorResponse, jsonResponse, readBodyBounded } from "./limits.ts";
@@ -184,10 +185,7 @@ export async function handleApprovalCall(
 		`SELECT conversation_id, bot_id FROM host_meta WHERE singleton = 1`,
 	);
 	if (!meta) return errorResponse(404, "not_found", "Conversation not initialized");
-	const table = await db.get<{ name: string }>(
-		`SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'host_approvals'`,
-	);
-	if (!table) return errorResponse(404, "approval_not_found", "Approval not found");
+	await ensureApprovalsSchema(db);
 	const row = await db.get<HostApprovalCallRow>(
 		`SELECT * FROM host_approvals WHERE approval_id = ?`,
 		approvalId,

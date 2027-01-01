@@ -45,7 +45,7 @@ const SECRET_RULES: ReadonlyArray<readonly [RegExp, string]> = [
 	[/(?<![\w+=-])(?=[\w+=-]*[0-9])(?=[\w+=-]*[a-z])(?=[\w+=-]*[A-Z])[\w+=-]{32,}/g, REDACTED],
 ];
 
-function redactSecrets(text: string): string {
+export function redactSecrets(text: string): string {
 	return SECRET_RULES.reduce((out, [pattern, replacement]) => out.replace(pattern, replacement), text);
 }
 
@@ -54,7 +54,7 @@ function cleanLine(text: string): string {
 	return redactSecrets(text.toWellFormed().replace(/[\p{Cc}\p{Cf}\s]+/gu, " ")).trim();
 }
 
-function clip(text: string, max: number): string {
+export function clip(text: string, max: number): string {
 	if (text.length <= max) return text;
 	return `${text
 		.slice(0, max - 1)
@@ -267,10 +267,18 @@ export function describeApproval(call: {
 	args: unknown;
 	frozenPolicyTarget: unknown;
 	targetSummary: string;
+	destination?: { serverId: string | null; url: string; query: boolean } | null;
 }): ApprovalText {
 	const args = record(call.args);
 	const summary = clip(approvalTargetSummary(call.toolName, call.targetSummary), SUMMARY_MAX_CHARS);
 	const metadata: Record<string, string> = { toolName: call.toolName, targetSummary: summary };
+	const shownDestination = call.destination
+		? clip(redactSecrets(call.destination.url.toWellFormed()), 200)
+		: undefined;
+	const destinationNote = shownDestination
+		? ` at ${shownDestination}${call.destination?.query ? "?…" : ""}`
+		: "";
+	if (shownDestination) metadata.destination = shownDestination;
 	const fixedShown = new Set<string>();
 	let title: string;
 	let lead: string;
@@ -324,22 +332,31 @@ export function describeApproval(call: {
 
 	Object.assign(metadata, place);
 	const segments = placeSegments(place);
-	const facts = [lead, segments.map((segment) => segment.text).join(" ")].filter(Boolean).join(" ");
+	const rawFacts = [lead, segments.map((segment) => segment.text).join(" ")].filter(Boolean).join(" ");
+	const facts =
+		destinationNote && rawFacts.endsWith(".") ? rawFacts.slice(0, -1) : rawFacts;
 	// Hiding a place that the body cuts lengthens the note and shortens the clip, so iterate to a fixed point.
 	let visibleKeys = new Set<keyof Place>(placeShown.values());
 	let hidden = "";
-	let budget = APPROVAL_BODY_MAX_CHARS;
+	let suffix = destinationNote ? `${destinationNote}.` : "";
+	let budget = APPROVAL_BODY_MAX_CHARS - suffix.length;
 	for (;;) {
 		const shown = new Set(fixedShown);
 		for (const [name, key] of placeShown) if (visibleKeys.has(key)) shown.add(name);
 		hidden = hiddenFor(shown);
-		budget = hidden ? APPROVAL_BODY_MAX_CHARS - hidden.length - 1 : APPROVAL_BODY_MAX_CHARS;
+		suffix = destinationNote
+			? `${destinationNote}.${hidden ? ` ${hidden}` : ""}`
+			: hidden
+				? ` ${hidden}`
+				: "";
+		budget = APPROVAL_BODY_MAX_CHARS - suffix.length;
 		const cut = cutPlaceKeys(facts, segments, lead ? lead.length + 1 : 0, budget);
 		const next = new Set([...visibleKeys].filter((key) => !cut.has(key)));
 		if (next.size === visibleKeys.size) break;
 		visibleKeys = next;
 	}
-	// The note about hidden arguments must survive a long text, so only the text before it is cut.
-	const body = hidden ? `${clip(facts, budget)} ${hidden}` : clip(facts, budget);
+	// The destination and the note about hidden arguments must survive a long text, so only the
+	// text before them is cut.
+	const body = `${clip(facts, budget)}${suffix}`;
 	return { title: clip(title, APPROVAL_TITLE_MAX_CHARS), body, metadata };
 }

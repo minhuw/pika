@@ -48,6 +48,7 @@ import {
 import { handleApprovalCall } from "./approval-call.ts";
 import {
 	ApprovalStateError,
+	cancelApprovalForDestinationTx,
 	cancelOpenApprovalsTx,
 	claimApprovalForExecutionTx,
 	completeApprovalTx,
@@ -57,6 +58,7 @@ import {
 	countOpenOrExecutingApprovals,
 	denyApprovalTx,
 	ensureApprovalsSchema,
+	evaluateApprovalClaim,
 	HOST_APPROVALS_SCHEMA_STATEMENTS,
 	inspectApprovalsForRelease,
 	listPendingApprovalResultDeliveries,
@@ -71,6 +73,15 @@ import {
 } from "./approvals.ts";
 import { buildEdgeInternalUrl, resolveSecret, signCloudConvHeaders, utf8ByteLength } from "./auth.ts";
 import { executeApprovedCloudAgentTool, executeWaitRpc, isCloudAgentApprovalTool } from "./cloud-agents.ts";
+import {
+	type ApprovalDestinationRecord,
+	type DestinationTarget,
+	destinationConfigFrom,
+	isDestinationTool,
+	parseDestinationRecord,
+	resolveApprovalDestination,
+	sameDestination,
+} from "./destination.ts";
 import { DOCUMENT_TOOL_NAMES, documentsAvailable, executeApprovedDocumentTool } from "./documents.ts";
 import {
 	HISTORY_COLUMNS,
@@ -128,6 +139,7 @@ import {
 	measureRegisteredToolSchemasBytes,
 } from "./tools.ts";
 import {
+	type ApprovalSnapshotPayload,
 	type ArchiveRepairBody,
 	BYTE_COMPACTION_TRIGGER_BYTES,
 	type CloudConversationTools,
@@ -1651,6 +1663,16 @@ export class ConversationDO extends DurableObject<Env> {
 						}
 						return Array.isArray(cfg.remoteMcpServers) ? cfg.remoteMcpServers : [];
 					},
+					resolveDestinationConfig: async () => {
+						const cfg = await this.#fetchFreshConfigForRuntime(undefined, true);
+						if (cfg?.lifecycleState !== "active" || (cfg as { paused?: unknown }).paused === true) {
+							this.#invalidateConfigCache();
+							throw new ControlPlaneConfigUnavailableError(
+								"Control-plane configuration refresh failed or conversation is paused",
+							);
+						}
+						return destinationConfigFrom(cfg);
+					},
 					onBudgetYield: async (wakeAtMs) => {
 						await this.#recordBudgetYield(wakeAtMs);
 					},
@@ -2597,6 +2619,7 @@ export class ConversationDO extends DurableObject<Env> {
 		frozenPolicyTarget: unknown;
 		targetSummary: string;
 		replaySafety: "safe" | "unsafe";
+		destination?: ApprovalDestinationRecord | null;
 	}): Promise<{ approvalId: string; expiresAt: number }> {
 		const meta = await this.#readHostMeta();
 		if (!meta) throw new ApprovalStateError(404, "not_found", "Conversation not initialized");
@@ -2645,6 +2668,7 @@ export class ConversationDO extends DurableObject<Env> {
 			replaySafety: req.replaySafety,
 			botEpoch,
 			nowMs: this.#now(),
+			destinationJson: req.destination ? JSON.stringify(req.destination) : null,
 		});
 		await this.#armEarliest(opened.row.expires_at).catch(() => {});
 		this.ctx.waitUntil(
@@ -2837,7 +2861,117 @@ export class ConversationDO extends DurableObject<Env> {
 		return false;
 	}
 
-	async #executeApprovedFrozenTool(row: HostApprovalRow): Promise<{ externalReceipt: boolean; result: unknown }> {
+	#parseApprovalArgs(row: HostApprovalRow): Record<string, unknown> {
+		try {
+			const parsed = JSON.parse(row.normalized_args_json) as unknown;
+			if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+				return parsed as Record<string, unknown>;
+			}
+		} catch {
+			// malformed arguments are empty
+		}
+		return {};
+	}
+
+	async #cancelApprovalForDestination(
+		approvalId: string,
+		reason: "destination_changed" | "destination_not_recorded",
+		message: string,
+	): Promise<{ kind: "response"; response: Response }> {
+		const cancelled = await cancelApprovalForDestinationTx(
+			this.#ensureDb(),
+			approvalId,
+			reason,
+			message,
+			this.#now(),
+		);
+		if (cancelled.kind === "not_found") {
+			return { kind: "response", response: errorResponse(404, "approval_not_found", "Approval not found") };
+		}
+		if (cancelled.kind === "already_settled") {
+			return {
+				kind: "response",
+				response: errorResponse(409, "approval_not_open", `Approval is already in state '${cancelled.row.state}'`, {
+					approvalId: cancelled.row.approval_id,
+					state: cancelled.row.state,
+					projRev: cancelled.row.proj_rev,
+				}),
+			};
+		}
+		await this.#enqueueApprovalResultAdmission(cancelled.row);
+		await this.#syncApprovalsToEdge(this.#currentServiceBindingBudget()).catch(() => {});
+		await this.#reconcileAlarm().catch(() => {});
+		return {
+			kind: "response",
+			response: errorResponse(409, reason, message, {
+				approvalId: cancelled.row.approval_id,
+				state: cancelled.row.state,
+				projRev: cancelled.row.proj_rev,
+			}),
+		};
+	}
+
+	/**
+	 * For a destination tool whose claim conditions pass, compares the recorded destination with
+	 * the present configuration before the claim. Returns the compared call target on equality.
+	 */
+	async #prepareDestinationForClaim(
+		approvalId: string,
+		snapshot: ApprovalSnapshotPayload,
+		nowMs: number,
+	): Promise<
+		| { kind: "claim"; target?: DestinationTarget }
+		| { kind: "response"; response: Response }
+	> {
+		const row = await this.#ensureDb().get<HostApprovalRow>(
+			`SELECT * FROM host_approvals WHERE approval_id = ?`,
+			approvalId,
+		);
+		if (!row || row.state !== "open" || !isDestinationTool(row.tool_name)) {
+			return { kind: "claim" };
+		}
+		const meta = await this.#readHostMeta();
+		const decision = evaluateApprovalClaim(row, snapshot, meta, nowMs);
+		if (!decision.ok) return { kind: "claim" };
+		const cfg = await this.#fetchFreshConfigForRuntime(undefined, false, true);
+		if (!cfg) {
+			return {
+				kind: "response",
+				response: errorResponse(
+					503,
+					"destination_unavailable",
+					"The destination could not be loaded; the approval is still open.",
+				),
+			};
+		}
+		if (row.destination_json === null || row.destination_json === undefined) {
+			return this.#cancelApprovalForDestination(
+				approvalId,
+				"destination_not_recorded",
+				"The destination was not recorded, so the approval was cancelled. The Bot may ask again.",
+			);
+		}
+		const stored = parseDestinationRecord(row.destination_json);
+		const resolved = await resolveApprovalDestination({
+			env: this.env,
+			config: destinationConfigFrom(cfg),
+			toolName: row.tool_name,
+			args: this.#parseApprovalArgs(row),
+		});
+		if (!stored || !resolved.ok || !sameDestination(stored, resolved.record)) {
+			return this.#cancelApprovalForDestination(
+				approvalId,
+				"destination_changed",
+				"The settings of this tool changed after you were asked, so the approval was cancelled. The Bot may ask again.",
+			);
+		}
+		return { kind: "claim", target: resolved.target };
+	}
+
+	async #executeApprovedFrozenTool(
+		row: HostApprovalRow,
+		destinationTarget?: DestinationTarget,
+	): Promise<{ externalReceipt: boolean; result: unknown }> {
 		if (this.#onExecuteApprovedToolForTest) {
 			return this.#onExecuteApprovedToolForTest(row);
 		}
@@ -3070,15 +3204,12 @@ export class ConversationDO extends DurableObject<Env> {
 		}
 
 		if (row.tool_name === "mcp__magpie_web_search__web_search") {
-			const cfg = await this.#fetchFreshConfigForRuntime(undefined, false);
-			if (!cfg?.magpieCloud?.baseUrl || !cfg.magpieCloud.apiKey) {
-				return { externalReceipt: false, result: { error: "magpie_cloud_unconfigured" } };
+			if (!destinationTarget || destinationTarget.kind !== "web_search") {
+				throw new Error("destination_target_missing");
 			}
-			const originCheck = validateCloudHttpsOrigin(cfg.magpieCloud.baseUrl);
-			if (!originCheck.ok) return { externalReceipt: false, result: { error: "invalid_magpie_origin" } };
 			const client = new StreamableHttpMcpClient({
-				url: `${originCheck.origin.replace(/\/+$/, "")}/mcp/magpie/web-search`,
-				apiKey: cfg.magpieCloud.apiKey,
+				url: destinationTarget.url,
+				apiKey: destinationTarget.apiKey,
 				allowedTools: MAGPIE_WEB_ALLOWED_TOOLS,
 				sourceLabel: "magpie_web_search",
 				baseFetch: this.#testBaseFetch ?? globalThis.fetch,
@@ -3088,24 +3219,20 @@ export class ConversationDO extends DurableObject<Env> {
 		}
 
 		if (row.tool_name === "cloud_mcp_call") {
-			const cfg = await this.#fetchFreshConfigForRuntime(undefined, false);
-			const servers = Array.isArray(cfg?.remoteMcpServers) ? cfg.remoteMcpServers : [];
-			const serverId = typeof args.serverId === "string" ? args.serverId : "";
+			if (!destinationTarget || destinationTarget.kind !== "mcp") {
+				throw new Error("destination_target_missing");
+			}
 			const remoteTool = typeof args.toolName === "string" ? args.toolName : "";
 			const remoteArgs =
 				args.arguments && typeof args.arguments === "object" && !Array.isArray(args.arguments)
 					? (args.arguments as Record<string, unknown>)
 					: {};
-			const server = servers.find((s) => s.id === serverId);
-			if (!server) {
-				return { externalReceipt: false, result: { error: `unknown_mcp_server:${serverId}` } };
-			}
 			const client = new StreamableHttpMcpClient({
-				url: server.url,
-				apiKey: server.apiKey,
-				headers: server.headers,
-				allowedTools: server.allowedTools ? new Set(server.allowedTools) : undefined,
-				sourceLabel: `mcp:${server.id}`,
+				url: destinationTarget.url,
+				apiKey: destinationTarget.apiKey,
+				headers: destinationTarget.headers,
+				allowedTools: destinationTarget.allowedTools ? new Set(destinationTarget.allowedTools) : undefined,
+				sourceLabel: `mcp:${destinationTarget.serverId}`,
 				baseFetch: this.#testBaseFetch ?? globalThis.fetch,
 			});
 			const res = await client.executeToolCall(remoteTool, remoteArgs);
@@ -3515,7 +3642,11 @@ export class ConversationDO extends DurableObject<Env> {
 		}
 	}
 
-	async #fetchFreshConfigForRuntime(signal?: AbortSignal, throwOnBudgetExhausted = false): Promise<EdgeConfigResponse | null> {
+	async #fetchFreshConfigForRuntime(
+		signal?: AbortSignal,
+		throwOnBudgetExhausted = false,
+		bypassCache = false,
+	): Promise<EdgeConfigResponse | null> {
 		const meta = await this.#readHostMeta();
 		if (!meta || meta.sealed === 1 || meta.exec_paused === 1) {
 			this.#invalidateConfigCache();
@@ -3523,6 +3654,7 @@ export class ConversationDO extends DurableObject<Env> {
 		}
 		const res = await this.#callEdgeConfig(meta, this.#currentServiceBindingBudget(), signal, {
 			throwOnBudgetExhausted,
+			bypassCache,
 		});
 		if (res.status === 410 && res.body) {
 			this.#invalidateConfigCache();
@@ -4771,7 +4903,24 @@ export class ConversationDO extends DurableObject<Env> {
 								// Fail closed on unreachable config during safe recovery check: do not re-run!
 								return true;
 							},
-							executeSafeReconcile: async (row) => this.#executeApprovedFrozenTool(row),
+							executeSafeReconcile: async (row) => {
+								if (!isDestinationTool(row.tool_name)) {
+									return this.#executeApprovedFrozenTool(row);
+								}
+								const cfg = await this.#fetchFreshConfigForRuntime(undefined, false, true);
+								const stored = parseDestinationRecord(row.destination_json);
+								if (!cfg || !stored) throw new Error("destination_changed_after_attempt");
+								const resolved = await resolveApprovalDestination({
+									env: this.env,
+									config: destinationConfigFrom(cfg),
+									toolName: row.tool_name,
+									args: this.#parseApprovalArgs(row),
+								});
+								if (!resolved.ok || !sameDestination(stored, resolved.record)) {
+									throw new Error("destination_changed_after_attempt");
+								}
+								return this.#executeApprovedFrozenTool(row, resolved.target);
+							},
 							onApprovalSettled: async (row) => {
 								await this.#enqueueApprovalResultAdmission(row);
 							},
@@ -7819,6 +7968,12 @@ export class ConversationDO extends DurableObject<Env> {
 			}
 			const db = this.#ensureDb();
 			const nowMs = this.#now();
+			const destinationCheck = await this.#prepareDestinationForClaim(
+				body.approvalId.trim(),
+				body.snapshot,
+				nowMs,
+			);
+			if (destinationCheck.kind === "response") return destinationCheck.response;
 			// Arm recovery watchdog alarm BEFORE committing `open -> executing` so eviction mid-execution always wakes alarm!
 			await this.#armEarliest(nowMs + 60_000);
 			const claim = await claimApprovalForExecutionTx(db, body.approvalId.trim(), body.snapshot, nowMs);
@@ -7852,7 +8007,7 @@ export class ConversationDO extends DurableObject<Env> {
 
 			let settledRow: HostApprovalRow | null = null;
 			try {
-				const execOutcome = await this.#executeApprovedFrozenTool(executingRow);
+				const execOutcome = await this.#executeApprovedFrozenTool(executingRow, destinationCheck.target);
 				if (execOutcome.externalReceipt) {
 					// Step 1: Persist durable `external_receipt = 1` BEFORE transitioning `executing -> completed`!
 					await recordExternalReceiptTx(db, executingRow.approval_id, execOutcome.result, this.#now());

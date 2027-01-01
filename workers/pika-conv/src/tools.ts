@@ -29,6 +29,12 @@ import {
 	type CloudAgentToolHost,
 	createCloudAgentTools,
 } from "./cloud-agents.ts";
+import {
+	type ApprovalDestinationRecord,
+	type DestinationConfig,
+	resolveApprovalDestination,
+	WEB_SEARCH_TOOL,
+} from "./destination.ts";
 import { createDocumentTools, DOCUMENT_TOOL_NAMES } from "./documents.ts";
 import { LIVE_LINKS_PROMPT, LIVE_LINKS_SECTION_KEY } from "./live-links.ts";
 import {
@@ -280,7 +286,13 @@ export interface ToolApprovalRequest {
 	frozenPolicyTarget: unknown;
 	targetSummary: string;
 	replaySafety: ApprovalReplaySafety;
+	destination?: ApprovalDestinationRecord | null;
 }
+
+export type ApprovalPreparation =
+	| { kind: "ok"; destination: ApprovalDestinationRecord }
+	| { kind: "park"; value: ToolPark<{ budgetYields: number }> }
+	| { kind: "return"; value: { isError?: boolean; output: Array<{ type: "text"; text: string }> } };
 
 export interface ToolApprovalOpened {
 	approvalId: string;
@@ -351,6 +363,7 @@ export interface CloudToolHost {
 	getProjectedContextBytes: () => Promise<number>;
 	resolveMagpieCloud: () => Promise<{ baseUrl: string; apiKey: string } | null>;
 	resolveRemoteMcpServers: () => Promise<CloudRemoteMcpConfig[]>;
+	resolveDestinationConfig?: () => Promise<DestinationConfig>;
 	onBudgetYield?: (wakeAtMs: number) => Promise<void>;
 	hasConfigOrBudgetForNextTurn?: () => boolean;
 	getBaseFetch?: () => typeof fetch;
@@ -665,6 +678,114 @@ function clampToolText(text: string, maxBytes = MAX_TOOL_OUTPUT_BYTES): string {
 	return clampTextForToolResultJson(text, maxBytes);
 }
 
+async function prepareDestinationApproval(opts: {
+	host: CloudToolHost;
+	toolName: string;
+	args: JsonObject;
+	api: { taskId?: unknown; conversationId?: unknown; checkpoint?: unknown; snapshot?: (...a: any[]) => Promise<any> } | undefined;
+}): Promise<ApprovalPreparation> {
+	let config: DestinationConfig;
+	try {
+		if (opts.host.resolveDestinationConfig) {
+			config = await opts.host.resolveDestinationConfig();
+		} else if (opts.toolName === WEB_SEARCH_TOOL) {
+			const magpie = await opts.host.resolveMagpieCloud();
+			config = {
+				tools: { web: opts.host.getToolsConfig().web },
+				magpieCloud: magpie,
+				remoteMcpServers: [],
+			};
+		} else {
+			const servers = await opts.host.resolveRemoteMcpServers();
+			config = {
+				tools: { mcp: opts.host.getToolsConfig().mcp },
+				remoteMcpServers: servers,
+			};
+		}
+	} catch (err) {
+		if (err instanceof ServiceBindingBudgetExhaustedError) {
+			return { kind: "park", value: await parkToolForBudgetYield(opts.host, opts.api) };
+		}
+		if (err instanceof ControlPlaneConfigUnavailableError) {
+			const prefix =
+				opts.toolName === WEB_SEARCH_TOOL ? "control_plane_config_unavailable" : "mcp_config_unavailable";
+			return {
+				kind: "return",
+				value: { isError: true, output: [{ type: "text", text: `${prefix}: ${err.message}` }] },
+			};
+		}
+		throw err;
+	}
+
+	const resolved = await resolveApprovalDestination({
+		env: opts.host.env,
+		config,
+		toolName: opts.toolName,
+		args: opts.args,
+	});
+	if (resolved.ok) return { kind: "ok", destination: resolved.record };
+
+	if (opts.toolName === WEB_SEARCH_TOOL) {
+		const text =
+			resolved.missing === "web_disabled"
+				? "control_plane_config_unavailable: Magpie web search is disabled by current control-plane configuration"
+				: "magpie_cloud_unconfigured: Cloud Magpie is not configured.";
+		return { kind: "return", value: { isError: true, output: [{ type: "text", text }] } };
+	}
+	if (resolved.missing === "mcp_disabled") {
+		return {
+			kind: "return",
+			value: {
+				isError: true,
+				output: [
+					{
+						type: "text",
+						text: "mcp_config_unavailable: Remote MCP tools are disabled by current control-plane configuration",
+					},
+				],
+			},
+		};
+	}
+	if (resolved.missing === "server_missing") {
+		const servers = config.remoteMcpServers ?? [];
+		const availableIds = servers.map((server) => server.id);
+		const serverId = typeof opts.args.serverId === "string" ? opts.args.serverId : "";
+		return {
+			kind: "return",
+			value: {
+				isError: true,
+				output: [
+					{
+						type: "text",
+						text: `Remote MCP server "${serverId}" is not in the owner allowlist. Available serverIds: ${availableIds.length > 0 ? availableIds.join(", ") : "(none configured)"}. Call cloud_mcp_list_tools to discover configured servers and tools.`,
+					},
+				],
+			},
+		};
+	}
+	if (resolved.missing === "invalid_url") {
+		return {
+			kind: "return",
+			value: {
+				isError: true,
+				output: [
+					{
+						type: "text",
+						text: `cloud_mcp_call error: Invalid MCP server URL (${resolved.detail ?? "invalid_url"})`,
+					},
+				],
+			},
+		};
+	}
+	return {
+		kind: "return",
+		value: {
+			isError: true,
+			output: [{ type: "text", text: `cloud_mcp_call error: destination_missing:${resolved.missing}` }],
+		},
+	};
+}
+
 async function resolveBotToolPolicy(opts: {
 	host: CloudToolHost;
 	toolName: string;
@@ -674,8 +795,10 @@ async function resolveBotToolPolicy(opts: {
 	targetSummary: string;
 	api: { taskId?: unknown; conversationId?: unknown; snapshot?: (...a: any[]) => Promise<any> } | undefined;
 	context: unknown;
+	prepareApproval?: () => Promise<ApprovalPreparation>;
 }): Promise<
 	| { kind: "allow" }
+	| { kind: "park"; value: ToolPark<{ budgetYields: number }> }
 	| { kind: "return"; value: { isError?: boolean; output: Array<{ type: "text"; text: string }> } }
 > {
 	const ownerKind = opts.host.getOwnerKind?.() ?? "human";
@@ -708,6 +831,13 @@ async function resolveBotToolPolicy(opts: {
 		} catch {
 			// fallback
 		}
+		let destination: ApprovalDestinationRecord | undefined;
+		if (opts.prepareApproval) {
+			const prepared = await opts.prepareApproval();
+			if (prepared.kind === "park") return prepared;
+			if (prepared.kind === "return") return prepared;
+			destination = prepared.destination;
+		}
 		try {
 			const ctxTrigger = opts.host.getTriggerKind?.() ?? null;
 			const ctxDoc = opts.host.getTargetDocId?.() ?? null;
@@ -735,6 +865,7 @@ async function resolveBotToolPolicy(opts: {
 				frozenPolicyTarget: enrichedTarget,
 				targetSummary: opts.targetSummary,
 				replaySafety: opts.replaySafety,
+				destination: destination ?? null,
 			});
 			return {
 				kind: "return",
@@ -1155,6 +1286,7 @@ export function createRelayListTool(host: CloudToolHost): ToolRegistration<any, 
 				host, toolName: "relay_list", replaySafety: "safe", normalizedArgs: normalized,
 				frozenPolicyTarget: { toolName: "relay_list" }, targetSummary: "List relay sessions", api, context,
 			});
+			if (gate.kind === "park") return gate.value;
 			if (gate.kind === "return") return gate.value;
 			const res = await callCloudConvTool({ host, tool: "relay_list", args: normalized, api, context });
 			if (res.kind === "park") return res.value;
@@ -1205,6 +1337,7 @@ export function createRelayStatusTool(host: CloudToolHost): ToolRegistration<any
 				host, toolName: "relay_status", replaySafety: "safe", normalizedArgs: normalized,
 				frozenPolicyTarget: { toolName: "relay_status" }, targetSummary: "Relay delivery status", api, context,
 			});
+			if (gate.kind === "park") return gate.value;
 			if (gate.kind === "return") return gate.value;
 			const res = await callCloudConvTool({ host, tool: "relay_status", args: normalized, api, context });
 			if (res.kind === "park") return res.value;
@@ -1870,7 +2003,15 @@ export function createMagpieWebSearchTool(host: CloudToolHost): ToolRegistration
 					targetSummary: "Search the web",
 					api,
 					context,
+					prepareApproval: () =>
+						prepareDestinationApproval({
+							host,
+							toolName: "mcp__magpie_web_search__web_search",
+							args,
+							api,
+						}),
 				});
+				if (botGate.kind === "park") return botGate.value;
 				if (botGate.kind === "return") return botGate.value;
 			} else {
 				if (!host.getToolsConfig().web) {
@@ -1986,6 +2127,7 @@ export function createRemoteMcpListToolsTool(host: CloudToolHost): ToolRegistrat
 					api,
 					context,
 				});
+				if (botGate.kind === "park") return botGate.value;
 				if (botGate.kind === "return") return botGate.value;
 			} else {
 				if (!host.getToolsConfig().mcp) {
@@ -2143,7 +2285,15 @@ export function createRemoteMcpTool(host: CloudToolHost): ToolRegistration<any, 
 					targetSummary: `Call remote MCP ${serverId}/${toolName}`,
 					api,
 					context,
+					prepareApproval: () =>
+						prepareDestinationApproval({
+							host,
+							toolName: "cloud_mcp_call",
+							args,
+							api,
+						}),
 				});
+				if (botGate.kind === "park") return botGate.value;
 				if (botGate.kind === "return") return botGate.value;
 			} else {
 				if (!host.getToolsConfig().mcp) {
@@ -2480,6 +2630,7 @@ export function createBotReportNeedTool(host: CloudToolHost): ToolRegistration<a
 				api,
 				context,
 			});
+			if (botGate.kind === "park") return botGate.value;
 			if (botGate.kind === "return") return botGate.value;
 
 			const dedupKey = extractAttentionDedupKey(api);
@@ -2660,6 +2811,7 @@ export function createBotProposeMemoryTool(host: CloudToolHost): ToolRegistratio
 				api,
 				context,
 			});
+			if (botGate.kind === "park") return botGate.value;
 			if (botGate.kind === "return") return botGate.value;
 
 			const dedupKey = extractAttentionDedupKey(api);

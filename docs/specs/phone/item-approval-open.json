@@ -55,7 +55,7 @@
     "outcome": null
   },
   "phoneApprove": {
-    "allowed": false,
-    "code": "tool_not_allowed"
+    "allowed": true,
+    "code": null
   }
 }

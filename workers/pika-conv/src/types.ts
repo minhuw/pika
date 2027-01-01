@@ -491,6 +491,7 @@ export interface HostApprovalRow {
 	proj_rev: number;
 	proj_dirty: number;
 	result_delivery_pending: number;
+	destination_json: string | null;
 	last_result_json: string | null;
 	created_at: number;
 	updated_at: number;

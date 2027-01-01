@@ -1,6 +1,7 @@
 import type { SqliteDatabase } from "@earendil-works/chord/sqlite";
 import { approvalTargetSummary, describeApproval, withoutSearchQuery } from "./approval-text.ts";
 import { buildEdgeInternalUrl, sha256Hex, signCloudConvHeaders } from "./auth.ts";
+import { parseDestinationRecord } from "./destination.ts";
 import { type ServiceBindingBudget, sanitizeWellFormed } from "./limits.ts";
 import {
 	APPROVAL_DEFAULT_TTL_MS,
@@ -29,6 +30,7 @@ export const HOST_APPROVALS_SCHEMA_STATEMENTS = [
 		proj_rev INTEGER NOT NULL DEFAULT 1,
 		proj_dirty INTEGER NOT NULL DEFAULT 1 CHECK(proj_dirty IN (0, 1)),
 		result_delivery_pending INTEGER NOT NULL DEFAULT 0 CHECK(result_delivery_pending IN (0, 1)),
+		destination_json TEXT,
 		last_result_json TEXT,
 		created_at INTEGER NOT NULL,
 		updated_at INTEGER NOT NULL
@@ -47,6 +49,9 @@ export async function ensureApprovalsSchema(db: SqliteDatabase): Promise<void> {
 			await tx.exec(
 				`ALTER TABLE host_approvals ADD COLUMN result_delivery_pending INTEGER NOT NULL DEFAULT 0 CHECK(result_delivery_pending IN (0, 1))`,
 			);
+		}
+		if (!names.has("destination_json")) {
+			await tx.exec(`ALTER TABLE host_approvals ADD COLUMN destination_json TEXT`);
 		}
 	});
 }
@@ -189,6 +194,7 @@ export interface OpenApprovalInput {
 	botEpoch: number;
 	nowMs: number;
 	ttlMs?: number;
+	destinationJson?: string | null;
 }
 
 export interface OpenApprovalResult {
@@ -243,8 +249,8 @@ export async function openOrReuseApprovalTx(
 				approval_id, intent_key, tool_name, normalized_args_json,
 				frozen_policy_target_json, target_summary, replay_safety, bot_epoch,
 				state, expires_at, external_receipt, exec_recovery,
-				proj_rev, proj_dirty, result_delivery_pending, last_result_json, created_at, updated_at
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, 0, 0, 1, 1, 0, NULL, ?, ?)`,
+				proj_rev, proj_dirty, result_delivery_pending, destination_json, last_result_json, created_at, updated_at
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, 0, 0, 1, 1, 0, ?, NULL, ?, ?)`,
 			approvalId,
 			input.intentKey,
 			input.toolName,
@@ -254,6 +260,7 @@ export async function openOrReuseApprovalTx(
 			input.replaySafety,
 			Math.trunc(input.botEpoch),
 			Math.trunc(expiresAt),
+			input.destinationJson ?? null,
 			Math.trunc(input.nowMs),
 			Math.trunc(input.nowMs),
 		);
@@ -279,6 +286,60 @@ export type ClaimApprovalResult =
  *  && snapshot.approvalId === approval_id && canonicalJsonEqual(snapshot.frozenPolicyTarget, frozen_policy_target)
  *  && intent_bot_epoch >= convMinEpoch && snapshot.snapEpoch >= convMinEpoch && snapshot.snapEpoch === intent_bot_epoch`
  */
+export type ApprovalClaimDecision =
+	| { ok: true }
+	| { ok: false; nextState: "expired" | "cancelled" | "denied"; reason: string };
+
+/** The claim's conditions, without any write, so the owner path can compare a destination first. */
+export function evaluateApprovalClaim(
+	row: HostApprovalRow,
+	snapshot: ApprovalSnapshotPayload,
+	meta: Pick<HostMetaRow, "sealed" | "released" | "conv_min_epoch"> | null | undefined,
+	nowMs: number,
+): ApprovalClaimDecision {
+	const sealed = (meta?.sealed ?? 0) === 1;
+	const released = (meta?.released ?? 0) === 1;
+	const convMinEpoch = meta?.conv_min_epoch ?? 1;
+
+	let storedTarget: unknown = null;
+	try {
+		storedTarget = JSON.parse(row.frozen_policy_target_json);
+	} catch {
+		storedTarget = null;
+	}
+
+	const expired = nowMs >= row.expires_at;
+	const cutoffOk = row.bot_epoch >= convMinEpoch && snapshot.snapEpoch >= convMinEpoch;
+	const epochMatch = snapshot.snapEpoch === row.bot_epoch;
+	const targetMatch =
+		snapshot.approvalId === row.approval_id && canonicalJsonEqual(snapshot.frozenPolicyTarget, storedTarget);
+	const pausedOrClosed = snapshot.snapPaused || sealed || released;
+	const policyDenied = snapshot.snapPolicyEffect === "deny";
+
+	if (!expired && cutoffOk && epochMatch && targetMatch && !pausedOrClosed && !policyDenied) {
+		return { ok: true };
+	}
+
+	let nextState: "expired" | "cancelled" | "denied";
+	let reason: string;
+	if (expired) {
+		nextState = "expired";
+		reason = "approval_expired";
+	} else if (pausedOrClosed || !cutoffOk || !epochMatch || !targetMatch) {
+		nextState = "cancelled";
+		if (released) reason = "conversation_released";
+		else if (sealed) reason = "conversation_sealed";
+		else if (snapshot.snapPaused) reason = "bot_paused";
+		else if (!cutoffOk) reason = "stale_bot_epoch_cutoff";
+		else if (!epochMatch) reason = "bot_epoch_mismatch";
+		else reason = "frozen_policy_target_mismatch";
+	} else {
+		nextState = "denied";
+		reason = "policy_denied";
+	}
+	return { ok: false, nextState, reason };
+}
+
 export async function claimApprovalForExecutionTx(
 	db: SqliteDatabase,
 	approvalId: string,
@@ -298,26 +359,8 @@ export async function claimApprovalForExecutionTx(
 		const meta = await tx.get<Pick<HostMetaRow, "sealed" | "released" | "conv_min_epoch">>(
 			`SELECT sealed, released, conv_min_epoch FROM host_meta WHERE singleton = 1`,
 		);
-		const sealed = (meta?.sealed ?? 0) === 1;
-		const released = (meta?.released ?? 0) === 1;
-		const convMinEpoch = meta?.conv_min_epoch ?? 1;
-
-		let storedTarget: unknown = null;
-		try {
-			storedTarget = JSON.parse(row.frozen_policy_target_json);
-		} catch {
-			storedTarget = null;
-		}
-
-		const expired = nowMs >= row.expires_at;
-		const cutoffOk = row.bot_epoch >= convMinEpoch && snapshot.snapEpoch >= convMinEpoch;
-		const epochMatch = snapshot.snapEpoch === row.bot_epoch;
-		const targetMatch =
-			snapshot.approvalId === row.approval_id && canonicalJsonEqual(snapshot.frozenPolicyTarget, storedTarget);
-		const pausedOrClosed = snapshot.snapPaused || sealed || released;
-		const policyDenied = snapshot.snapPolicyEffect === "deny";
-
-		if (!expired && cutoffOk && epochMatch && targetMatch && !pausedOrClosed && !policyDenied) {
+		const decision = evaluateApprovalClaim(row, snapshot, meta, nowMs);
+		if (decision.ok) {
 			const changed = await tx.runCounted(
 				`UPDATE host_approvals
 				 SET state = 'executing',
@@ -336,24 +379,6 @@ export async function claimApprovalForExecutionTx(
 			return { kind: "claimed", row: updated };
 		}
 
-		let nextState: "expired" | "cancelled" | "denied";
-		let reason: string;
-		if (expired) {
-			nextState = "expired";
-			reason = "approval_expired";
-		} else if (pausedOrClosed || !cutoffOk || !epochMatch || !targetMatch) {
-			nextState = "cancelled";
-			if (released) reason = "conversation_released";
-			else if (sealed) reason = "conversation_sealed";
-			else if (snapshot.snapPaused) reason = "bot_paused";
-			else if (!cutoffOk) reason = "stale_bot_epoch_cutoff";
-			else if (!epochMatch) reason = "bot_epoch_mismatch";
-			else reason = "frozen_policy_target_mismatch";
-		} else {
-			nextState = "denied";
-			reason = "policy_denied";
-		}
-
 		await tx.run(
 			`UPDATE host_approvals
 			 SET state = ?,
@@ -363,8 +388,8 @@ export async function claimApprovalForExecutionTx(
 			     last_result_json = ?,
 			     updated_at = ?
 			 WHERE approval_id = ? AND state = 'open'`,
-			nextState,
-			JSON.stringify({ status: nextState, reason }),
+			decision.nextState,
+			JSON.stringify({ status: decision.nextState, reason: decision.reason }),
 			Math.trunc(nowMs),
 			approvalId,
 		);
@@ -372,7 +397,7 @@ export async function claimApprovalForExecutionTx(
 			`SELECT * FROM host_approvals WHERE approval_id = ?`,
 			approvalId,
 		))!;
-		return { kind: "rejected", nextState, reason, row: updated };
+		return { kind: "rejected", nextState: decision.nextState, reason: decision.reason, row: updated };
 	});
 }
 
@@ -402,6 +427,47 @@ export async function denyApprovalTx(
 			     updated_at = ?
 			 WHERE approval_id = ? AND state = 'open'`,
 			JSON.stringify({ status: "denied", reason: cleanReason }),
+			Math.trunc(nowMs),
+			approvalId,
+		);
+		const updated = (await tx.get<HostApprovalRow>(
+			`SELECT * FROM host_approvals WHERE approval_id = ?`,
+			approvalId,
+		))!;
+		return { kind: "transitioned", row: updated };
+	});
+}
+
+/**
+ * Cancels an open approval because its recorded destination is missing or changed. The Bot sees
+ * the ordinary cancellation and may ask again; the approval is never executed.
+ */
+export async function cancelApprovalForDestinationTx(
+	db: SqliteDatabase,
+	approvalId: string,
+	reason: "destination_changed" | "destination_not_recorded",
+	message: string,
+	nowMs: number,
+): Promise<{ kind: "not_found" } | { kind: "transitioned"; row: HostApprovalRow } | { kind: "already_settled"; row: HostApprovalRow }> {
+	return db.transaction(async (tx) => {
+		const row = await tx.get<HostApprovalRow>(
+			`SELECT * FROM host_approvals WHERE approval_id = ?`,
+			approvalId,
+		);
+		if (!row) return { kind: "not_found" };
+		if (row.state !== "open") {
+			return { kind: "already_settled", row };
+		}
+		await tx.run(
+			`UPDATE host_approvals
+			 SET state = 'cancelled',
+			     proj_rev = proj_rev + 1,
+			     proj_dirty = 1,
+			     result_delivery_pending = 1,
+			     last_result_json = ?,
+			     updated_at = ?
+			 WHERE approval_id = ? AND state = 'open'`,
+			JSON.stringify({ status: "cancelled", reason, message }),
 			Math.trunc(nowMs),
 			approvalId,
 		);
@@ -868,12 +934,11 @@ export async function reconcileApprovalsOnAlarm(cb: ReconcileApprovalsCallbacks)
 			}
 		} catch (err) {
 			const detail = err instanceof Error ? err.message : String(err);
-			const settled = await settleApprovalUnknownTx(
-				cb.db,
-				row.approval_id,
-				`safe_reconcile_failed:${detail}`,
-				cb.nowMs,
-			);
+			const reason =
+				detail === "destination_changed_after_attempt"
+					? "destination_changed_after_attempt"
+					: `safe_reconcile_failed:${detail}`;
+			const settled = await settleApprovalUnknownTx(cb.db, row.approval_id, reason, cb.nowMs);
 			if (settled) {
 				settledCount++;
 				await cb.onApprovalSettled?.(settled, "unknown");
@@ -1075,11 +1140,19 @@ export async function syncDirtyApprovalProjections(opts: {
 		} catch {
 			args = null;
 		}
+		const storedDestination = parseDestinationRecord(row.destination_json);
 		const text = describeApproval({
 			toolName: row.tool_name,
 			args,
 			frozenPolicyTarget,
 			targetSummary: row.target_summary,
+			destination: storedDestination
+				? {
+						serverId: storedDestination.serverId,
+						url: storedDestination.url,
+						query: storedDestination.query,
+					}
+				: null,
 		});
 
 		const payload = {

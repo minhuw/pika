@@ -217,7 +217,7 @@ async fn phone_final_check_runs_after_the_lookup() {
             .as_deref()
             .and_then(|d| d.get("reason"))
             .and_then(Value::as_str),
-        Some("tool_not_allowed")
+        Some("destination_not_recorded")
     );
     assert!(!built.load(std::sync::atomic::Ordering::SeqCst));
 

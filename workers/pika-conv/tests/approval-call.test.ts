@@ -464,19 +464,10 @@ describe("POST /__internal/approval-call", () => {
 		expect(badTarget.target).toBeNull();
 	});
 
-	it("reads the R1 destination record without its digest, and gives null without the column, on NULL or broken JSON", async () => {
+	it("reads the R1 destination record without its digest, on NULL or broken JSON", async () => {
 		const uid = "alice";
-		// No destination_json column yet (before R1): destination is null.
-		const noColumnConv = "cc_approval_call_no_column";
-		const noColumnStub = await initConv(uid, noColumnConv);
-		await seedApproval(noColumnStub, { approvalId: "apr_no_column" });
-		expect((await getCall(uid, noColumnConv, "apr_no_column")).destination).toBeNull();
-
 		const convId = "cc_approval_call_destination";
 		const stub = await initConv(uid, convId);
-		await runInDurableObject(stub, (_instance, state) => {
-			state.storage.sql.exec(`ALTER TABLE host_approvals ADD COLUMN destination_json TEXT`);
-		});
 		const records: Array<[string, string | null, unknown]> = [
 			["apr_dest_null", null, null],
 			[
@@ -658,5 +649,63 @@ describe("POST /__internal/approval-call", () => {
 		);
 		expect(unsigned.status).toBe(400);
 		expect(((await unsigned.json()) as { error: string }).error).toBe("unsupported_protocol_version");
+	});
+
+	it("adds destination_json to a 0.12.0 host_approvals table before use and keeps its rows", async () => {
+		const uid = "alice";
+		const convId = "cc_approval_call_upgrade_012";
+		const stub = typedEnv.CONVERSATION_DO.getByName(await deriveDoName(uid, convId));
+		await runInDurableObject(stub, (_instance, state) => {
+			state.storage.sql.exec(
+				`CREATE TABLE host_approvals (
+					approval_id TEXT PRIMARY KEY,
+					intent_key TEXT NOT NULL UNIQUE,
+					tool_name TEXT NOT NULL,
+					normalized_args_json TEXT NOT NULL,
+					frozen_policy_target_json TEXT NOT NULL,
+					target_summary TEXT NOT NULL,
+					replay_safety TEXT NOT NULL CHECK(replay_safety IN ('safe', 'unsafe')),
+					bot_epoch INTEGER NOT NULL,
+					state TEXT NOT NULL CHECK(state IN ('open', 'executing', 'completed', 'denied', 'expired', 'cancelled', 'unknown')),
+					expires_at INTEGER NOT NULL,
+					external_receipt INTEGER NOT NULL DEFAULT 0 CHECK(external_receipt IN (0, 1)),
+					exec_recovery INTEGER NOT NULL DEFAULT 0 CHECK(exec_recovery IN (0, 1)),
+					proj_rev INTEGER NOT NULL DEFAULT 1,
+					proj_dirty INTEGER NOT NULL DEFAULT 1 CHECK(proj_dirty IN (0, 1)),
+					result_delivery_pending INTEGER NOT NULL DEFAULT 0 CHECK(result_delivery_pending IN (0, 1)),
+					last_result_json TEXT,
+					created_at INTEGER NOT NULL,
+					updated_at INTEGER NOT NULL
+				) STRICT`,
+			);
+			state.storage.sql.exec(
+				`CREATE INDEX idx_host_approvals_state ON host_approvals(state)`,
+			);
+			state.storage.sql.exec(
+				`INSERT INTO host_approvals (
+					approval_id, intent_key, tool_name, normalized_args_json, frozen_policy_target_json,
+					target_summary, replay_safety, bot_epoch, state, expires_at,
+					external_receipt, exec_recovery, proj_rev, proj_dirty, result_delivery_pending,
+					last_result_json, created_at, updated_at
+				) VALUES ('apr_old_012', 'ik_old_012', 'document_edit', '{"documentId":"doc_1"}',
+					'{"toolName":"document_edit","documentId":"doc_1"}', 'Edit Notes.md', 'safe', 1,
+					'open', 1767003600000, 0, 0, 1, 0, 0, NULL, 1767000000000, 1767000000000)`,
+			);
+		});
+		const upgradedStub = await initConv(uid, convId);
+		const columns = await runInDurableObject(upgradedStub, (_instance, state) =>
+			[...state.storage.sql.exec(`PRAGMA table_info(host_approvals)`)].map(
+				(row) => String((row as unknown as { name: string }).name),
+			),
+		);
+		expect(columns).toContain("destination_json");
+		const row = await runInDurableObject(upgradedStub, (_instance, state) =>
+			state.storage.sql
+				.exec(`SELECT approval_id, state, destination_json FROM host_approvals WHERE approval_id = 'apr_old_012'`)
+				.one() as unknown as { approval_id: string; state: string; destination_json: string | null },
+		);
+		expect(row).toEqual({ approval_id: "apr_old_012", state: "open", destination_json: null });
+		const call = await getCall(uid, convId, "apr_old_012");
+		expect(call.destination).toBeNull();
 	});
 });

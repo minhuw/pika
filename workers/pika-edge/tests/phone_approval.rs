@@ -84,7 +84,7 @@ fn detail_adds_the_call_and_its_phone_check() {
     let detail = combine_item_and_call(item("host_approval", "cloud_mcp_call"), Some(call_value(&remote)))
         .unwrap();
     assert!(!detail.phone_approve.allowed);
-    assert_eq!(detail.phone_approve.code.as_deref(), Some("tool_not_allowed"));
+    assert_eq!(detail.phone_approve.code.as_deref(), Some("destination_not_recorded"));
 
     let mut recorded = remote.clone();
     recorded.destination = Some(ApprovalDestination {
@@ -97,8 +97,30 @@ fn detail_adds_the_call_and_its_phone_check() {
         Some(call_value(&recorded)),
     )
     .unwrap();
+    assert!(detail.phone_approve.allowed);
+    assert_eq!(detail.phone_approve.code, None);
+
+    // Web search uses the same destination rule.
+    let mut search = call("mcp__magpie_web_search__web_search", "open");
+    let detail = combine_item_and_call(
+        item("host_approval", "mcp__magpie_web_search__web_search"),
+        Some(call_value(&search)),
+    )
+    .unwrap();
     assert!(!detail.phone_approve.allowed);
-    assert_eq!(detail.phone_approve.code.as_deref(), Some("tool_not_allowed"));
+    assert_eq!(detail.phone_approve.code.as_deref(), Some("destination_not_recorded"));
+    search.destination = Some(ApprovalDestination {
+        server_id: None,
+        url: "https://magpie.example.com/mcp/magpie/web-search".into(),
+        query: false,
+    });
+    let detail = combine_item_and_call(
+        item("host_approval", "mcp__magpie_web_search__web_search"),
+        Some(call_value(&search)),
+    )
+    .unwrap();
+    assert!(detail.phone_approve.allowed);
+    assert_eq!(detail.phone_approve.code, None);
 
     // A new remote tool is refused until the allowed list names it.
     let listed = call("cloud_mcp_list_tools", "open");
@@ -387,8 +409,26 @@ async fn approve_refuses_a_remote_tool_before_any_command_is_built() {
             .as_deref()
             .and_then(|d| d.get("reason"))
             .and_then(Value::as_str),
-        Some("tool_not_allowed")
+        Some("destination_not_recorded")
     );
+    assert!(!built.load(std::sync::atomic::Ordering::SeqCst));
+
+    // A phone approve without a call is refused before the approve closure runs.
+    let built = std::sync::atomic::AtomicBool::new(false);
+    let err = host_approval_forward_command(
+        TokenScope::Phone,
+        "approve",
+        "apr_1",
+        None,
+        None,
+        || async {
+            built.store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok(json!({ "type": "approval_approve" }))
+        },
+    )
+    .await
+    .unwrap_err();
+    assert_eq!((err.status, err.code.as_str()), (403, "forbidden"));
     assert!(!built.load(std::sync::atomic::Ordering::SeqCst));
 
     // A local tool on the allowed list still builds the approve command.

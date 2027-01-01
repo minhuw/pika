@@ -158,23 +158,34 @@ fn phone_refusal_checks_each_condition_in_order() {
     assert_eq!(phone_refusal(&call("document_edit", "open")), None);
     assert_eq!(phone_refusal(&call("recall_search", "open")), None);
 
-    // Only the allowed tools pass; remote tools wait for R1, even with a recorded destination.
+    // Remote MCP calls and web search are allowed once a destination is recorded.
     let mut remote = call("cloud_mcp_call", "open");
     remote.destination = destination();
-    assert_eq!(phone_refusal(&remote), Some("tool_not_allowed"));
-    for tool in [
-        "cloud_mcp_call",
-        "mcp__github__create_issue",
-        "mcp__magpie_web_search__web_search",
-        "cloud_mcp_list_tools",
-        "new_remote_tool",
-    ] {
+    assert_eq!(phone_refusal(&remote), None);
+    let mut search = call("mcp__magpie_web_search__web_search", "open");
+    search.destination = Some(ApprovalDestination {
+        server_id: None,
+        url: "https://magpie.example.com/mcp/magpie/web-search".into(),
+        query: false,
+    });
+    assert_eq!(phone_refusal(&search), None);
+    // Everything else, including a new remote tool, stays refused.
+    for tool in ["mcp__github__create_issue", "cloud_mcp_list_tools", "new_remote_tool"] {
         assert_eq!(
             phone_refusal(&call(tool, "open")),
             Some("tool_not_allowed"),
             "{tool}"
         );
     }
+    // A remote tool without a recorded destination is refused.
+    assert_eq!(
+        phone_refusal(&call("cloud_mcp_call", "open")),
+        Some("destination_not_recorded")
+    );
+    assert_eq!(
+        phone_refusal(&call("mcp__magpie_web_search__web_search", "open")),
+        Some("destination_not_recorded")
+    );
 
     // State is checked first: anything not open is already answered, expired or running.
     for state in ["executing", "completed", "denied", "expired", "cancelled", "unknown"] {

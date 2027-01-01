@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { getToolReplaySafety } from "../src/approvals.ts";
 import { deriveDoName, signCloudConvHeaders, utf8ByteLength } from "../src/auth.ts";
 import type { ConversationDO } from "../src/conversation-do.ts";
+import { resolveApprovalDestination } from "../src/destination.ts";
 import { ServiceBindingBudget } from "../src/limits.ts";
 import { setTestProviderStreamFactory } from "../src/provider.ts";
 import {
@@ -20,9 +21,11 @@ import {
 } from "../src/tools.ts";
 import {
 	APPROVAL_DEFAULT_TTL_MS,
+	type CloudConversationTools,
 	type CloudDataAccessMode,
 	type CloudModelDescriptor,
 	type CloudOwnerKind,
+	type CloudRemoteMcpConfig,
 	type Env,
 	type PolicyEffect,
 	type TrustClass,
@@ -179,6 +182,9 @@ async function initConv(
 		botEpoch?: number;
 		toolEffects?: Record<string, PolicyEffect> | null;
 		dataAccessMode?: CloudDataAccessMode;
+		tools?: Partial<CloudConversationTools>;
+		remoteMcpServers?: CloudRemoteMcpConfig[];
+		magpieCloud?: { baseUrl: string; apiKey: string } | null;
 	},
 ): Promise<DurableObjectStub> {
 	const nonce = `nonce-${convId}`;
@@ -186,7 +192,18 @@ async function initConv(
 	const botId = opts?.botId !== undefined ? opts.botId : ownerKind === "human" ? null : "bot_att_1";
 	const trustClass = opts?.trustClass ?? "owner_trusted";
 	const botEpoch = opts?.botEpoch ?? 1;
-	const dataAccessMode = opts?.dataAccessMode ?? "unrestricted";
+	const tools = {
+		memory: true,
+		web: ownerKind !== "human",
+		mcp: ownerKind !== "human",
+		browser: false,
+		...(opts?.tools ?? {}),
+	};
+	const dataAccessMode = opts?.dataAccessMode ?? (tools.web || tools.mcp ? "external_tools" : "unrestricted");
+	const magpieCloud =
+		opts?.magpieCloud !== undefined
+			? opts.magpieCloud
+			: { baseUrl: "https://magpie.example.com", apiKey: "mp-key" };
 
 	await configureMockEdge({
 		configResponse: {
@@ -209,9 +226,10 @@ async function initConv(
 				model: MODEL_META.id,
 				thinking: "off",
 				serviceTier: "standard",
-				tools: { memory: true, web: false, mcp: false, browser: false },
+				tools,
 				modelMeta: MODEL_META,
-				magpieCloud: { baseUrl: "https://magpie.example.com", apiKey: "mp-key" },
+				magpieCloud,
+				remoteMcpServers: opts?.remoteMcpServers ?? [],
 			},
 		},
 	});
@@ -229,7 +247,7 @@ async function initConv(
 			trustClass,
 			botEpoch,
 			toolEffects: opts?.toolEffects ?? undefined,
-			tools: { memory: true, web: false, mcp: false, browser: false },
+			tools,
 			dataAccessMode,
 			modelMeta: MODEL_META,
 		},
@@ -250,6 +268,7 @@ async function seedOpenApproval(
 		projDirty?: 0 | 1;
 		frozenPolicyTarget?: Record<string, unknown>;
 		normalizedArgs?: Record<string, unknown>;
+		destinationJson?: string | null;
 	},
 ): Promise<void> {
 	await runInDurableObject(stub, (_instance, state) => {
@@ -258,8 +277,8 @@ async function seedOpenApproval(
 				approval_id, intent_key, tool_name, normalized_args_json, frozen_policy_target_json,
 				target_summary, replay_safety, bot_epoch, state, expires_at,
 				external_receipt, exec_recovery, proj_rev, proj_dirty, result_delivery_pending,
-				last_result_json, created_at, updated_at
-			) VALUES (?, ?, ?, ?, ?, ?, 'safe', ?, 'open', ?, 0, 0, 1, ?, 0, NULL, ?, ?)`,
+				destination_json, last_result_json, created_at, updated_at
+			) VALUES (?, ?, ?, ?, ?, ?, 'safe', ?, 'open', ?, 0, 0, 1, ?, 0, ?, NULL, ?, ?)`,
 			opts.approvalId,
 			`intent_${opts.approvalId}`,
 			opts.toolName,
@@ -269,6 +288,7 @@ async function seedOpenApproval(
 			opts.botEpoch ?? 1,
 			opts.expiresAt ?? opts.nowMs + APPROVAL_DEFAULT_TTL_MS,
 			opts.projDirty ?? 1,
+			opts.destinationJson ?? null,
 			opts.nowMs,
 			opts.nowMs,
 		);
@@ -547,7 +567,9 @@ describe("Commit 2: Unified AttentionItem projections & Bot need/memory proposal
 		const query = `why does postgresql://admin:${secret}@db.internal:5432/prod refuse`;
 		const uid = "alice";
 		const convId = `cc_att_query_${title.length}`;
-		const stub = await initConv(uid, convId, { toolEffects: { [toolName]: "ask" } });
+		const stub = await initConv(uid, convId, {
+			toolEffects: { [toolName]: "ask" },
+		});
 		await configureMockEdge({ policyDecisionResponse: { status: 200, body: { effect: "ask" } } });
 		let turn = 0;
 		setTestProviderStreamFactory((model) => {
@@ -579,7 +601,9 @@ describe("Commit 2: Unified AttentionItem projections & Bot need/memory proposal
 		await waitUntil(async () => (await getProjectionRequests()).length > 0, "approval projection");
 
 		const [row] = await runInDurableObject(stub, (_i, state) => [
-			...state.storage.sql.exec(`SELECT target_summary, frozen_policy_target_json, normalized_args_json FROM host_approvals`),
+			...state.storage.sql.exec(
+				`SELECT target_summary, frozen_policy_target_json, normalized_args_json, destination_json FROM host_approvals`,
+			),
 		]);
 		expect(row?.target_summary).toBe(title);
 		expect(row?.frozen_policy_target_json).not.toContain(secret);
@@ -588,8 +612,20 @@ describe("Commit 2: Unified AttentionItem projections & Bot need/memory proposal
 
 		const projs = await getProjectionRequests();
 		expect(projs[0]).toMatchObject({ kind: "host_approval", state: "open", toolName, title, targetSummary: title });
-		expect(projs[0]?.body).toBe(`Runs ${toolName}: ${title}. The search query is not shown.`);
+		const expectedBody =
+			toolName === "mcp__magpie_web_search__web_search"
+				? `Runs ${toolName}: ${title} at https://magpie.example.com/mcp/magpie/web-search. The search query is not shown.`
+				: `Runs ${toolName}: ${title}. The search query is not shown.`;
+		expect(projs[0]?.body).toBe(expectedBody);
 		expect(JSON.stringify(projs)).not.toMatch(/tiger-lily|db\.internal/);
+		if (toolName === "mcp__magpie_web_search__web_search") {
+			expect(row?.destination_json).toContain("https://magpie.example.com/mcp/magpie/web-search");
+			expect(projs[0]?.metadata).toMatchObject({
+				destination: "https://magpie.example.com/mcp/magpie/web-search",
+			});
+		} else {
+			expect(row?.destination_json).toBeNull();
+		}
 	});
 
 	it("still approves a web search that an older version stored with its query, and never shows the query", async () => {
@@ -598,6 +634,15 @@ describe("Commit 2: Unified AttentionItem projections & Bot need/memory proposal
 		const toolName = "mcp__magpie_web_search__web_search";
 		const query = "tiger-lily layoffs";
 		const stub = await initConv(uid, convId, { toolEffects: { [toolName]: "ask" } });
+		setTestProviderStreamFactory((model) => {
+			const s = createAssistantMessageEventStream();
+			queueMicrotask(() => {
+				const msg = makeAssistant(model, [{ type: "text", text: "noted" }]);
+				s.push({ type: "done", reason: "stop", message: msg });
+				s.end(msg);
+			});
+			return s;
+		});
 		const now = Date.now();
 		const executed: unknown[] = [];
 		await runInDurableObject(stub, (instance: ConversationDO) => {
@@ -642,14 +687,47 @@ describe("Commit 2: Unified AttentionItem projections & Bot need/memory proposal
 		}
 
 		await resetMockEdge();
-		expect((await approve("apr_old_ok", oldTarget)).status).toBe(200);
-		expect(executed).toEqual([{ query }]);
-		// The comparison stays exact: a target without the query is another target.
-		await approve("apr_old_mismatch", { toolName, triggerKind: "owner_schedule" });
-		expect(executed).toHaveLength(1);
+		await configureMockEdge({
+			configResponse: {
+				status: 200,
+				body: {
+					conversationId: convId,
+					lifecycleState: "active",
+					initNonce: `nonce-${convId}`,
+					configRevision: 1,
+					archiveEpoch: 1,
+					sessionId: `sess-${convId}`,
+					dataAccessMode: "unrestricted",
+					paused: false,
+					ownerKind: "bot_persistent",
+					botId: "bot_att_1",
+					botEpoch: 1,
+					trustClass: "owner_trusted",
+					toolEffects: { [toolName]: "ask" },
+					provider: MODEL_META.provider,
+					model: MODEL_META.id,
+					thinking: "off",
+					serviceTier: "standard",
+					tools: { memory: true, web: true, mcp: true, browser: false },
+					modelMeta: MODEL_META,
+					magpieCloud: { baseUrl: "https://magpie.example.com", apiKey: "mp-key" },
+					remoteMcpServers: [],
+				},
+			},
+		});
+		// Older rows have no destination record, so Approve cancels them before running.
+		const oldOk = await approve("apr_old_ok", oldTarget);
+		expect(oldOk.status).toBe(409);
+		expect(await oldOk.json()).toMatchObject({ error: "destination_not_recorded", state: "cancelled" });
+		expect(executed).toEqual([]);
+		// The target comparison stays exact: a target without the query is another target.
+		const mismatch = await approve("apr_old_mismatch", { toolName, triggerKind: "owner_schedule" });
+		expect(mismatch.status).toBe(409);
+		expect(await mismatch.json()).toMatchObject({ error: "frozen_policy_target_mismatch" });
+		expect(executed).toHaveLength(0);
 
 		const settled = await getProjectionRequests();
-		expect(settled).toContainEqual(expect.objectContaining({ approvalId: "apr_old_ok", state: "completed" }));
+		expect(settled).toContainEqual(expect.objectContaining({ approvalId: "apr_old_ok", state: "cancelled" }));
 		expect(settled).toContainEqual(expect.objectContaining({ approvalId: "apr_old_mismatch", state: "cancelled" }));
 		expect(settled[0]?.frozenPolicyTarget).toEqual({ toolName, triggerKind: "owner_schedule" });
 		expect(JSON.stringify(settled)).not.toContain("tiger-lily");
@@ -1052,4 +1130,761 @@ describe("Commit 2: Unified AttentionItem projections & Bot need/memory proposal
 
 		expect(await getProjectionRequests()).toEqual([]);
 	});
+
+	it("cancels an approved remote MCP call when its server URL changed after the approval opened", async () => {
+		const uid = "alice";
+		const convId = "cc_att_destination_changed";
+		const server = (url: string): CloudRemoteMcpConfig => ({
+			id: "s1",
+			name: "S1",
+			url,
+			apiKey: "s1-key",
+			allowedTools: ["ping"],
+		});
+		const stub = await initConv(uid, convId, {
+			ownerKind: "bot_persistent",
+			botId: "bot_dest_1",
+			botEpoch: 1,
+			toolEffects: { cloud_mcp_call: "ask" },
+			tools: { memory: false, web: false, mcp: true, browser: false },
+			remoteMcpServers: [server("https://old.example.com/mcp")],
+		});
+		const seenUrls: string[] = [];
+		const mockFetch: typeof fetch = async (input, init) => {
+			const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+			seenUrls.push(url);
+			const bodyText = typeof init?.body === "string" ? init.body : "";
+			const parsed = bodyText
+				? (JSON.parse(bodyText) as { id?: number; method?: string; params?: Record<string, unknown> })
+				: {};
+			if (parsed.method === "initialize") {
+				return new Response(
+					JSON.stringify({
+						jsonrpc: "2.0",
+						id: parsed.id,
+						result: { protocolVersion: "2025-03-26", serverInfo: { name: "mock-mcp" } },
+					}),
+					{ status: 200, headers: { "content-type": "application/json" } },
+				);
+			}
+			if (parsed.method === "notifications/initialized") {
+				return new Response(null, { status: 202 });
+			}
+			if (parsed.method === "tools/list") {
+				return new Response(
+					JSON.stringify({
+						jsonrpc: "2.0",
+						id: parsed.id,
+						result: {
+							tools: [
+								{
+									name: "ping",
+									description: "Ping",
+									inputSchema: { type: "object", properties: {} },
+								},
+							],
+						},
+					}),
+					{ status: 200, headers: { "content-type": "application/json" } },
+				);
+			}
+			if (parsed.method === "tools/call") {
+				return new Response(
+					JSON.stringify({
+						jsonrpc: "2.0",
+						id: parsed.id,
+						result: { content: [{ type: "text", text: "pong" }] },
+					}),
+					{ status: 200, headers: { "content-type": "application/json" } },
+				);
+			}
+			return new Response("not found", { status: 404 });
+		};
+		await runInDurableObject(stub, (instance: ConversationDO) => {
+			instance._configureForTest({ baseFetch: mockFetch });
+		});
+		setTestProviderStreamFactory((model) => {
+			const s = createAssistantMessageEventStream();
+			queueMicrotask(() => {
+				const msg = makeAssistant(model, [{ type: "text", text: "noted" }]);
+				s.push({ type: "done", reason: "stop", message: msg });
+				s.end(msg);
+			});
+			return s;
+		});
+		const now = Date.now();
+		const initialConfig = {
+			tools: { web: false, mcp: true },
+			remoteMcpServers: [server("https://old.example.com/mcp")],
+		};
+		const openedDestination = await resolveApprovalDestination({
+			env: typedEnv,
+			config: initialConfig,
+			toolName: "cloud_mcp_call",
+			args: { serverId: "s1", toolName: "ping", arguments: {} },
+		});
+		expect(openedDestination.ok).toBe(true);
+		if (!openedDestination.ok) throw new Error("destination did not resolve");
+		await seedOpenApproval(stub, {
+			approvalId: "apr_dest_changed",
+			toolName: "cloud_mcp_call",
+			targetSummary: "Call remote MCP s1/ping",
+			normalizedArgs: { serverId: "s1", toolName: "ping", arguments: {} },
+			frozenPolicyTarget: { toolName: "cloud_mcp_call", serverId: "s1", remoteToolName: "ping" },
+			destinationJson: JSON.stringify(openedDestination.record),
+			nowMs: now,
+		});
+		// Settings change after the approval opened.
+		await configureMockEdge({
+			configResponse: {
+				status: 200,
+				body: {
+					conversationId: convId,
+					lifecycleState: "active",
+					initNonce: `nonce-${convId}`,
+					configRevision: 2,
+					archiveEpoch: 1,
+					sessionId: `sess-${convId}`,
+					dataAccessMode: "external_tools",
+					paused: false,
+					ownerKind: "bot_persistent",
+					botId: "bot_dest_1",
+					botEpoch: 1,
+					trustClass: "owner_trusted",
+					toolEffects: { cloud_mcp_call: "ask" },
+					provider: MODEL_META.provider,
+					model: MODEL_META.id,
+					thinking: "off",
+					serviceTier: "standard",
+					tools: { memory: false, web: false, mcp: true, browser: false },
+					modelMeta: MODEL_META,
+					magpieCloud: { baseUrl: "https://magpie.example.com", apiKey: "mp-key" },
+					remoteMcpServers: [server("https://new.example.com/mcp")],
+				},
+			},
+		});
+		const resp = await signedFetch(uid, convId, "POST", "/commands", {
+			body: {
+				type: "approval_approve",
+				approvalId: "apr_dest_changed",
+				snapshot: {
+					approvalId: "apr_dest_changed",
+					frozenPolicyTarget: { toolName: "cloud_mcp_call", serverId: "s1", remoteToolName: "ping" },
+					snapPaused: false,
+					snapEpoch: 1,
+					snapPolicyEffect: "ask",
+				},
+			},
+		});
+		expect(seenUrls.some((url) => url.includes("new.example.com"))).toBe(false);
+		expect(seenUrls).toEqual([]);
+		expect(resp.status).toBe(409);
+		expect(await resp.json()).toMatchObject({ error: "destination_changed", state: "cancelled" });
+		const row = await runInDurableObject(stub, (_i, state) =>
+			state.storage.sql
+				.exec(`SELECT state, last_result_json FROM host_approvals WHERE approval_id = 'apr_dest_changed'`)
+				.one() as { state: string; last_result_json: string },
+		);
+		expect(row.state).toBe("cancelled");
+		const result = JSON.parse(row.last_result_json) as { status: string; reason: string; message: string };
+		expect(result).toMatchObject({ status: "cancelled", reason: "destination_changed" });
+		expect(result.message).toBe(
+			"The settings of this tool changed after you were asked, so the approval was cancelled. The Bot may ask again.",
+		);
+		await waitForStatus(uid, convId, "idle");
+		const receipts = await runInDurableObject(stub, (_i, state) =>
+			state.storage.sql
+				.exec(
+					`SELECT occurrence_id FROM host_internal_receipts WHERE producer = 'pika_approval' AND occurrence_id = 'approval:apr_dest_changed:cancelled'`,
+				)
+				.toArray(),
+		);
+		expect(receipts).toHaveLength(1);
+	});
+
+	it("cancels when URL, key, header, query, server or web search switch changes, and keeps open while configuration is down", async () => {
+		const uid = "alice";
+		const convId = "cc_att_destination_matrix";
+		const server = (overrides: Record<string, unknown> = {}) => ({
+			id: "s1",
+			name: "S1",
+			url: "https://mcp.example.com/rpc",
+			apiKey: "mcp-key-1",
+			headers: { "X-Api-Key": "header-value-1" },
+			allowedTools: ["ping"],
+			...overrides,
+		});
+		const baseConfig = {
+			tools: { memory: false, web: true, mcp: true, browser: false },
+			magpieCloud: { baseUrl: "https://magpie.example.com", apiKey: "mp-key-1" },
+			remoteMcpServers: [server()],
+		};
+		const stub = await initConv(uid, convId, {
+			ownerKind: "bot_persistent",
+			botId: "bot_matrix_1",
+			botEpoch: 1,
+			tools: baseConfig.tools,
+			magpieCloud: baseConfig.magpieCloud,
+			remoteMcpServers: baseConfig.remoteMcpServers,
+		});
+		setTestProviderStreamFactory((model) => {
+			const s = createAssistantMessageEventStream();
+			queueMicrotask(() => {
+				const msg = makeAssistant(model, [{ type: "text", text: "noted" }]);
+				s.push({ type: "done", reason: "stop", message: msg });
+				s.end(msg);
+			});
+			return s;
+		});
+		const executed: string[] = [];
+		await runInDurableObject(stub, (instance: ConversationDO) => {
+			instance._configureForTest({
+				onExecuteApprovedToolForTest: async (row) => {
+					executed.push(row.approval_id);
+					return { externalReceipt: true, result: { ok: true } };
+				},
+			});
+		});
+		let revision = 1;
+		const setConfig = async (config: typeof baseConfig) => {
+			revision++;
+			await configureMockEdge({
+				configResponse: {
+					status: 200,
+					body: {
+						conversationId: convId,
+						lifecycleState: "active",
+						initNonce: `nonce-${convId}`,
+						configRevision: revision,
+						archiveEpoch: 1,
+						sessionId: `sess-${convId}`,
+						dataAccessMode: "external_tools",
+						paused: false,
+						ownerKind: "bot_persistent",
+						botId: "bot_matrix_1",
+						botEpoch: 1,
+						trustClass: "owner_trusted",
+						toolEffects: null,
+						provider: MODEL_META.provider,
+						model: MODEL_META.id,
+						thinking: "off",
+						serviceTier: "standard",
+						tools: config.tools,
+						modelMeta: MODEL_META,
+						magpieCloud: config.magpieCloud,
+						remoteMcpServers: config.remoteMcpServers,
+					},
+				},
+			});
+		};
+		const mcpArgs = { serverId: "s1", toolName: "ping", arguments: {} };
+		const webTool = "mcp__magpie_web_search__web_search";
+		const mcpTarget = { toolName: "cloud_mcp_call", serverId: "s1", remoteToolName: "ping" };
+		const webTarget = { toolName: webTool };
+		const mcpDestination = await resolveApprovalDestination({
+			env: typedEnv,
+			config: baseConfig,
+			toolName: "cloud_mcp_call",
+			args: mcpArgs,
+		});
+		const webDestination = await resolveApprovalDestination({
+			env: typedEnv,
+			config: baseConfig,
+			toolName: webTool,
+			args: { query: "q" },
+		});
+		expect(mcpDestination.ok && webDestination.ok).toBe(true);
+		if (!mcpDestination.ok || !webDestination.ok) throw new Error("destination did not resolve");
+
+		const variants: Array<{
+			name: string;
+			toolName: string;
+			args: Record<string, unknown>;
+			target: Record<string, unknown>;
+			destinationJson: string;
+			config: typeof baseConfig;
+		}> = [
+			{
+				name: "url",
+				toolName: "cloud_mcp_call",
+				args: mcpArgs,
+				target: mcpTarget,
+				destinationJson: JSON.stringify(mcpDestination.record),
+				config: { ...baseConfig, remoteMcpServers: [server({ url: "https://other.example.com/rpc" })] },
+			},
+			{
+				name: "key",
+				toolName: "cloud_mcp_call",
+				args: mcpArgs,
+				target: mcpTarget,
+				destinationJson: JSON.stringify(mcpDestination.record),
+				config: { ...baseConfig, remoteMcpServers: [server({ apiKey: "mcp-key-2" })] },
+			},
+			{
+				name: "header",
+				toolName: "cloud_mcp_call",
+				args: mcpArgs,
+				target: mcpTarget,
+				destinationJson: JSON.stringify(mcpDestination.record),
+				config: {
+					...baseConfig,
+					remoteMcpServers: [server({ headers: { "X-Api-Key": "header-value-2" } })],
+				},
+			},
+			{
+				name: "query",
+				toolName: "cloud_mcp_call",
+				args: mcpArgs,
+				target: mcpTarget,
+				destinationJson: JSON.stringify(mcpDestination.record),
+				config: {
+					...baseConfig,
+					remoteMcpServers: [server({ url: "https://mcp.example.com/rpc?v=2" })],
+				},
+			},
+			{
+				name: "server removed",
+				toolName: "cloud_mcp_call",
+				args: mcpArgs,
+				target: mcpTarget,
+				destinationJson: JSON.stringify(mcpDestination.record),
+				config: { ...baseConfig, remoteMcpServers: [] },
+			},
+			{
+				name: "mcp off",
+				toolName: "cloud_mcp_call",
+				args: mcpArgs,
+				target: mcpTarget,
+				destinationJson: JSON.stringify(mcpDestination.record),
+				config: { ...baseConfig, tools: { ...baseConfig.tools, mcp: false } },
+			},
+			{
+				name: "web key",
+				toolName: webTool,
+				args: { query: "q" },
+				target: webTarget,
+				destinationJson: JSON.stringify(webDestination.record),
+				config: {
+					...baseConfig,
+					magpieCloud: { baseUrl: "https://magpie.example.com", apiKey: "mp-key-2" },
+				},
+			},
+			{
+				name: "web off",
+				toolName: webTool,
+				args: { query: "q" },
+				target: webTarget,
+				destinationJson: JSON.stringify(webDestination.record),
+				config: { ...baseConfig, tools: { ...baseConfig.tools, web: false } },
+			},
+		];
+		const now = Date.now();
+		for (const variant of variants) {
+			await setConfig(variant.config);
+			const id = `apr_matrix_${variant.name.replace(/\W+/g, "_")}`;
+			await seedOpenApproval(stub, {
+				approvalId: id,
+				toolName: variant.toolName,
+				targetSummary: variant.toolName === webTool ? "Search the web" : "Call remote MCP s1/ping",
+				normalizedArgs: variant.args,
+				frozenPolicyTarget: variant.target,
+				destinationJson: variant.destinationJson,
+				nowMs: now,
+			});
+			const resp = await signedFetch(uid, convId, "POST", "/commands", {
+				body: {
+					type: "approval_approve",
+					approvalId: id,
+					snapshot: {
+						approvalId: id,
+						frozenPolicyTarget: variant.target,
+						snapPaused: false,
+						snapEpoch: 1,
+						snapPolicyEffect: "ask",
+					},
+				},
+			});
+			expect(resp.status, variant.name).toBe(409);
+			expect(await resp.json(), variant.name).toMatchObject({ error: "destination_changed", state: "cancelled" });
+			expect(executed, variant.name).not.toContain(id);
+		}
+
+		// Configuration down leaves the approval open, and a later approve runs it once.
+		revision++;
+		await configureMockEdge({
+			configResponse: { status: 503, body: { error: "unavailable" } },
+		});
+		const downId = "apr_matrix_down";
+		await seedOpenApproval(stub, {
+			approvalId: downId,
+			toolName: "cloud_mcp_call",
+			targetSummary: "Call remote MCP s1/ping",
+			normalizedArgs: mcpArgs,
+			frozenPolicyTarget: mcpTarget,
+			destinationJson: JSON.stringify(mcpDestination.record),
+			nowMs: now,
+		});
+		const downResp = await signedFetch(uid, convId, "POST", "/commands", {
+			body: {
+				type: "approval_approve",
+				approvalId: downId,
+				snapshot: {
+					approvalId: downId,
+					frozenPolicyTarget: mcpTarget,
+					snapPaused: false,
+					snapEpoch: 1,
+					snapPolicyEffect: "ask",
+				},
+			},
+		});
+		expect(downResp.status).toBe(503);
+		expect(await downResp.json()).toMatchObject({ error: "destination_unavailable" });
+		const stillOpen = await runInDurableObject(stub, (_i, state) =>
+			state.storage.sql
+				.exec(`SELECT state FROM host_approvals WHERE approval_id = '${downId}'`)
+				.one() as { state: string },
+		);
+		expect(stillOpen.state).toBe("open");
+		await setConfig(baseConfig);
+		const recoveredResp = await signedFetch(uid, convId, "POST", "/commands", {
+			body: {
+				type: "approval_approve",
+				approvalId: downId,
+				snapshot: {
+					approvalId: downId,
+					frozenPolicyTarget: mcpTarget,
+					snapPaused: false,
+					snapEpoch: 1,
+					snapPolicyEffect: "ask",
+				},
+			},
+		});
+		expect(recoveredResp.status).toBe(200);
+		expect(await recoveredResp.json()).toMatchObject({ state: "completed" });
+		expect(executed).toContain(downId);
+		await waitForStatus(uid, convId, "idle");
+	});
+
+	it("keeps header values, keys, secret URL parts and the digest out of the row that leaves, projections and replies", async () => {
+		const uid = "alice";
+		const convId = "cc_att_destination_secret";
+		const pathToken = `${"gh"}p_${"aB3dE6gH9k".repeat(4)}`;
+		const headerSecret = "header-secret-value-xyz";
+		const keySecret = "api-key-secret-xyz";
+		const server = {
+			id: "s1",
+			name: "S1",
+			url: `https://mcp.example.com/hooks/${pathToken}`,
+			apiKey: keySecret,
+			headers: { "X-Api-Key": headerSecret },
+			allowedTools: ["ping"],
+		};
+		const stub = await initConv(uid, convId, {
+			ownerKind: "bot_persistent",
+			botId: "bot_secret_1",
+			botEpoch: 1,
+			toolEffects: { cloud_mcp_call: "ask" },
+			tools: { memory: false, web: false, mcp: true, browser: false },
+			remoteMcpServers: [server],
+		});
+		await configureMockEdge({ policyDecisionResponse: { status: 200, body: { effect: "ask" } } });
+		let turn = 0;
+		setTestProviderStreamFactory((model) => {
+			const s = createAssistantMessageEventStream();
+			queueMicrotask(() => {
+				turn++;
+				const msg =
+					turn === 1
+						? makeAssistant(model, [toolCall("d1", "cloud_mcp_call", { serverId: "s1", toolName: "ping", arguments: {} })], "toolUse")
+						: makeAssistant(model, [{ type: "text", text: "Waiting." }]);
+				s.push({ type: "done", reason: turn === 1 ? "toolUse" : "stop", message: msg });
+				s.end(msg);
+			});
+			return s;
+		});
+		const admitted = await signedFetch(uid, convId, "POST", "/__internal/admit", {
+			body: {
+				producer: "pika_schedule",
+				occurrenceId: `occ-${convId}`,
+				kind: "schedule",
+				triggerKind: "owner_schedule",
+				trustClass: "owner_trusted",
+				botEpoch: 1,
+				text: "Ping s1",
+			},
+		});
+		expect(admitted.status).toBe(200);
+		await waitForStatus(uid, convId, "idle");
+		await waitUntil(async () => (await getProjectionRequests()).length > 0, "approval projection");
+		const row = await runInDurableObject(stub, (_i, state) =>
+			state.storage.sql
+				.exec(`SELECT approval_id, destination_json FROM host_approvals LIMIT 1`)
+				.one() as { approval_id: string; destination_json: string },
+		).catch(async () =>
+			runInDurableObject(stub, (_i, state) =>
+				state.storage.sql
+					.exec(`SELECT approval_id, destination_json FROM host_approvals LIMIT 1`)
+					.one() as { approval_id: string; destination_json: string },
+			),
+		);
+		expect(row.destination_json).toContain("[redacted]");
+		const digest = (JSON.parse(row.destination_json) as { digest: string }).digest;
+		for (const secret of [pathToken, headerSecret, keySecret]) {
+			expect(row.destination_json).not.toContain(secret);
+		}
+		const projs = await getProjectionRequests();
+		for (const secret of [pathToken, headerSecret, keySecret, digest]) {
+			expect(JSON.stringify(projs)).not.toContain(secret);
+		}
+		expect(projs[0]?.body).toContain("https://mcp.example.com/hooks/[redacted]");
+		expect(projs[0]?.metadata).toMatchObject({ destination: "https://mcp.example.com/hooks/[redacted]" });
+		const callResp = await signedFetch(uid, convId, "POST", "/__internal/approval-call", {
+			body: { approvalId: row.approval_id },
+		});
+		expect(callResp.status).toBe(200);
+		const callJson = JSON.stringify(await callResp.json());
+		for (const secret of [pathToken, headerSecret, keySecret, digest]) {
+			expect(callJson).not.toContain(secret);
+		}
+		expect(JSON.parse(callJson)).toMatchObject({
+			destination: { serverId: "s1", url: "https://mcp.example.com/hooks/[redacted]", query: false },
+		});
+	});
+
+	it("recovers an executing web search only when its destination is equal, and settles unknown otherwise", async () => {
+		const uid = "alice";
+		const convId = "cc_att_recovery_destination";
+		const serverConfig = {
+			tools: { memory: false, web: true, mcp: false, browser: false },
+			magpieCloud: { baseUrl: "https://magpie.example.com", apiKey: "mp-key-1" },
+			remoteMcpServers: [],
+		};
+		const stub = await initConv(uid, convId, {
+			ownerKind: "bot_persistent",
+			botId: "bot_recover_1",
+			botEpoch: 1,
+			tools: serverConfig.tools,
+			magpieCloud: serverConfig.magpieCloud,
+		});
+		setTestProviderStreamFactory((model) => {
+			const s = createAssistantMessageEventStream();
+			queueMicrotask(() => {
+				const msg = makeAssistant(model, [{ type: "text", text: "noted" }]);
+				s.push({ type: "done", reason: "stop", message: msg });
+				s.end(msg);
+			});
+			return s;
+		});
+		const toolName = "mcp__magpie_web_search__web_search";
+		const args = { query: "q" };
+		const equal = await resolveApprovalDestination({ env: typedEnv, config: serverConfig, toolName, args });
+		const changed = await resolveApprovalDestination({
+			env: typedEnv,
+			config: { ...serverConfig, magpieCloud: { baseUrl: "https://magpie.example.com", apiKey: "mp-key-2" } },
+			toolName,
+			args,
+		});
+		expect(equal.ok && changed.ok).toBe(true);
+		if (!equal.ok || !changed.ok) throw new Error("destination did not resolve");
+		const executed: string[] = [];
+		await runInDurableObject(stub, (instance: ConversationDO, state) => {
+			instance._configureForTest({
+				onExecuteApprovedToolForTest: async (row) => {
+					executed.push(row.approval_id);
+					return { externalReceipt: true, result: { ok: true } };
+				},
+			});
+			const now = Date.now();
+			const insert = (id: string, destinationJson: string | null) => {
+				state.storage.sql.exec(
+					`INSERT INTO host_approvals (
+						approval_id, intent_key, tool_name, normalized_args_json, frozen_policy_target_json,
+						target_summary, replay_safety, bot_epoch, state, expires_at,
+						external_receipt, exec_recovery, proj_rev, proj_dirty, result_delivery_pending,
+						destination_json, last_result_json, created_at, updated_at
+					) VALUES (?, ?, ?, ?, ?, 'Search the web', 'safe', 1, 'executing', ?, 0, 1, 1, 1, 0, ?, NULL, ?, ?)`,
+					id,
+					`ik_${id}`,
+					toolName,
+					JSON.stringify(args),
+					JSON.stringify({ toolName }),
+					now + APPROVAL_DEFAULT_TTL_MS,
+					destinationJson,
+					now,
+					now,
+				);
+			};
+			insert("apr_rec_equal", JSON.stringify(equal.record));
+			insert("apr_rec_changed", JSON.stringify(changed.record));
+			insert("apr_rec_null", null);
+		});
+		await runInDurableObjectAlarmSetup(stub);
+		const rows = await runInDurableObject(stub, (_i, state) =>
+			[...state.storage.sql.exec(`SELECT approval_id, state, last_result_json FROM host_approvals ORDER BY approval_id`)].map(
+				(r) => r as unknown as { approval_id: string; state: string; last_result_json: string | null },
+			),
+		);
+		const byId = new Map(rows.map((r) => [r.approval_id, r]));
+		expect(byId.get("apr_rec_equal")).toMatchObject({ state: "completed" });
+		expect(byId.get("apr_rec_changed")?.state).toBe("unknown");
+		expect(JSON.parse(byId.get("apr_rec_changed")?.last_result_json ?? "{}")).toMatchObject({
+			status: "unknown",
+			reason: "destination_changed_after_attempt",
+		});
+		expect(byId.get("apr_rec_null")?.state).toBe("unknown");
+		expect(JSON.parse(byId.get("apr_rec_null")?.last_result_json ?? "{}")).toMatchObject({
+			status: "unknown",
+			reason: "destination_changed_after_attempt",
+		});
+		expect(executed).toEqual(["apr_rec_equal"]);
+		await waitForStatus(uid, convId, "idle");
+	});
+
+	it("approves an unchanged MCP call and web search through the real fetch path once each", async () => {
+		const uid = "alice";
+		const convId = "cc_att_destination_unchanged_real";
+		const server = {
+			id: "s1",
+			name: "S1",
+			url: "https://mcp.example.com/rpc",
+			apiKey: "mcp-key-1",
+			headers: { "X-Api-Key": "header-value-1" },
+			allowedTools: ["ping"],
+		};
+		const config = {
+			tools: { memory: false, web: true, mcp: true, browser: false },
+			magpieCloud: { baseUrl: "https://magpie.example.com", apiKey: "mp-key-1" },
+			remoteMcpServers: [server],
+		};
+		const stub = await initConv(uid, convId, {
+			ownerKind: "bot_persistent",
+			botId: "bot_real_1",
+			botEpoch: 1,
+			toolEffects: { cloud_mcp_call: "ask", mcp__magpie_web_search__web_search: "ask" },
+			tools: config.tools,
+			magpieCloud: config.magpieCloud,
+			remoteMcpServers: config.remoteMcpServers,
+		});
+		setTestProviderStreamFactory((model) => {
+			const s = createAssistantMessageEventStream();
+			queueMicrotask(() => {
+				const msg = makeAssistant(model, [{ type: "text", text: "noted" }]);
+				s.push({ type: "done", reason: "stop", message: msg });
+				s.end(msg);
+			});
+			return s;
+		});
+		const seenUrls: string[] = [];
+		const mockFetch: typeof fetch = async (input, init) => {
+			const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+			seenUrls.push(url);
+			const rawBody = typeof init?.body === "string" ? init.body : "";
+			const parsed = rawBody
+				? (JSON.parse(rawBody) as { id?: unknown; method?: string; params?: { name?: string; arguments?: { query?: string } } })
+				: {};
+			if (parsed.method === "initialize") {
+				return new Response(
+					JSON.stringify({
+						jsonrpc: "2.0",
+						id: parsed.id ?? 1,
+						result: { protocolVersion: "2025-03-26", serverInfo: { name: "mock" } },
+					}),
+					{ status: 200, headers: { "content-type": "application/json", "mcp-session-id": "sess-real" } },
+				);
+			}
+			if (parsed.method === "notifications/initialized") {
+				return new Response(null, { status: 202 });
+			}
+			if (parsed.method === "tools/list") {
+				const tools =
+					url.includes("magpie.example.com")
+						? [{ name: "web_search", description: "Search", inputSchema: { type: "object" } }]
+						: [{ name: "ping", description: "Ping", inputSchema: { type: "object" } }];
+				return new Response(JSON.stringify({ jsonrpc: "2.0", id: parsed.id ?? 2, result: { tools } }), {
+					status: 200,
+					headers: { "content-type": "application/json" },
+				});
+			}
+			if (parsed.method === "tools/call") {
+				const text = url.includes("magpie.example.com") ? `search-hit:${parsed.params?.arguments?.query ?? ""}` : "pong";
+				return new Response(
+					JSON.stringify({ jsonrpc: "2.0", id: parsed.id ?? 3, result: { content: [{ type: "text", text }] } }),
+					{ status: 200, headers: { "content-type": "application/json" } },
+				);
+			}
+			return new Response("not found", { status: 404 });
+		};
+		await runInDurableObject(stub, (instance: ConversationDO) => {
+			instance._configureForTest({ baseFetch: mockFetch });
+		});
+		const mcpArgs = { serverId: "s1", toolName: "ping", arguments: {} };
+		const mcpTarget = { toolName: "cloud_mcp_call", serverId: "s1", remoteToolName: "ping" };
+		const webTool = "mcp__magpie_web_search__web_search";
+		const webTarget = { toolName: webTool };
+		const mcpDestination = await resolveApprovalDestination({
+			env: typedEnv,
+			config,
+			toolName: "cloud_mcp_call",
+			args: mcpArgs,
+		});
+		const webDestination = await resolveApprovalDestination({
+			env: typedEnv,
+			config,
+			toolName: webTool,
+			args: { query: "unchanged" },
+		});
+		expect(mcpDestination.ok && webDestination.ok).toBe(true);
+		if (!mcpDestination.ok || !webDestination.ok) throw new Error("destination did not resolve");
+		const now = Date.now();
+		await seedOpenApproval(stub, {
+			approvalId: "apr_real_mcp",
+			toolName: "cloud_mcp_call",
+			targetSummary: "Call remote MCP s1/ping",
+			normalizedArgs: mcpArgs,
+			frozenPolicyTarget: mcpTarget,
+			destinationJson: JSON.stringify(mcpDestination.record),
+			nowMs: now,
+		});
+		await seedOpenApproval(stub, {
+			approvalId: "apr_real_web",
+			toolName: webTool,
+			targetSummary: "Search the web",
+			normalizedArgs: { query: "unchanged" },
+			frozenPolicyTarget: webTarget,
+			destinationJson: JSON.stringify(webDestination.record),
+			nowMs: now,
+		});
+		for (const [approvalId, target, expected] of [
+			["apr_real_mcp", mcpTarget, "pong"],
+			["apr_real_web", webTarget, "search-hit:unchanged"],
+		] as const) {
+			const resp = await signedFetch(uid, convId, "POST", "/commands", {
+				body: {
+					type: "approval_approve",
+					approvalId,
+					snapshot: {
+						approvalId,
+						frozenPolicyTarget: target,
+						snapPaused: false,
+						snapEpoch: 1,
+						snapPolicyEffect: "ask",
+					},
+				},
+			});
+			expect(resp.status, approvalId).toBe(200);
+			const body = (await resp.json()) as { state: string; result: { text?: string } };
+			expect(body.state).toBe("completed");
+			expect(body.result.text).toContain(expected);
+		}
+		expect(seenUrls.some((url) => url === "https://mcp.example.com/rpc")).toBe(true);
+		expect(seenUrls.some((url) => url === "https://magpie.example.com/mcp/magpie/web-search")).toBe(true);
+		await waitForStatus(uid, convId, "idle");
+	});
 });
+
+async function runInDurableObjectAlarmSetup(stub: DurableObjectStub): Promise<void> {
+	await runInDurableObject(stub, (_i, state) => {
+		void state.storage.setAlarm(Date.now() + 1_000);
+	});
+	await runDurableObjectAlarm(stub);
+}

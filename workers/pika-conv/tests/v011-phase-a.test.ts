@@ -773,7 +773,7 @@ describe("RFC-016 Phase A & RFC-015 §5: ApprovalToolPark, InternalAdmissionInbo
 					) VALUES (?, ?, ?, '{}', ?, 'Test', ?, ?, 'open', ?, 0, 0, 1, 0, NULL, ?, ?)`,
 					opts.id,
 					`ik_${opts.id}`,
-					opts.replaySafety === "unsafe" ? "cloud_mcp_call" : "agent_spawn",
+					opts.replaySafety === "unsafe" ? "agent_stop" : "agent_spawn",
 					JSON.stringify(target),
 					opts.replaySafety,
 					epoch,

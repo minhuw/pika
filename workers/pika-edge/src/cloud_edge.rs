@@ -586,6 +586,9 @@ where
     F: FnOnce() -> Fut,
     Fut: std::future::Future<Output = Result<Value, ApiError>>,
 {
+    if scope == TokenScope::Phone && action == "approve" && call.is_none() {
+        return Err(ApiError::new(403, "forbidden"));
+    }
     if let Some(api) = phone_resolve_refusal(scope, action, "host_approval", call) {
         return Err(api);
     }

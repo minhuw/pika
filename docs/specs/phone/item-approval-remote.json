@@ -52,6 +52,6 @@
   },
   "phoneApprove": {
     "allowed": false,
-    "code": "tool_not_allowed"
+    "code": "destination_not_recorded"
   }
 }

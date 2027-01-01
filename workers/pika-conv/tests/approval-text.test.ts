@@ -275,6 +275,28 @@ describe("describeApproval", () => {
 		expect(text.body).toContain("1 more argument is not shown.");
 	});
 
+	it("shows the recorded destination in the body and metadata, even when the text is cut", () => {
+		const text = describeApproval({
+			toolName: "cloud_mcp_call",
+			args: { serverId: "github", toolName: "push", arguments: {} },
+			frozenPolicyTarget: { toolName: "cloud_mcp_call", serverId: "github", remoteToolName: "push" },
+			targetSummary: "Call remote MCP github/push",
+			destination: { serverId: "github", url: "https://host/path", query: true },
+		});
+		expect(text.body).toBe("Calls push on the remote MCP server github at https://host/path?….");
+		expect(text.metadata.destination).toBe("https://host/path");
+		const long = describeApproval({
+			toolName: "cloud_mcp_call",
+			args: { serverId: "github", toolName: "push", arguments: { note: "x".repeat(400) } },
+			frozenPolicyTarget: { toolName: "cloud_mcp_call", serverId: "github", remoteToolName: "push" },
+			targetSummary: "Call remote MCP github/push",
+			destination: { serverId: "github", url: "https://host/path", query: false },
+		});
+		expect(long.body.length).toBeLessThanOrEqual(APPROVAL_BODY_MAX_CHARS);
+		expect(long.body).toContain(" at https://host/path.");
+		expect(long.body.endsWith("1 more argument is not shown.")).toBe(true);
+	});
+
 	it("survives arguments that are missing or malformed", () => {
 		for (const args of [null, undefined, "x", [], { arguments: "x", serverId: 3 }]) {
 			const text = describeApproval({ toolName: "cloud_mcp_call", args, frozenPolicyTarget: null, targetSummary: "" });
