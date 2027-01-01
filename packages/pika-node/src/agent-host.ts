@@ -274,6 +274,7 @@ export type WorkerToParentMessage =
 	| { type: "command_reply"; reqId: string; ok: boolean; data?: Record<string, unknown>; code?: string; message?: string }
 	| { type: "process.control_reply"; reqId: string; ok: boolean; data?: AgentProcessControlResult; code?: string; message?: string }
 	| { type: "ui_request"; request: PendingAgentUIRequest }
+	| { type: "ui_request_closed"; requestId: string }
 	| { type: "review.call"; callId: string; request: ReviewCall }
 	| { type: "fff.call"; callId: string; method: string; params: Record<string, unknown> }
 	| { type: "agent.http"; callId: string; request: Omit<DaemonAgentHttpRequest, "signal"> }
@@ -2502,6 +2503,7 @@ async function runWorkerMain(): Promise<void> {
 				const entry = pendingUi.get(req.id);
 				if (!entry) return;
 				pendingUi.delete(req.id);
+				sendToParent({ type: "ui_request_closed", requestId: req.id });
 				if (entry.timer) clearTimeout(entry.timer);
 				if (pendingUi.size === 0 && runtime) {
 					emitStatus(isBusy ? "running" : "idle", runtime.session);

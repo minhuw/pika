@@ -3653,6 +3653,12 @@ export class AgentManager {
 				this.#broadcastStatus(session);
 				return;
 			}
+			case "ui_request_closed": {
+				if (!session.pendingRequests.delete(msg.requestId)) return;
+				this.#persistSessionNow(session);
+				this.#broadcastStatus(session);
+				return;
+			}
 			case "process.control_reply": {
 				const pending = this.#takePendingRequest<AgentProcessControlResult>(worker, msg.reqId);
 				if (!pending) return;

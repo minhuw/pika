@@ -9,6 +9,8 @@
  * 3. A late-attaching browser receives replayed cached `processes_state` AND `orchestration_state`.
  * 4. Worker crash/exit, hibernation, and linked-session rotation clear both cached snapshots.
  */
+import { writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { createEventBus } from "@earendil-works/pi-coding-agent";
 import { createAgentHostContext } from "@pika/agent-modules/host-context";
 import {
@@ -94,6 +96,45 @@ const realWorkerEnv = () =>
 		config: { sandbox: { enabled: false } },
 		agentOptions: { workerPath: REAL_AGENT_WORKER, injectFauxProvider: true, skipAgentModules: false },
 	});
+
+/**
+ * Real `agent-host` worker with one test-only extension tool that opens extension UI dialogs
+ * through `ctx.ui`, so the worker's real `requestUi` timeout timer can be driven end to end.
+ */
+function writeTimeoutQuestionWorker(dir: string): string {
+	const file = join(dir, "timeout-question-worker.mjs");
+	const agentHostUrl = new URL("../src/agent-host.ts", import.meta.url).href;
+	const manifestUrl = new URL("../../agent-modules/manifest.ts", import.meta.url).href;
+	writeFileSync(
+		file,
+		`import { fileURLToPath } from "node:url";
+const manifest = await import(${JSON.stringify(manifestUrl)});
+const realPikaModule = manifest.AGENT_MODULE_FACTORIES["./pika/index.ts"];
+manifest.AGENT_MODULE_FACTORIES["./pika/index.ts"] = (host) => {
+	const realFactory = realPikaModule(host);
+	return (pi) => {
+		realFactory(pi);
+		pi.registerTool({
+			name: "timed_questions",
+			label: "Timed Questions",
+			description: "Test-only pair of extension UI questions, the first with a timeout",
+			parameters: { type: "object", properties: {} },
+			async execute(_id, _params, _signal, _onUpdate, ctx) {
+				const first = ctx.ui.input("Timed question", undefined, { timeout: 150 });
+				const second = ctx.ui.confirm("Second question", "Proceed?");
+				const [a, b] = await Promise.all([first, second]);
+				return { content: [{ type: "text", text: JSON.stringify({ first: a, second: b }) }], details: {} };
+			},
+		});
+	};
+};
+process.argv[1] = fileURLToPath(${JSON.stringify(agentHostUrl)});
+await import(${JSON.stringify(agentHostUrl)});
+`,
+		"utf8",
+	);
+	return file;
+}
 
 describe("projectProcessesForWire hygiene & bounds", () => {
 	it("preserves raw statuses, strips host-only paths/keys, redacts secrets, and bounds rows/strings", () => {
@@ -687,6 +728,184 @@ describe("processes_state bridge (real agent-host + processes module)", () => {
 		const diag = await client.request<NodeDiagnosticsResult>("node.diagnostics", { includeLogs: false });
 		expect(diag.activeProcessesCount).toBe(0);
 	}, 90_000);
+
+	it("clears a question when abort ends the waiting turn", async () => {
+		const env = realWorkerEnv();
+		const client = env.connect("admin");
+		const { agent } = await client.request<{ agent: AgentInfo }>("agent.spawn", {
+			profile: { kind: "coding", cwd: env.workspace.dir },
+			name: "Question Abort",
+		});
+		await client.request("agent.attach", { agentId: agent.agentId });
+		await client.request("agent.command", {
+			agentId: agent.agentId,
+			command: {
+				type: "prompt",
+				message: `__FAUX_CALL_TOOL__ ask_user ${JSON.stringify({
+					title: "Decision",
+					questions: [{ id: "q1", prompt: "Which way?", options: [{ id: "a", label: "A" }, { id: "b", label: "B" }] }],
+				})}`,
+			},
+		});
+		const pending = await client.inbox.waitFor(
+			(m) =>
+				m.type === "agent.status" &&
+				(m.agent as AgentInfo).agentId === agent.agentId &&
+				(m.agent as AgentInfo).pendingRequests.length === 1,
+			15_000,
+			"one pending question",
+		);
+		expect((pending.agent as AgentInfo).pendingRequests[0]?.method).toBe("ask_user");
+		const beforeAbort = client.inbox.messages.length;
+		await client.request("agent.command", { agentId: agent.agentId, command: { type: "abort" } });
+		let idle: AgentInfo | undefined;
+		await until(
+			() => {
+				const status = client.inbox.messages
+					.slice(beforeAbort)
+					.find(
+						(m) =>
+							m.type === "agent.status" &&
+							(m.agent as AgentInfo).agentId === agent.agentId &&
+							(m.agent as AgentInfo).runState === "idle",
+					);
+				if (status) idle = status.agent as AgentInfo;
+				return status !== undefined;
+			},
+			15_000,
+			"idle after abort",
+		);
+		expect(idle?.pendingRequests).toEqual([]);
+	}, 60_000);
+
+	it("clears an answered question without a second status", async () => {
+		const env = realWorkerEnv();
+		const client = env.connect("admin");
+		const { agent } = await client.request<{ agent: AgentInfo }>("agent.spawn", {
+			profile: { kind: "coding", cwd: env.workspace.dir },
+			name: "Question Answered",
+		});
+		await client.request("agent.attach", { agentId: agent.agentId });
+		await client.request("agent.command", {
+			agentId: agent.agentId,
+			command: {
+				type: "prompt",
+				message: `__FAUX_CALL_TOOL__ ask_user ${JSON.stringify({
+					title: "Decision",
+					questions: [{ id: "q1", prompt: "Which way?", options: [{ id: "a", label: "A" }, { id: "b", label: "B" }] }],
+				})}`,
+			},
+		});
+		const pending = await client.inbox.waitFor(
+			(m) =>
+				m.type === "agent.status" &&
+				(m.agent as AgentInfo).agentId === agent.agentId &&
+				(m.agent as AgentInfo).pendingRequests.length === 1,
+			15_000,
+			"pending question to answer",
+		);
+		const requestId = (pending.agent as AgentInfo).pendingRequests[0]!.id;
+		const beforeAnswer = client.inbox.messages.length;
+		await client.request("agent.respond", {
+			agentId: agent.agentId,
+			requestId,
+			response: { answers: [{ questionId: "q1", selected: ["a"] }] },
+		});
+		let idle: AgentInfo | undefined;
+		await until(
+			() => {
+				const status = client.inbox.messages
+					.slice(beforeAnswer)
+					.find(
+						(m) =>
+							m.type === "agent.status" &&
+							(m.agent as AgentInfo).agentId === agent.agentId &&
+							(m.agent as AgentInfo).runState === "idle",
+					);
+				if (status) idle = status.agent as AgentInfo;
+				return status !== undefined;
+			},
+			15_000,
+			"idle after answer",
+		);
+		expect(idle?.pendingRequests).toEqual([]);
+	}, 60_000);
+
+	it("clears a timed-out real question without a second status while another stays pending", async () => {
+		const env = makeEnv({
+			server: null,
+			config: { sandbox: { enabled: false } },
+			agentOptions: { workerPath: REAL_AGENT_WORKER, injectFauxProvider: true, skipAgentModules: false },
+		});
+		env.restart({ agentOptions: { workerPath: writeTimeoutQuestionWorker(env.workspace.dir) } });
+		const client = env.connect("admin");
+		const { agent } = await client.request<{ agent: AgentInfo }>("agent.spawn", {
+			profile: { kind: "coding", cwd: env.workspace.dir },
+			name: "Two Questions Real",
+		});
+		await client.request("agent.attach", { agentId: agent.agentId });
+		const statusesFor = (): AgentInfo[] =>
+			client.inbox.messages
+				.filter((m) => m.type === "agent.status" && (m.agent as AgentInfo).agentId === agent.agentId)
+				.map((m) => m.agent as AgentInfo);
+
+		await client.request("agent.command", {
+			agentId: agent.agentId,
+			command: { type: "prompt", message: "__FAUX_CALL_TOOL__ timed_questions {}" },
+		});
+		// The confirm is requested last, so the worker's `waiting_approval` status is the last frame with both pending.
+		let baseline = -1;
+		await until(
+			() => {
+				baseline = statusesFor().findIndex(
+					(info) => info.runState === "waiting_approval" && info.pendingRequests.length === 2,
+				);
+				return baseline !== -1;
+			},
+			10_000,
+			"two real pending questions",
+		);
+		const bothPending = statusesFor()[baseline]!;
+		const [timedRequest, secondRequest] = bothPending.pendingRequests;
+		const timedId = timedRequest!.id;
+		const secondId = secondRequest!.id;
+		expect(bothPending.pendingRequests.map((r) => r.title)).toEqual(["Timed question", "Second question"]);
+		expect(timedRequest!.method).toBe("input");
+		expect("timeout" in timedRequest! ? timedRequest.timeout : undefined).toBe(150);
+
+		// The real worker's requestUi timeout timer closes only the timed request; its one `ui_request_closed`
+		// frame removes it from the daemon's pendingRequests with exactly one status and no duplicate after it.
+		await until(
+			() => statusesFor().slice(baseline + 1).some((info) => info.pendingRequests.length === 1),
+			10_000,
+			"timed-out question cleared while the second stays pending",
+		);
+		const afterTimeout = statusesFor().slice(baseline + 1);
+		expect(afterTimeout).toHaveLength(1);
+		expect(afterTimeout[0]).toMatchObject({ runState: "waiting_approval", pendingRequests: [{ id: secondId }] });
+		expect(afterTimeout[0]!.pendingRequests.some((r) => r.id === timedId)).toBe(false);
+		await new Promise((resolve) => setTimeout(resolve, 250));
+		expect(statusesFor().length).toBe(baseline + 2);
+
+		const beforeAnswer = statusesFor().length;
+		await client.request("agent.respond", {
+			agentId: agent.agentId,
+			requestId: secondId,
+			response: { confirmed: true },
+		});
+		let idle: AgentInfo | undefined;
+		await until(
+			() => {
+				idle = statusesFor()
+					.slice(beforeAnswer)
+					.find((info) => info.runState === "idle" && info.pendingRequests.length === 0);
+				return idle !== undefined;
+			},
+			10_000,
+			"idle after the remaining real question is answered",
+		);
+		expect(idle?.pendingRequests).toEqual([]);
+	}, 60_000);
 
 	it("excludes prior-owner rows after /new rotation", async () => {
 		const env = realWorkerEnv();
