@@ -3834,7 +3834,15 @@ export class AgentManager {
 				return;
 			}
 			case "relay.send": {
-				this.#options.relayBridge?.onSend(msg.handleId, msg.frame);
+				try {
+					this.#options.relayBridge?.onSend(msg.handleId, msg.frame);
+				} catch (error) {
+					const reason = errMsg(error);
+					this.#options.log(`refused relay frame from ${session.record.agentId}: ${reason}`);
+					worker.relayHandleIds.delete(msg.handleId);
+					this.#options.relayBridge?.onDisconnect(msg.handleId);
+					this.#sendToWorker(worker, { type: "relay.unsupported", handleId: msg.handleId, reason });
+				}
 				return;
 			}
 			case "relay.disconnect": {

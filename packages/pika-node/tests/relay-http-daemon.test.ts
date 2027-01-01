@@ -102,4 +102,45 @@ describe("daemon relay HTTP control", () => {
 		expect(afterTakeover.error).toBeUndefined();
 		expect(fetched).toHaveLength(2);
 	});
+
+	it("refuses forged relay.send control frames from a worker and forwards allowed frames bound to its session", async () => {
+		const env = createEnv();
+		const home = tempHome();
+		cleanups.push(() => home.cleanup());
+		const sent: Record<string, unknown>[] = [];
+		const relay = new RelayV2Client({
+			paths: home,
+			getServer: () => ({ url: "https://pika.example", credential: `pkn_${"a".repeat(43)}` }),
+			getCatalog: () => [],
+			deliverMessage: async () => {},
+			sendRaw: (frame) => {
+				sent.push(frame);
+				return true;
+			},
+		});
+		cleanups.push(() => relay.stop());
+		env.daemon.agents.setRelayBridge(relay.createWorkerBridge());
+		const c = env.connect("admin");
+		const triggerPath = join(env.workspace.dir, "forged-trigger");
+		const resultPath = join(env.workspace.dir, "forged-result.json");
+		process.env.PIKA_E2E_RELAY_TRIGGER = triggerPath;
+		process.env.PIKA_E2E_RELAY_RESULT = resultPath;
+		process.env.PIKA_E2E_RELAY_SCRIPT = "forged";
+		let agent: AgentInfo;
+		try {
+			agent = (
+				await c.request<{ agent: AgentInfo }>("agent.spawn", { profile: { kind: "coding", cwd: env.workspace.dir }, name: "forged" })
+			).agent;
+		} finally {
+			delete process.env.PIKA_E2E_RELAY_TRIGGER;
+			delete process.env.PIKA_E2E_RELAY_RESULT;
+			delete process.env.PIKA_E2E_RELAY_SCRIPT;
+		}
+		writeFileSync(triggerPath, "1");
+		await until(() => existsSync(resultPath), 10_000, "forged relay script");
+		await until(() => sent.some((frame) => frame.type === "state"), 5_000, "allowed state frame forwarded");
+		expect(sent.some((frame) => frame.type === "handoff")).toBe(false);
+		const state = sent.find((frame) => frame.type === "state");
+		expect(state).toEqual({ type: "state", state: "busy", fromSessionId: agent.sessionId });
+	});
 });

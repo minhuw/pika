@@ -105,6 +105,16 @@ async function runBotScript() {
 		};
 		if (process.env.PIKA_E2E_RELAY_SCRIPT === "rooms") {
 			await capture("rooms", async () => ({ items: await rooms.relayRooms() }));
+		} else if (process.env.PIKA_E2E_RELAY_SCRIPT === "forged") {
+			send({ type: "relay.connect", handleId: "rel-forged", hello: {} });
+			send({ type: "relay.send", handleId: "rel-forged", frame: { type: "handoff", sessionId: init.sessionId } });
+			send({ type: "relay.connect", handleId: "rel-state", hello: {} });
+			send({
+				type: "relay.send",
+				handleId: "rel-state",
+				frame: { type: "state", state: "busy", sessionId: "someone-else" },
+			});
+			result.forged = { sent: true };
 		} else {
 			await capture("rooms", async () => ({ items: await rooms.relayRooms() }));
 			await capture("target", () => rooms.roomDetail("target", 10));

@@ -251,7 +251,7 @@ Use a WebSocket client (for example `tokio-tungstenite`) against the real router
 
 Workers never receive `pkn_` credentials or process-global credential registries. `pika-node` passes `AgentHostContext` directly to `createModule(host)`:
 
-- `host.daemon.relay` multiplexes session connect/send/ack/state over the daemon's single `/api/node/ws` WebSocket and proxies `/api/node/relay/*` HTTP lookups.
+- `host.daemon.relay` multiplexes session connect/send/ack/state over the daemon's single `/api/node/ws` WebSocket and proxies `/api/node/relay/*` HTTP lookups. Worker-originated frames are restricted by type to `send`, `ack`, `state`, and `pong`; `fromSessionId` is bound to the worker's session, `sessionId` is stripped, and any other frame type (such as `handoff`, catalog, board, or room-control frames) is refused and not forwarded.
 - `host.config` supplies non-secret display `serverUrl`, `exclude` patterns, `disabled`, and `relay` settings (`sideAnswers`, `sideAnswerSeconds`).
 - `host.childSessionHooks` and `host.sessionModes` replace process-global `Symbol.for("pi-extensions.*")` slots.
 

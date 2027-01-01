@@ -62,6 +62,15 @@ function invalidRelayHttpPath(path: string): boolean {
 	return hasInvalidPathSegments(pathname);
 }
 
+/** Frame types a worker session Relay connection may send; everything else is daemon-owned. */
+export const WORKER_RELAY_FRAME_TYPES: ReadonlySet<string> = new Set(["send", "ack", "state", "pong"]);
+
+export function isAllowedWorkerRelayFrame(frame: unknown): frame is Record<string, unknown> {
+	if (!frame || typeof frame !== "object" || Array.isArray(frame)) return false;
+	const type = (frame as { type?: unknown }).type;
+	return typeof type === "string" && WORKER_RELAY_FRAME_TYPES.has(type);
+}
+
 const TERMINAL_WS_CODES = new Set([4401, 4403, 4410]);
 
 function clampUtf8(text: string, maxBytes: number): string {
@@ -837,11 +846,24 @@ export class RelayV2Client {
 			onSend: (handleId, frame) => {
 				const handle = this.#handles.get(handleId);
 				if (!handle) return;
-				const safe = sanitizeSessionUpsertFrame(frame);
+				if (!isAllowedWorkerRelayFrame(frame)) {
+					const type =
+						frame && typeof frame === "object" && !Array.isArray(frame)
+							? (frame as { type?: unknown }).type
+							: undefined;
+					const error = new Error(
+						`refused worker relay frame type ${JSON.stringify(type ?? null)} from session ${handle.sessionId}; only session relay frames may leave a worker`,
+					);
+					this.#log(`relay: ${error.message}`);
+					throw error;
+				}
+				// A worker may only speak for the session that owns this handle.
+				const { sessionId: _ignoredSessionId, ...rest } = frame;
+				const safe = { ...rest, fromSessionId: handle.sessionId };
 				if (this.#chatrooms.ingestFrame(handle.sessionId, safe, "out")) {
 					this.#options.onChatroomsChanged?.(handle.sessionId);
 				}
-				this.sendRaw({ ...safe, fromSessionId: safe.fromSessionId ?? handle.sessionId });
+				this.sendRaw(safe);
 			},
 			onDisconnect: (handleId) => {
 				this.#handles.delete(handleId);

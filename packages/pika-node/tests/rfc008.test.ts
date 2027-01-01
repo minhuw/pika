@@ -966,7 +966,7 @@ describe("RFC-008: Relay v2 agent.upsert / agent.sync / agent.remove / workspace
 		).toEqual([{ agentId: "a1", workspaceId: "ws-1", rooms: ["#ws-1"] }]);
 	});
 
-	it("emits agent.upsert, agent.remove, reconnect agent.sync, strips managed rooms on send, and applies workspace.sync", async () => {
+	it("emits agent.upsert, agent.remove, reconnect agent.sync, refuses worker control frames, and applies workspace.sync", async () => {
 		const received: Array<Record<string, unknown>> = [];
 		const sockets = new Set<WsSocket>();
 		const wss = new WebSocketServer({ host: "127.0.0.1", port: 0, path: "/api/node/ws" });
@@ -1153,33 +1153,31 @@ describe("RFC-008: Relay v2 agent.upsert / agent.sync / agent.remove / workspace
 		expect((wsBroadcast.agent as AgentInfo).workspaceId).toBe("ws-team-9");
 		expect(readSessionRows(home).find((a) => a.agent_id === coding.agentId)?.workspace_id).toBe("ws-team-9");
 
-		// 6. Managed-room safety: worker sending session.upsert.rooms with ws-*/proj-* has managed rooms stripped
+		// 6. Worker control/catalog frames are refused; allowed session frames are bound to the handle session.
 		bridge.onConnect(coding.agentId, rotId, "h-managed", {}, () => {}, () => {});
-		bridge.onSend("h-managed", {
-			type: "session.upsert",
-			sessions: [{ sessionId: rotId, rooms: ["#ws-team-9", "proj-abc", "#ops"] }],
-		});
+		expect(() =>
+			bridge.onSend("h-managed", {
+				type: "session.upsert",
+				sessions: [{ sessionId: rotId, rooms: ["#ws-team-9", "proj-abc", "#ops"] }],
+			}),
+		).toThrow(/refused worker relay frame/);
+		expect(() => bridge.onSend("h-managed", { type: "handoff", sessionId: rotId })).toThrow(/refused worker relay frame/);
+		bridge.onSend("h-managed", { type: "state", state: "busy", sessionId: "someone-else" });
 		await until(
-			() =>
-				received.some(
-					(f) =>
-						f.type === "session.upsert" &&
-						Array.isArray(f.sessions) &&
-						(f.sessions as Array<Record<string, unknown>>).some(
-							(s) => s.sessionId === rotId && Array.isArray(s.rooms) && (s.rooms as string[]).includes("#ops"),
-						),
-				),
+			() => received.some((f) => f.type === "state" && f.fromSessionId === rotId),
 			5_000,
-			"sanitized session.upsert",
+			"bound worker state frame",
 		);
-		const sentUpsert = received.find(
-			(f) =>
-				f.type === "session.upsert" &&
-				Array.isArray(f.sessions) &&
-				(f.sessions as Array<Record<string, unknown>>).some((s) => s.sessionId === rotId && Array.isArray(s.rooms)),
-		)!;
-		const sentRooms = ((sentUpsert.sessions as Array<{ rooms?: string[] }>)[0]?.rooms ?? []);
-		expect(sentRooms).toEqual(["#ops"]);
+		const stateFrame = received.find((f) => f.type === "state" && f.fromSessionId === rotId)!;
+		expect(stateFrame).toEqual({ type: "state", state: "busy", fromSessionId: rotId });
+		expect(
+			received.some(
+				(f) =>
+					f.type === "session.upsert" &&
+					Array.isArray(f.sessions) &&
+					(f.sessions as Array<Record<string, unknown>>).some((s) => s.sessionId === rotId && Array.isArray(s.rooms)),
+			),
+		).toBe(false);
 
 		// 7. Reconnect emits full agent.sync
 		const syncCountBefore = received.filter((f) => f.type === "agent.sync").length;
