@@ -151,7 +151,7 @@ describe("Chatrooms phone (<640px) layout invariants", () => {
 		}
 	});
 
-	it("keeps message time and 44px actions beside a long sender name below 640px while truncating the second name and project", () => {
+	it("keeps message time and 44px actions beside a long sender name below 640px while the name truncates and internal facts stay out", () => {
 		const msg: ChatMessage = {
 			id: "m-long",
 			at: new Date(Date.now() - 60_000).toISOString(),
@@ -200,20 +200,22 @@ describe("Chatrooms phone (<640px) layout invariants", () => {
 
 		const head = container.querySelector<HTMLElement>("[data-imessage-msg-head]")!;
 		expect(head).not.toBeNull();
-		expect(head.className).toContain("flex-wrap");
-		expect(head.className).toContain("max-sm:flex-nowrap");
+		expect(head.className).not.toContain("flex-wrap");
+		// The head keeps the width of three 44px actions free.
+		expect(head.className).toContain("max-sm:pr-[136px]");
 
-		const secondName = head.querySelector<HTMLElement>("[data-sender-title]")!;
-		const where = head.querySelector<HTMLElement>("[data-sender-where]")!;
-		expect(secondName.className).toContain("truncate");
-		expect(where.className).toContain("max-sm:truncate");
+		// Session title, project and machine stand in the message details.
+		expect(head.textContent).toMatch(/^visual-critic\d\d:\d\d$/);
+		expect(head.querySelector("[data-sender]")!.className).toContain("truncate");
 
 		const time = head.querySelector<HTMLElement>("time")!;
-		expect(time.className).toContain("max-sm:whitespace-nowrap");
-		const replyBtn = head.querySelector<HTMLButtonElement>('[data-imessage-reply="m-long"]')!;
-		const copyBtn = head.querySelector<HTMLButtonElement>('button[aria-label="Copy message"]')!;
-		expect(replyBtn.className).toContain("max-sm:h-11");
-		expect(copyBtn.className).toContain("max-sm:size-11");
+		expect(time.className).toContain("whitespace-nowrap");
+		expect(time.className).toContain("shrink-0");
+		const actions = container.querySelector<HTMLElement>("[data-message-actions]")!;
+		expect(actions.className).toContain("max-sm:opacity-100");
+		const buttons = [...actions.querySelectorAll<HTMLButtonElement>("button")];
+		expect(buttons.map((button) => button.getAttribute("aria-label"))).toEqual(["Reply", "Copy message", "Message details"]);
+		for (const button of buttons) expect(button.className).toContain("max-sm:size-11");
 	});
 
 	it("hides the byte counter below half capacity and shows it quietly at/above half, amber near the limit", () => {

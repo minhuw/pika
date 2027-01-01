@@ -323,30 +323,39 @@ describe("Messenger async error handling", () => {
 			await waitFor(() => expect($("[data-imessage-active-title]")?.textContent).toBe("#ops"), firstRender);
 
 			click("[data-imessage-manage-members]");
-			await waitSel('[data-imessage-represent-member="s-lead"]');
-			for (const [sel, dismiss] of [
-				['[data-imessage-represent-member="s-lead"]', true],
-				['[data-imessage-toggle-member="s-lead"]', true],
-				['[data-imessage-toggle-member="s-web"]', false],
-			] as const) {
-				const button = $<HTMLButtonElement>(sel)!;
-				fireEvent.click(button);
+			const lead = await waitSel('[data-imessage-member="s-lead"]');
+			for (const action of ["represent", "remove"]) {
+				const item = async () => {
+					fireEvent.contextMenu(lead, { clientX: 10, clientY: 10 });
+					return waitSel(`[data-menu-item="${action}"]`);
+				};
+				fireEvent.click(await item());
 				const err = await expectAlert("[data-imessage-member-error]", ["member mutation failed"]);
-				expect(button.disabled).toBe(false);
-				if (dismiss) {
-					fireEvent.click(within(err).getByRole("button", { name: "Dismiss member error" }));
-					expect($("[data-imessage-member-error]")).toBeNull();
-				}
+				const again = await item();
+				expect(again.matches(":disabled, [aria-disabled='true'], [data-disabled]")).toBe(false);
+				fireEvent.keyDown(again, { key: "Escape" });
+				await waitFor(() => expect($("[data-menu-item]")).toBeNull());
+				fireEvent.click(within(err).getByRole("button", { name: "Dismiss member error" }));
+				expect($("[data-imessage-member-error]")).toBeNull();
 			}
+			click("[data-imessage-add-agent]");
+			const add = await waitSel<HTMLButtonElement>('[data-imessage-toggle-member="s-web"]');
+			fireEvent.click(add);
+			await expectAlert("[data-imessage-add-error]", ["member mutation failed"]);
+			expect($<HTMLButtonElement>('[data-imessage-toggle-member="s-web"]')!.disabled).toBe(false);
+			fireEvent.keyDown(screen.getByRole("dialog", { name: "Add agent to #ops" }), { key: "Escape" });
+			await waitFor(() => expect($("[data-imessage-add-members]")).toBeNull());
 
-			click("[data-imessage-edit-topic]");
+			click("[data-imessage-room-menu]");
+			fireEvent.click(await waitSel("[data-imessage-edit-topic]"));
 			const topicInput = screen.getByLabelText("Room topic") as HTMLInputElement;
 			fireEvent.change(topicInput, { target: { value: "New topic" } });
 			fireEvent.submit(topicInput.closest("form")!);
 			await expectAlert("[data-imessage-topic-error]", ["topic save failed"]);
 			expect(within(topicInput.closest("form")!).getByRole("button", { name: "Save" }).hasAttribute("disabled")).toBe(false);
 
-			click("[data-imessage-delete-room-ask]");
+			click("[data-imessage-room-menu]");
+			fireEvent.click(await waitSel("[data-imessage-delete-room-ask]"));
 			const confirmDelete = $<HTMLButtonElement>("[data-imessage-delete-room]")!;
 			fireEvent.click(confirmDelete);
 			await expectAlert("[data-imessage-delete-error]", ["delete room failed"]);

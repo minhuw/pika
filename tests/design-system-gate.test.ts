@@ -35,6 +35,7 @@ const GUARDED_WORKSPACE_FILES = [
 	"apps/web/src/nodes/workspace/LspReferenceDrawer.tsx",
 	"apps/web/src/nodes/workspace/LspTargetView.tsx",
 	"apps/web/src/components/settings/NodeLspSettingsPanel.tsx",
+	"apps/web/src/components/DocumentEmbed.tsx",
 	"apps/web/src/components/Messenger.tsx",
 	"apps/web/src/components/messenger/Sidebar.tsx",
 	"apps/web/src/components/messenger/ThreadHeader.tsx",

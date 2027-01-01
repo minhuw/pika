@@ -28,10 +28,12 @@ export interface AgentFaceProps {
 	agent: AgentInfo;
 	placement?: Placement | undefined;
 	node?: string | undefined;
-	/** 24 px in rows and project headers, 32 px in the hover card, 42 px in Settings pack previews. */
-	dim?: 24 | 32 | 42;
+	/** 24 px in rows and project headers, 28 px beside a message, 32 px in the hover card, 42 px in Settings pack previews. */
+	dim?: 24 | 28 | 32 | 42;
 	/** Alias of `dim`. */
-	size?: 24 | 32 | 42;
+	size?: 24 | 28 | 32 | 42;
+	/** `off` says who and not how: the art fills the disc, without a ring, a cutout or a dimmed rest. */
+	ring?: "live" | "off";
 	offline?: boolean;
 	/** Force the official model-logo disc regardless of the active avatar pack (e.g. nested subagent rows). */
 	packOverride?: "model" | undefined;
@@ -275,8 +277,9 @@ function useLiveTelemetry(
 }
 
 export interface FaceDiscProps {
-	dim: 24 | 32 | 42;
-	ring?: AgentRing | undefined;
+	dim: 24 | 28 | 32 | 42;
+	/** `off`: the picture fills the disc, without a ring or a cut. */
+	ring?: AgentRing | "off" | undefined;
 	/** Dots of the `delegate` ring, 1 to 3. */
 	subagents?: number | undefined;
 	style?: CSSProperties | undefined;
@@ -298,9 +301,9 @@ export function FaceDisc({ dim, ring, subagents, style, className, children, ...
 			aria-hidden="true"
 			onAnimationStart={syncPhase}
 		>
-			<span className="agent-face-cut" />
+			{ring !== "off" && <span className="agent-face-cut" />}
 			{children}
-			{ring ? <AgentRingGlyph ring={ring} {...(subagents !== undefined ? { subagents } : {})} /> : null}
+			{ring && ring !== "off" ? <AgentRingGlyph ring={ring} {...(subagents !== undefined ? { subagents } : {})} /> : null}
 		</span>
 	);
 }
@@ -324,6 +327,7 @@ export function AgentFace({
 	node,
 	dim,
 	size,
+	ring: ringMode = "live",
 	offline = false,
 	packOverride,
 	telemetrySource,
@@ -334,12 +338,13 @@ export function AgentFace({
 }: AgentFaceProps) {
 	const resolvedDim = dim ?? size ?? 24;
 	const { activeId, sheet } = useAvatarPackState();
-	const liveTelemetry = useLiveTelemetry(agent, node, disableTelemetrySubscription ? undefined : telemetrySource);
+	const ringOff = ringMode === "off";
+	const liveTelemetry = useLiveTelemetry(agent, node, disableTelemetrySubscription || ringOff ? undefined : telemetrySource);
 	const telemetry = telemetrySnapshot !== undefined ? telemetrySnapshot : (liveTelemetry ?? agent.telemetry);
 	const effectiveAgent = telemetry === agent.telemetry ? agent : { ...agent, telemetry };
 	const effectivePlacement = placement ?? defaultPlacement(agent);
 	const identity = identityKey ?? `${node ?? ""}\u0000${agent.agentId}`;
-	const incomingRing = ringOf(effectiveAgent, effectivePlacement, effectivePlacement.section);
+	const incomingRing = ringOff ? undefined : ringOf(effectiveAgent, effectivePlacement, effectivePlacement.section);
 	const ring = useDebouncedRing(incomingRing, effectivePlacement.held, identity);
 	const [fresh, setFresh] = useState(false);
 	const previousRing = useRef<AgentRing | undefined>(undefined);
@@ -389,12 +394,12 @@ export function AgentFace({
 	return (
 		<FaceDisc
 			dim={resolvedDim}
-			ring={ring}
+			ring={ringOff ? "off" : ring}
 			subagents={agent.subagents}
 			style={vars}
 			className={className}
 			data-agent-face=""
-			{...(offline ? { "data-offline": "" } : {})}
+			{...(offline && !ringOff ? { "data-offline": "" } : {})}
 			{...(fresh ? { "data-fresh": "" } : {})}
 		>
 			{art}

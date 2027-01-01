@@ -345,6 +345,19 @@ describe("AgentFace rendering", () => {
 	});
 
 
+	it("draws only the art with ring off, at 28 px, whatever the agent does", () => {
+		const busy = agent({ runState: "running", telemetry: { recent: [{ kind: "edit", what: "a.ts", at: NOW, live: true }] } });
+		const subscribe = vi.fn(() => () => {});
+		const { container } = render(
+			<AgentFace agent={busy} node="n-1" dim={28} ring="off" offline telemetrySource={{ get: () => undefined, subscribe }} />,
+		);
+		const face = container.querySelector<HTMLElement>("[data-agent-face]")!;
+		expect([face.dataset.ring, face.dataset.size, face.hasAttribute("data-offline")]).toEqual(["off", "28", false]);
+		expect(face.querySelector(".agent-face-ring, .agent-face-cut")).toBeNull();
+		expect(face.querySelector(".agent-face-art")).not.toBeNull();
+		expect(subscribe).not.toHaveBeenCalled();
+	});
+
 	it("refreshes an active custom pack sheet when it is redrawn or deleted", async () => {
 		const view = render(<AgentFace agent={agent({ face: 0 })} placement={placement("done")} dim={24} />);
 		const pack = await saveCustomPack({

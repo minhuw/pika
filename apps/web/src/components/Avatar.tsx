@@ -30,17 +30,18 @@ function AgentSpark() {
  * A circle with a person for the owner, and one with a spark for an agent. Every agent has the same spark, so its name has
  * to stand beside it or be in the label of the control around it. `working` is for a place that knows it: a blue dot.
  */
-export function Avatar({ kind, working = false }: { kind: "owner" | "agent"; working?: boolean }) {
+export function Avatar({ kind, working = false, size = 20 }: { kind: "owner" | "agent"; working?: boolean; size?: 20 | 24 | 28 }) {
 	return (
 		<span
 			aria-hidden="true"
 			className={cn(
-				"relative inline-flex size-5 shrink-0 items-center justify-center rounded-full select-none",
+				"relative inline-flex shrink-0 items-center justify-center rounded-full select-none",
+				size === 28 ? "size-7" : size === 24 ? "size-6" : "size-5",
 				kind === "owner" ? "bg-person text-on-person" : "bg-agent text-on-agent",
 			)}
 			data-avatar={kind}
 		>
-			{kind === "owner" ? <UserRound {...uiIcon(14)} /> : <AgentSpark />}
+			{kind === "owner" ? <UserRound {...uiIcon(size === 28 ? 16 : 14)} /> : <AgentSpark />}
 			{working && (
 				<span className="absolute -right-0.5 -bottom-0.5 size-2 rounded-full bg-blue-glyph outline-2 outline-page" data-avatar-working="" />
 			)}

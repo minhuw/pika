@@ -17,6 +17,7 @@ import type { RelayEvent, RelayRoomMessage, RelayRoom, OnlineSession, WorkspaceS
 import type { CloudConversationDetail, CloudMessageEntry } from "../../apps/web/src/lib/cloud";
 import { buildDesignBotsFixture } from "../../apps/web/src/dev/designBotsFixtures";
 import type { BotDetailData, BotViewRecord } from "../../apps/web/src/nodes/workspace/BotsView";
+import { RELEASE_BLOCKERS_ID, RELEASE_NOTES_ID } from "./release-documents";
 
 const MIN = 60_000;
 const HOUR = 3_600_000;
@@ -1407,62 +1408,40 @@ export function buildShowcaseData(now = Date.now()): ShowcaseData {
 	};
 
 	// --- Relay chatrooms ----------------------------------------------------------------------------
-	const roomPeople = {
-		minhu: {
-			sessionId: "s-minhu",
-			handle: "minhu",
-			device: "macbook",
-			deviceName: "MacBook Pro M4 Max",
-			name: "minhu",
-			title: "重构 Workspace 侧栏与 Composer 布局",
-			project: "pika",
-			model: "claude-sonnet-5-5",
-			state: "busy" as const,
-			online: true,
-			joinedAt: iso(6 * HOUR),
-		},
-		claude: {
-			sessionId: "s-claude-ui",
-			handle: "atlas",
-			device: "macbook",
-			deviceName: "MacBook Pro M4 Max",
-			name: "atlas",
-			title: "重构 Workspace 侧栏与 Composer 布局",
-			project: "pika",
-			model: "claude-opus-5-5",
-			state: "busy" as const,
-			online: true,
-			joinedAt: iso(4 * HOUR),
-		},
-		ci: {
-			sessionId: "s-ci-bot",
-			handle: "ci-watcher",
+	// Agents only: Bots are no members of a room. `sess-ag-*` are agents of the nodes above, so the rail shows their live state.
+	const peer = (
+		sessionId: string,
+		handle: string,
+		title: string,
+		model: string,
+		state: "busy" | "idle",
+		where: { device: string; deviceName: string; host: string; project: string; cwd: string },
+	) => ({ sessionId, handle, title, model, state, ...where });
+	const onMac = { device: "macbook", deviceName: "MacBook Pro M4 Max", host: "minhu-macbook.local" };
+	const peers = {
+		milo: peer("sess-ag-ui", "Milo", "重构 Workspace 侧栏与 Composer 布局", "claude-sonnet-5-5", "busy", { ...onMac, project: "pika", cwd: pikaWorktree }),
+		atlas: peer("sess-ag-clippy", "Atlas", "Rust workspace tests and clippy", "gpt-6.2-astra", "busy", {
 			device: "linux-build-01",
 			deviceName: "linux-build-01",
-			name: "ci-watcher",
-			title: "Watch main & release branches",
+			host: "10.0.14.8",
 			project: "pika",
-			model: "gpt-6.2-astra",
-			state: "idle" as const,
-			online: true,
-			joinedAt: iso(9 * HOUR),
-		},
-		pikaDev: {
-			sessionId: "s-pika-dev",
-			handle: "pika-dev",
-			device: "macbook",
-			deviceName: "MacBook Pro M4 Max",
-			name: "pika-dev",
-			title: "Release readiness sweep",
-			project: "pika",
-			model: "claude-sonnet-5-5",
-			state: "busy" as const,
-			online: true,
-			joinedAt: iso(8 * HOUR),
-		},
+			cwd: linuxPika,
+		}),
+		juno: peer("s-juno", "Juno", "Desktop QA pass", "gemini-4-neon", "idle", { ...onMac, project: "pika", cwd: pikaMain }),
+		iris: peer("sess-ag-rebuttal", "Iris", "整理 ICML rebuttal 实验表格", "claude-sonnet-5-5", "busy", { ...onMac, project: "paper-icml", cwd: paperPath }),
+		vera: peer("s-vera", "Vera", "Design-system gate", "claude-opus-5-5", "idle", { ...onMac, project: "pika", cwd: pikaMain }),
+		remy: peer("sess-ag-retry", "Remy", "Retry flaky relay deploy health check", "claude-sonnet-5-5", "busy", { ...onMac, project: "infra-edge", cwd: infraPath }),
 	};
-
+	type Peer = (typeof peers)[keyof typeof peers];
+	const member = ({ host: _host, ...rest }: Peer, joined: number): RelayRoom["members"][number] => ({ ...rest, online: true, joinedAt: iso(joined) });
+	const target = ({ sessionId, handle, device, deviceName, title, project }: Peer) => ({ sessionId, handle, device, deviceName, title, project });
+	const peerSender = (from: Peer) => ({ kind: "session" as const, ...target(from) });
 	const botSender = (botId: string, slug: string, name: string) => ({ kind: "bot" as const, botId, slug, name });
+	const pikaDev = botSender("bot_pika_dev", "pika-dev", "Pika Dev");
+	const ciWatcher = botSender("bot_ci_watcher", "ci-watcher", "CI Watcher");
+	/** As the server writes a woken Bot into `notified`: without a `sessionId`, which the type of the web demands. */
+	const woken = (...bots: ReturnType<typeof botSender>[]) => bots as unknown as RelayRoomMessage["notified"];
+
 	const msg = (
 		id: string,
 		seq: number,
@@ -1480,30 +1459,33 @@ export function buildShowcaseData(now = Date.now()): ShowcaseData {
 		mentions: [],
 		notified: [],
 		urgent: false,
-		hops: 1,
+		hops: 0,
 		at: iso(ago),
 		...extra,
 	});
 
+	// The posts of Bots have `hops: 1`, as on a real server; the page must not show it.
+	const release = "pika-012-release";
 	const releaseMessages: RelayRoomMessage[] = [
-		msg("rm-1", 1, "pika-012-release", { kind: "session", sessionId: "s-minhu", handle: "minhu", device: "macbook", name: "minhu", project: "pika" }, "Morning all — 0.12.0-rc1 is cut and the design-system gates are green. Let's track the remaining release blockers here.", 3 * HOUR + 12 * MIN, { mentions: ["pika-dev", "ci-watcher"], notified: [{ sessionId: "s-pika-dev" }, { sessionId: "s-ci-bot" }] }),
-		msg("rm-2", 2, "pika-012-release", botSender("bot_pika_dev", "pika-dev", "Pika Dev"), "Release readiness sweep finished on `main`:\n\n- Rust workspace tests: 412 passed\n- worker wasm check + clippy: green\n- design-system gate: 2 passed\n- `@pika/web` build: 4.8 MB gzip\n\nStaged one proposal in `bot/pika-dev/webhook-skew-fix` — waiting for your review.", 2 * HOUR + 40 * MIN),
-		msg("rm-3", 3, "pika-012-release", { kind: "session", sessionId: "s-claude-ui", handle: "atlas", device: "macbook", name: "atlas", project: "pika" }, "I pushed the sidebar compaction to `minhuw/v012-ui-10views-harness`. The changed-files inspector is docked now and the 11-view Pika Lookbook is ready to capture.", 1 * HOUR + 18 * MIN),
-		msg("rm-4", 4, "pika-012-release", botSender("bot_ci_watcher", "ci-watcher", "CI Watcher"), "Heads-up: `mini-ci-03` has been offline for 6 hours, so nightly packet summaries will queue until it reconnects. Everything else is green.", 48 * MIN),
-		msg("rm-5", 5, "pika-012-release", { kind: "web" }, "Thanks. @pika-dev please re-run the worker clippy gate after the latest commit, and keep rc2 on hold until the desktop QA pass finishes. 等桌面端 QA 通过后再打 rc2。", 14 * MIN, { mentions: ["pika-dev"], notified: [{ kind: "bot", botId: "bot_pika_dev", slug: "pika-dev", name: "Pika Dev" }], urgent: true }),
-		msg("rm-6", 6, "pika-012-release", botSender("bot_pika_dev", "pika-dev", "Pika Dev"), "On it — rerunning `pnpm run worker:clippy` and will report back in this room once it completes. Keeping the v0.12.0-rc2 tag on hold.", 12 * MIN),
+		msg("rm-1", 1, release, peerSender(peers.milo), "Morning all. 0.12.0-rc1 is cut and the design-system gates are green. @pika-dev @ci-watcher let’s track the remaining blockers here.", 2 * HOUR + 50 * MIN, { notified: woken(pikaDev, ciWatcher) }),
+		msg("rm-2", 2, release, pikaDev, "Release readiness sweep finished on `main`:\n\n- Rust workspace tests: 412 passed\n- Worker wasm check and clippy: green\n- `@pika/web` build: 4.8 MB gzip", 2 * HOUR + 18 * MIN, { hops: 1 }),
+		msg("rm-3", 3, release, pikaDev, `I drafted the release notes from the merged PRs. The upgrade section needs your call.\n\n${RELEASE_NOTES_ID}`, 2 * HOUR + 16 * MIN, { hops: 1 }),
+		msg("rm-4", 4, release, peerSender(peers.atlas), `Pushed the sidebar compaction to \`minhuw/v012-ui-10views-harness\`. The inspector is docked now, and ${RELEASE_BLOCKERS_ID} is down to two rows.`, 56 * MIN),
+		msg("rm-5", 5, release, { kind: "web" }, "Thanks. @pika-dev please re-run the worker clippy gate after the latest commit, and keep rc2 on hold until the desktop QA pass finishes. 等桌面端 QA 通过后再打 rc2。", 14 * MIN, { notified: woken(pikaDev), urgent: true }),
+		msg("rm-6", 6, release, pikaDev, "On it. Rerunning `pnpm run worker:clippy`; I’ll report back here once it completes.", 12 * MIN, { replyTo: "rm-5", hops: 1 }),
 	];
 
-	const roomDef = (name: string, topic: string, members: RelayRoomMessage["from"] extends never ? never : RelayRoom["members"], messages: RelayRoomMessage[], extra: Partial<RelayRoom> = {}): { room: RelayRoom; messages: RelayRoomMessage[] } => ({
+	/** The first member represents the owner. */
+	const roomDef = (name: string, topic: string, members: RelayRoom["members"], messages: RelayRoomMessage[], extra: Partial<RelayRoom> = {}): { room: RelayRoom; messages: RelayRoomMessage[] } => ({
 		room: {
 			name,
 			kind: "workspace",
 			topic,
 			createdAt: iso(48 * HOUR),
-			updatedAt: messages.length > 0 ? messages[messages.length - 1]!.at : iso(2 * HOUR),
+			updatedAt: messages[messages.length - 1]!.at,
 			messageCount: messages.length,
 			members,
-			representative: "s-minhu",
+			representative: members[0]!.sessionId,
 			lastMessage: messages[messages.length - 1],
 			...extra,
 		},
@@ -1512,125 +1494,66 @@ export function buildShowcaseData(now = Date.now()): ShowcaseData {
 
 	const relayRooms: { room: RelayRoom; messages: RelayRoomMessage[] }[] = [
 		roomDef(
-			"pika-012-release",
+			release,
 			"Release coordination for Pika 0.12.0 · rc1 cut, rc2 on hold",
-			[
-				roomPeople.minhu,
-				roomPeople.pikaDev,
-				roomPeople.ci,
-				roomPeople.claude,
-				{
-					...roomPeople.minhu,
-					sessionId: "sess-ag-ui",
-					handle: "pika-ui",
-					name: "pika-ui",
-					title: "重构 Workspace 侧栏与 Composer 布局",
-				},
-			],
+			[member(peers.milo, 6 * HOUR), member(peers.atlas, 4 * HOUR), member(peers.juno, 3 * HOUR)],
 			releaseMessages,
 			{ workspaceId: "ws_release" },
 		),
 		roomDef(
 			"latex-pipeline",
 			"ICML 2026 rebuttal builds and table numbers",
+			[member(peers.iris, 20 * HOUR)],
 			[
-				{ ...roomPeople.minhu, sessionId: "s-minhu-paper", project: "paper-icml", title: "ICML rebuttal draft", joinedAt: iso(20 * HOUR) },
-				{ ...roomPeople.claude, sessionId: "s-paper-reviewer", handle: "paper-reviewer", name: "paper-reviewer", project: "paper-icml", title: "Weekday rebuttal build sweep" },
-			],
-			[
-				msg("lp-1", 1, "latex-pipeline", { kind: "session", sessionId: "s-minhu-paper", handle: "minhu", device: "macbook", name: "minhu", project: "paper-icml" }, "Table 3 still shows the seed-2 numbers — let's rerun the seed-3 ablation and update `sections/results.tex`.", 2 * HOUR),
-				msg("lp-2", 2, "latex-pipeline", botSender("bot_paper_reviewer", "paper-reviewer", "Paper Reviewer"), "Rebuilt PDF at 14:05. Flagged 2 stale figures in `sections/results.tex` and left suggestions beside the paragraph.", 1 * HOUR + 50 * MIN),
+				msg("lp-1", 1, "latex-pipeline", peerSender(peers.iris), "Table 3 still shows the seed-2 numbers. I will rerun the seed-3 ablation and update `sections/results.tex`.", 2 * HOUR),
+				msg("lp-2", 2, "latex-pipeline", botSender("bot_paper_reviewer", "paper-reviewer", "Paper Reviewer"), "Rebuilt the PDF. Flagged 2 stale figures in `sections/results.tex` and left suggestions beside the paragraph.", 1 * HOUR + 50 * MIN, { hops: 1 }),
 			],
 			{ workspaceId: "ws_latex" },
 		),
 		roomDef(
 			"design-review",
 			"Warm Paper light/dark tokens, 11-view lookbook portraits, and dense-state review",
-			[{ ...roomPeople.minhu, sessionId: "s-minhu-design", title: "11-view 定妆照 review" }, { ...roomPeople.claude, sessionId: "s-claude-design", handle: "milo", name: "milo", title: "Design-system gate" }],
+			[member(peers.juno, 7 * HOUR), member(peers.vera, 6 * HOUR)],
 			[
-				msg("dr-1", 1, "design-review", { kind: "session", sessionId: "s-minhu-design", handle: "minhu", device: "macbook", name: "minhu", project: "pika" }, "The 22 portraits (11 views × Light Warm Paper / Dark) land in `pika-11-views-v012/`. Let's flag anything sparse before you comment.", 5 * HOUR),
-				msg("dr-2", 2, "design-review", { kind: "session", sessionId: "s-claude-design", handle: "milo", device: "macbook", name: "milo", project: "pika" }, "Checked 1920×1080 @2×: no clipped popovers, no stuck skeletons, and the SaveBar stays non-occluding.", 4 * HOUR + 20 * MIN),
+				msg("dr-1", 1, "design-review", peerSender(peers.juno), "The 22 portraits (11 views × Light Warm Paper / Dark) land in `pika-11-views-v012/`. Let’s flag anything sparse before the owner comments.", 5 * HOUR),
+				msg("dr-2", 2, "design-review", peerSender(peers.vera), "Checked 1920×1080 @2×: no clipped popovers, no stuck skeletons, and the SaveBar covers nothing.", 4 * HOUR + 20 * MIN),
 			],
 		),
 		roomDef(
 			"infra-alerts",
 			"Fleet, deploy and relay alerts",
-			[{ ...roomPeople.minhu, sessionId: "s-minhu-infra", title: "Oncall handoff" }, { ...roomPeople.ci, sessionId: "s-oncall", handle: "oncall-triage", name: "oncall-triage", title: "Deploy failure triage", project: "infra-edge" }],
+			[member(peers.remy, 9 * HOUR)],
 			[
-				msg("ia-1", 1, "infra-alerts", botSender("bot_oncall_triage", "oncall-triage", "Oncall Triage"), "Deploy pipeline failed twice on `linux-build-01`: provider key rejected. Escalated to Needs you with the failing command and timestamp.", 58 * MIN),
-				msg("ia-2", 2, "infra-alerts", botSender("bot_ci_watcher", "ci-watcher", "CI Watcher"), "`mini-ci-03` has been offline for 6 hours. Nightly packet capture summary is queued.", 47 * MIN),
+				msg("ia-1", 1, "infra-alerts", botSender("bot_oncall_triage", "oncall-triage", "Oncall Triage"), "Deploy pipeline failed twice on `linux-build-01`: provider key rejected. Escalated to Needs you with the failing command and timestamp.", 58 * MIN, { hops: 1 }),
+				msg("ia-2", 2, "infra-alerts", ciWatcher, "`mini-ci-03` has been offline for 6 hours. Nightly packet capture summary is queued.", 48 * MIN, { hops: 1 }),
 			],
 		),
 	];
 
-	const online: OnlineSession[] = [
-		{
-			id: "s-minhu",
-			handle: "minhu",
-			device: "macbook",
-			deviceName: "MacBook Pro M4 Max",
-			host: "minhu-macbook.local",
-			name: "minhu",
-			title: "重构 Workspace 侧栏与 Composer 布局",
-			cwd: pikaWorktree,
-			project: "pika",
-			model: "claude-sonnet-5-5",
-			state: "busy",
-		},
-		{
-			id: "s-claude-ui",
-			handle: "atlas",
-			device: "macbook",
-			deviceName: "MacBook Pro M4 Max",
-			host: "minhu-macbook.local",
-			name: "atlas",
-			title: "审阅 ICML 2026 论文与 0.12.0 发布说明",
-			cwd: pikaMain,
-			project: "pika",
-			model: "claude-opus-5-5",
-			state: "busy",
-		},
-		{
-			id: "s-ci-bot",
-			handle: "ci-watcher",
-			device: "linux-build-01",
-			deviceName: "linux-build-01",
-			host: "10.0.14.8",
-			name: "ci-watcher",
-			title: "Watch main & release branches",
-			cwd: linuxPika,
-			project: "pika",
-			model: "gpt-6.2-astra",
-			state: "idle",
-		},
-		{
-			id: "s-pika-dev",
-			handle: "pika-dev",
-			device: "macbook",
-			deviceName: "MacBook Pro M4 Max",
-			host: "minhu-macbook.local",
-			name: "pika-dev",
-			title: "Release readiness sweep",
-			cwd: pikaMain,
-			project: "pika",
-			model: "claude-sonnet-5-5",
-			state: "busy",
-		},
-	];
+	const online: OnlineSession[] = Object.values(peers).map(({ sessionId, ...rest }) => ({
+		id: sessionId,
+		...rest,
+		connectedAt: iso(9 * HOUR),
+		stateSince: iso(20 * MIN),
+		lastSeenAt: iso(5_000),
+		recorded: false,
+	}));
 
+	// Newest first, as the server lists them.
+	const direct = (id: string, to: Peer, text: string, ago: number): RelayEvent => ({
+		id,
+		at: iso(ago),
+		from: { kind: "web" },
+		to: target(to),
+		status: "delivered",
+		deliveredAt: iso(ago),
+		urgent: false,
+		hops: 0,
+		text,
+	});
 	const relayEvents: RelayEvent[] = [
-		{
-			id: "ev-1",
-			at: iso(12 * MIN),
-			from: botSender("bot_pika_dev", "pika-dev", "Pika Dev"),
-			to: { sessionId: "s-minhu" },
-			room: "pika-012-release",
-			status: "delivered",
-			deliveredAt: iso(12 * MIN),
-			urgent: false,
-			hops: 1,
-			text: "On it — rerunning `pnpm run worker:clippy` and will report back in this room once it completes.",
-		},
+		direct("ev-2", peers.milo, "Please keep the composer at 720 px in every window. 侧栏的行高也保持 28 px。", 26 * MIN),
+		direct("ev-1", peers.juno, "Start the desktop QA pass with the signed build of rc1.", 3 * HOUR),
 	];
 
 	const settingsProviders = {

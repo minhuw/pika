@@ -1,18 +1,96 @@
-import { AlertCircle, ArrowUp, Bell, Bot, Reply, X } from "lucide-react";
-import { useId, useLayoutEffect, useState } from "react";
-import { formatBytes, MAX_TEXT_BYTES, relayName, relayTitle, shortId } from "../../lib/relay";
+import { ArrowUp, Bell, CircleAlert, Reply, Users, X } from "lucide-react";
+import { Fragment, type ReactNode, useId, useState } from "react";
+import { formatBytes, MAX_TEXT_BYTES, relayName, relayTitle } from "../../lib/relay";
 import type { RelayRoom } from "../../lib/types";
+import { DocumentChip, DocumentPicker } from "../DocumentEmbed";
 import { uiIcon } from "../icons";
+import { type DocumentBesideParts, RoomDocumentAccess } from "../RoomDocumentPane";
 import { cn } from "../ui";
 import { Button, IconButton } from "../ui/button";
 import { ComposerFrame, ComposerSubmitButton } from "../ui/composer-frame";
 import { Popover, PopoverContent, PopoverTrigger } from "../ui/popover";
 import { Pressable } from "../ui/pressable";
 import { Textarea } from "../ui/textarea";
-import { formatBotRoutingSummary, memberDevice } from "./helpers";
-import { RepBadge } from "./primitives";
-import type { DmThread, ReplyDraft, ThreadSelection } from "./types";
+import { memberDevice } from "./helpers";
+import { agentFace, botFace, type LiveAgents } from "./memberFace";
+import { FaceMark, RepBadge } from "./primitives";
+import type { DmThread, MentionCandidate, ReplyDraft, ThreadSelection } from "./types";
 import type { ComposerController } from "./useComposer";
+import type { WakeForecast } from "./wakeForecast";
+
+/** Up to two names, or the first one and how many more. */
+function Names({ list }: { list: readonly string[] }) {
+	const shown = list.length > 2 ? list.slice(0, 1) : list;
+	return (
+		<>
+			{shown.map((name, index) => (
+				<Fragment key={name}>
+					{index > 0 && " and "}
+					<span className="font-medium text-ink">{name}</span>
+				</Fragment>
+			))}
+			{list.length > 2 && ` and ${list.length - 1} others`}
+		</>
+	);
+}
+
+/** Who the draft will reach, in the order of what it costs: Bots start working, agents get a message. */
+function forecastParts({ wakes, notifies, resting }: WakeForecast): { key: string; words: ReactNode }[] {
+	const parts = [
+		...(wakes.length > 0 ? [{ key: "wakes", words: <>Wakes {<Names list={wakes.map((bot) => bot.name)} />}</> }] : []),
+		...(notifies.length > 0 ? [{ key: "notifies", words: <>Notifies {<Names list={notifies.map(relayName)} />}</> }] : []),
+		...resting.map(({ name, why }) => ({
+			key: name,
+			words: (
+				<>
+					<span className="font-medium text-ink">{name}</span> is {why}
+				</>
+			),
+		})),
+	];
+	return parts.length > 0 ? parts : [{ key: "nobody", words: "Wakes no one" }];
+}
+
+function MentionOption({
+	candidate,
+	active,
+	room,
+	live,
+	onPick,
+}: {
+	candidate: MentionCandidate;
+	active: boolean;
+	room?: RelayRoom;
+	live?: LiveAgents;
+	onPick: () => void;
+}) {
+	const { kind, sessionId, botId, label, slot } = candidate;
+	const member = sessionId ? room?.members.find((item) => item.sessionId === sessionId) : undefined;
+	const face = botId ? botFace({ botId, name: label, slot }) : member ? agentFace(member, live) : null;
+	const end =
+		kind === "broadcast" ? "@all" : kind === "bot" ? (candidate.paused ? "Paused" : "Bot") : candidate.representative ? "Your rep" : null;
+	return (
+		<Pressable
+			variant="row"
+			onMouseDown={(e) => e.preventDefault()}
+			onClick={onPick}
+			data-imessage-mention-option={candidate.token}
+			data-imessage-mention-kind={kind ?? "agent"}
+			className={cn("flex h-7 gap-2 rounded-sm px-1.5 text-ui max-sm:h-11", active ? "bg-menu-hi" : "hover:bg-hover")}
+		>
+			<span className="flex size-6 shrink-0 items-center justify-center text-muted">
+				{face ? <FaceMark face={face} dim={24} ring="off" /> : <Users {...uiIcon()} />}
+			</span>
+			<span className="max-w-[60%] shrink-0 truncate font-medium text-ink">{candidate.label}</span>
+			<span className="min-w-0 flex-1 truncate text-meta text-subtle">{candidate.detail}</span>
+			{end && (
+				<span className="shrink-0 text-meta text-subtle" {...(candidate.paused ? { "data-imessage-mention-paused": "" } : {})}>
+					{end}
+				</span>
+			)}
+		</Pressable>
+	);
+}
 
 export function Composer({
 	selection,
@@ -21,6 +99,8 @@ export function Composer({
 	replyTo,
 	onClearReply,
 	composer,
+	live,
+	beside,
 }: {
 	selection: ThreadSelection;
 	activeRoom?: RelayRoom;
@@ -28,12 +108,18 @@ export function Composer({
 	replyTo: ReplyDraft | null;
 	onClearReply: () => void;
 	composer: ComposerController;
+	live?: LiveAgents;
+	/** What the line about agents that may not use documents needs. */
+	beside?: DocumentBesideParts;
 }) {
 	const composerId = useId();
 	const notifyId = useId();
 	const [notifyOpen, setNotifyOpen] = useState(false);
-	const botRouting = composer.botRoutingFeedback ?? null;
-	const routingSummary = botRouting ? formatBotRoutingSummary(botRouting.wokenBots, botRouting.suppressedBots) : null;
+	/** The menu belongs to the field: left open, it lies under the popovers of the buttons. */
+	const [fieldLeft, setFieldLeft] = useState(false);
+	const notWoken = composer.botRoutingFeedback?.notWoken ?? [];
+	const documents = composer.documents ?? [];
+	const readers = composer.documentReaders ?? [];
 
 	// 0 B / 32 KB stays hidden until the draft is near the limit; amber only in the last stretch.
 	const byteRatio = composer.bytes / MAX_TEXT_BYTES;
@@ -42,63 +128,25 @@ export function Composer({
 
 	const notifyActiveCount = composer.selectedMentions.has("all") ? 1 : composer.selectedMentions.size;
 
-	useLayoutEffect(() => {
-		const node = composer.inputRef.current;
-		if (!node) return;
-		node.style.height = "auto";
-		node.style.height = `${Math.min(node.scrollHeight, 240)}px`;
-	}, [composer.text, composer.inputRef]);
-
-	const mentionMenu = composer.activeMentionMatch && composer.mentionCandidates.length > 0 && (
+	const mentionMenu = !fieldLeft && composer.activeMentionMatch && composer.mentionCandidates.length > 0 && (
 		<ul
 			role="listbox"
 			aria-label="Mention a room member"
 			data-imessage-mention-menu=""
-			className="surface-popover menu-in absolute right-0 bottom-full left-0 z-20 mb-1.5 max-h-52 overflow-y-auto p-1"
+			data-face-ground="page"
+			className="surface-popover menu-in absolute right-0 bottom-full left-0 z-20 mb-1.5 max-h-60 overflow-y-auto p-1"
 		>
-			{composer.mentionCandidates.map((candidate, index) => {
-				const active = index === composer.activeMentionIndex;
-				const kind = candidate.kind ?? "agent";
-				return (
-					<li key={`${kind}-${candidate.token}-${index}`} role="option" aria-selected={active}>
-						<Pressable
-							variant="row"
-							onMouseDown={(e) => e.preventDefault()}
-							onClick={() => composer.onInsertMention(candidate)}
-							data-imessage-mention-option={candidate.token}
-							data-imessage-mention-kind={kind}
-							className={cn(
-								"h-7 gap-2 rounded-sm px-2.5 text-meta max-sm:h-11",
-								active ? "bg-menu-hi text-ink" : "text-ink hover:bg-hover",
-							)}
-						>
-							{candidate.kind === "bot" && <Bot {...uiIcon(14)} className="shrink-0 text-muted" />}
-							<span className="mono shrink-0 text-meta font-medium text-ink">@{candidate.token}</span>
-							<span className="truncate text-muted">{candidate.label}</span>
-							{candidate.representative && <RepBadge />}
-							{candidate.kind === "bot" && candidate.paused && (
-								<span
-									data-imessage-mention-paused=""
-									className="inline-flex h-4 shrink-0 items-center rounded-xs bg-yellow-soft px-1.5 text-meta leading-none font-medium text-yellow"
-								>
-									Paused
-								</span>
-							)}
-							{candidate.detail &&
-								(candidate.kind === "bot" ? (
-									<span
-										data-imessage-mention-preset=""
-										className="ml-auto inline-flex h-4 shrink-0 items-center rounded-xs bg-soft px-1.5 text-meta leading-none text-muted"
-									>
-										{candidate.detail}
-									</span>
-								) : (
-									<span className="ml-auto shrink-0 truncate text-meta text-subtle">{candidate.detail}</span>
-								))}
-						</Pressable>
-					</li>
-				);
-			})}
+			{composer.mentionCandidates.map((candidate, index) => (
+				<li key={`${candidate.kind}-${candidate.token}`} role="option" aria-selected={index === composer.activeMentionIndex}>
+					<MentionOption
+						candidate={candidate}
+						active={index === composer.activeMentionIndex}
+						room={activeRoom}
+						live={live}
+						onPick={() => composer.onInsertMention(candidate)}
+					/>
+				</li>
+			))}
 		</ul>
 	);
 
@@ -120,10 +168,14 @@ export function Composer({
 						aria-expanded={notifyOpen}
 						aria-label={notifyActiveCount > 0 ? `Notify ${notifyActiveCount} selected` : "Notify"}
 						data-imessage-notify-trigger=""
-						className={cn("gap-1.5", notifyActiveCount > 0 ? "font-medium text-ink" : "text-muted", notifyOpen && "bg-hover text-ink")}
+						className={cn(
+							"px-2 max-sm:h-11",
+							notifyActiveCount > 0 ? "font-medium text-ink" : "text-muted",
+							notifyOpen && "bg-hover text-ink",
+						)}
 					>
 						<Bell {...uiIcon(14)} className="shrink-0" />
-						<span>Notify</span>
+						<span className="max-sm:sr-only">Notify</span>
 						{notifyActiveCount > 0 && (
 							<span
 								data-imessage-notify-count=""
@@ -153,7 +205,7 @@ export function Composer({
 							data-imessage-mention="all"
 							data-imessage-notify-chip="all"
 							aria-pressed={composer.selectedMentions.has("all")}
-							title="Humans & agents only — never wakes Bots"
+							title="Every agent in the room. Never wakes Bots"
 							className={notifyChipClass(composer.selectedMentions.has("all"))}
 						>
 							<span>All</span>
@@ -202,61 +254,15 @@ export function Composer({
 	);
 
 	return (
-		<div className="shrink-0 bg-page px-5 pt-2 pb-4 max-sm:px-4">
-			<div className="mx-auto w-full max-w-[780px]">
+		<div className="flex shrink-0 bg-page pt-2 pb-4">
+			<div className="mx-auto w-full max-w-[760px] min-w-0 px-5 max-sm:px-4">
 				{replyTo && (
-					<div
-						data-imessage-reply-banner={replyTo.id}
-						className="mb-2 flex items-center gap-2 rounded-sm border-l-2 border-l-accent bg-soft px-3 py-1.5 text-meta"
-					>
-						<Reply {...uiIcon(14)} className="shrink-0 text-muted" />
-						<span className="shrink-0 text-muted">Replying to</span>
-						<span className="shrink-0 font-semibold text-ink">{replyTo.sender}</span>
-						<span className="mono shrink-0 text-meta text-subtle">{shortId(replyTo.id)}</span>
-						<span className="min-w-0 flex-1 truncate text-muted">{replyTo.preview}</span>
-						<IconButton
-							label="Cancel reply"
-							size="icon-xs"
-							type="button"
-							onClick={onClearReply}
-							data-imessage-cancel-reply=""
-							className="text-muted hover:text-ink max-sm:size-11"
-						>
-							<X {...uiIcon(14)} />
-						</IconButton>
-					</div>
-				)}
-
-				{botRouting && routingSummary && (routingSummary.wokenText || routingSummary.suppressedText) && (
-					<div
-						role="status"
-						data-imessage-bot-routing=""
-						className={cn(
-							"mb-2 flex items-start gap-2 rounded-sm px-3 py-1.5 text-meta",
-							botRouting.suppressedBots.length > 0 ? "bg-yellow-soft text-ink" : "bg-soft text-ink",
-						)}
-					>
-						<Bot {...uiIcon(14)} className={cn("mt-0.5 shrink-0", botRouting.suppressedBots.length > 0 ? "text-yellow" : "text-blue")} />
-						<div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-3 gap-y-0.5">
-							{routingSummary.wokenText && (
-								<span data-imessage-routing-woken="" className="font-medium text-ink">
-									{routingSummary.wokenText}
-								</span>
-							)}
-							{routingSummary.suppressedText && (
-								<span data-imessage-routing-suppressed="" className="font-medium text-yellow">
-									{routingSummary.suppressedText}
-								</span>
-							)}
-						</div>
-						<IconButton
-							label="Dismiss routing feedback"
-							size="icon-xs"
-							type="button"
-							onClick={() => composer.dismissBotRoutingFeedback?.()}
-							data-imessage-dismiss-routing=""
-							className="text-muted hover:text-ink max-sm:size-11"
-						>
+					<div data-imessage-reply-banner={replyTo.id} className="mb-1 flex h-6 items-center gap-1.5 px-1 text-meta text-muted max-sm:h-11">
+						<Reply {...uiIcon(14)} className="shrink-0" />
+						<span className="shrink-0">Replying to</span>
+						<span className="shrink-0 font-medium text-ink">{replyTo.sender}</span>
+						<span className="min-w-0 flex-1 truncate text-subtle">{replyTo.preview}</span>
+						<IconButton label="Cancel reply" size="icon-xs" onClick={onClearReply} data-imessage-cancel-reply="" className="max-sm:size-11">
 							<X {...uiIcon(14)} />
 						</IconButton>
 					</div>
@@ -264,8 +270,14 @@ export function Composer({
 
 				<ComposerFrame
 					overlay={mentionMenu || undefined}
+					topStrip={
+						documents.length > 0
+							? documents.map((id) => <DocumentChip key={id} id={id} onRemove={() => composer.detachDocument?.(id)} />)
+							: undefined
+					}
 					controlsLeft={
 						<>
+							{composer.attachDocument && <DocumentPicker onPick={composer.attachDocument} disabled={composer.sending} />}
 							{notifyControls}
 							<Button
 								type="button"
@@ -275,13 +287,10 @@ export function Composer({
 								aria-pressed={composer.urgent}
 								data-imessage-urgent=""
 								title="Steer into a busy session's current turn instead of waiting for it to finish"
-								className={cn(
-									"gap-1.5 px-2 text-ui font-medium max-sm:h-11",
-									composer.urgent ? "bg-red-soft text-red" : "text-muted hover:text-ink",
-								)}
+								className={cn("px-2 max-sm:h-11", composer.urgent && "bg-active text-ink")}
 							>
-								<AlertCircle {...uiIcon(14)} />
-								Urgent
+								<CircleAlert {...uiIcon(14)} />
+								<span className="max-sm:sr-only">Urgent</span>
 							</Button>
 						</>
 					}
@@ -299,6 +308,23 @@ export function Composer({
 									{formatBytes(composer.bytes)} / 32 KB
 								</span>
 							)}
+							{composer.forecast && (
+								<Pressable
+									onClick={() => setNotifyOpen(true)}
+									data-imessage-wake-forecast=""
+									title="Choose who to notify"
+									className="h-7 max-w-[320px] min-w-0 shrink rounded-sm px-2 text-meta text-muted hover:bg-hover max-sm:h-11 max-sm:max-w-[36vw] max-sm:px-1"
+								>
+									<span className="truncate">
+										{forecastParts(composer.forecast).map(({ key, words }, index) => (
+											<Fragment key={key}>
+												{index > 0 && " · "}
+												{words}
+											</Fragment>
+										))}
+									</span>
+								</Pressable>
+							)}
 							<ComposerSubmitButton
 								type="button"
 								label={composer.sending ? "Sending" : "Send message"}
@@ -308,18 +334,41 @@ export function Composer({
 								data-sending={composer.sending ? "true" : undefined}
 								className="shrink-0 max-sm:size-11"
 							>
-								<ArrowUp {...uiIcon(14)} className="shrink-0" />
+								<ArrowUp {...uiIcon()} className="shrink-0" />
 							</ComposerSubmitButton>
 						</>
 					}
 					after={
 						<>
-							{composer.tooLong && <p className="mt-1.5 text-meta text-red">The message is over the 32 KB limit. Shorten it to send.</p>}
+							{beside && readers.length > 0 && <RoomDocumentAccess beside={beside} sessionIds={readers} />}
+							{notWoken.length > 0 && (
+								<div role="status" data-imessage-bot-routing="" className="mt-1.5 flex items-start gap-1.5 px-1 text-meta text-muted">
+									<div className="min-w-0 flex-1 py-0.5">
+										{notWoken.map(({ name, why }) => (
+											<p key={name}>
+												{name} was not woken: {why}.
+											</p>
+										))}
+									</div>
+									<IconButton
+										label="Dismiss"
+										size="icon-xs"
+										onClick={() => composer.dismissBotRoutingFeedback?.()}
+										data-imessage-dismiss-routing=""
+										className="max-sm:size-11"
+									>
+										<X {...uiIcon(14)} />
+									</IconButton>
+								</div>
+							)}
+							{composer.tooLong && (
+								<p className="mt-1.5 px-1 text-meta text-red">The message is over the 32 KB limit. Shorten it to send.</p>
+							)}
 							{composer.sendFeedback && (
 								<p
 									data-imessage-feedback={composer.sendFeedback.tone}
 									role={composer.sendFeedback.tone === "error" ? "alert" : "status"}
-									className={cn("mt-1.5 text-meta", composer.sendFeedback.tone === "error" ? "text-red" : "text-muted")}
+									className={cn("mt-1.5 px-1 text-meta", composer.sendFeedback.tone === "error" ? "text-red" : "text-muted")}
 								>
 									{composer.sendFeedback.message}
 								</p>
@@ -332,9 +381,17 @@ export function Composer({
 					</label>
 					<Textarea
 						{...composer.fieldProps}
+						onFocus={() => {
+							setFieldLeft(false);
+							composer.fieldProps.onFocus?.();
+						}}
+						onBlur={() => {
+							setFieldLeft(true);
+							composer.fieldProps.onBlur?.();
+						}}
 						ref={composer.inputRef}
 						id={composerId}
-						rows={2}
+						rows={1}
 						value={composer.text}
 						onChange={(e) => {
 							const val = e.target.value;
@@ -342,12 +399,15 @@ export function Composer({
 						}}
 						onSelect={(e) => composer.onCursorChange(e.currentTarget.selectionStart ?? e.currentTarget.value.length)}
 						onKeyDown={composer.onKeyDown}
+						onPaste={composer.onPaste}
 						placeholder={selection.kind === "room" ? `Message #${selection.room}` : `Message ${activeDm?.label ?? "this session"}`}
 						data-imessage-input=""
-						className="font-reading block max-h-60 w-full resize-none bg-transparent text-talk leading-[1.55] text-ink outline-none placeholder:text-subtle"
+						className="block max-h-60 min-h-6 resize-none overflow-y-auto border-0 bg-transparent px-1 py-0 font-reading text-talk text-ink shadow-none [field-sizing:content] focus:border-transparent focus:shadow-none"
 					/>
 				</ComposerFrame>
 			</div>
+			{/* As wide as the scrollbar of the stream, so that both columns have the same edges. */}
+			<div aria-hidden="true" className="h-0 shrink-0 overflow-y-auto scroll-stable" />
 		</div>
 	);
 }

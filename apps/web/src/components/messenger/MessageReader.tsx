@@ -1,16 +1,35 @@
 import { Check, Copy, X } from "lucide-react";
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { type ReactNode, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useCopyFeedback } from "../../lib/clipboard";
 import { formatDateTime, plural } from "../../lib/format";
-import { formatBytes, messageShape, relayName } from "../../lib/relay";
+import { deviceLabel } from "../../lib/devices";
+import { formatBytes, messageShape, relayName, relayTitle } from "../../lib/relay";
 import { uiIcon } from "../icons";
-import { Markdown } from "../Markdown";
+import { MessageText } from "../DocumentEmbed";
+import { cn } from "../ui";
 import { Button, IconButton } from "../ui/button";
 import { SegmentedControl } from "../ui/segmented-control";
 import { MAX_BOT_ROOM_HOPS, names, relayReasonMessage, senderDetailLabel, senderName } from "./helpers";
+import { messageReceipt } from "./messageRows";
 import type { ChatMessage } from "./types";
 
 const ICON = uiIcon(14);
+
+const STATUS_WORD: Record<NonNullable<ChatMessage["status"]>, string> = {
+	queued: "Queued",
+	delivered: "Delivered",
+	expired: "Expired",
+	rejected: "Not delivered",
+};
+
+function Fact({ label, children, className }: { label: string; children: ReactNode; className?: string }) {
+	return (
+		<div className="flex items-baseline gap-3 px-4 py-2">
+			<dt className="w-24 shrink-0 text-subtle">{label}</dt>
+			<dd className={cn("min-w-0 flex-1 text-ink", className)}>{children}</dd>
+		</div>
+	);
+}
 
 export function MessageReader({
 	message,
@@ -28,6 +47,8 @@ export function MessageReader({
 	const [headings, setHeadings] = useState<string[]>([]);
 	const bodyRef = useRef<HTMLDivElement>(null);
 	const shape = useMemo(() => messageShape(message.text), [message.text]);
+	const session = message.from.kind === "session" ? message.from : undefined;
+	const receipt = messageReceipt(message);
 
 	useEffect(() => {
 		reset();
@@ -126,71 +147,73 @@ export function MessageReader({
 				data-imessage-reader-body=""
 				className="font-reading min-h-0 min-w-0 flex-1 overflow-x-hidden overflow-y-auto bg-page px-4 py-3 text-talk"
 			>
-				{view === "rendered" ? <Markdown text={message.text} highlightMentions /> : <pre className="code-block wrap">{message.text}</pre>}
+				{view === "rendered" ? <MessageText text={message.text} /> : <pre className="code-block wrap">{message.text}</pre>}
 			</div>
 
-			<dl className="divide-y divide-line border-t border-line bg-sidebar text-meta">
-				<div className="flex items-baseline gap-3 px-4 py-2">
-					<dt className="w-24 shrink-0 text-subtle">From</dt>
-					<dd className="min-w-0 flex-1 truncate text-ink">
-						{message.from.kind === "session" && message.from.handle && `${message.from.handle} · `}
-						{senderDetailLabel(message.from)}
-					</dd>
-				</div>
-				<div className="flex items-baseline gap-3 px-4 py-2">
-					<dt className="w-24 shrink-0 text-subtle">Sent</dt>
-					<dd className="tnum min-w-0 flex-1 text-ink">{formatDateTime(message.at)}</dd>
-				</div>
+			<dl className="max-h-[45%] shrink-0 divide-y divide-line overflow-y-auto border-t border-line bg-sidebar text-meta">
+				<Fact label="From" className="truncate">
+					{session ? [relayName(session), relayTitle(session)].filter(Boolean).join(" · ") : senderDetailLabel(message.from)}
+				</Fact>
+				{session?.device && (
+					<Fact label="Machine" className="truncate">
+						{deviceLabel(session)}
+					</Fact>
+				)}
+				{session?.project && (
+					<Fact label="Project" className="truncate">
+						{session.project}
+					</Fact>
+				)}
+				<Fact label="Sent" className="tnum">
+					{formatDateTime(message.at)}
+				</Fact>
+				{message.urgent && <Fact label="Urgent">Yes</Fact>}
 				{message.status && (
-					<div className="flex items-baseline gap-3 px-4 py-2">
-						<dt className="w-24 shrink-0 text-subtle">Status</dt>
-						<dd className="min-w-0 flex-1 text-ink">
-							{message.status === "rejected" ? relayReasonMessage(message.reason ?? "") : message.status}
-							{message.deliveredAt && message.status === "delivered" && ` (${formatDateTime(message.deliveredAt)})`}
-						</dd>
-					</div>
+					<Fact label="Delivery">
+						{STATUS_WORD[message.status]}
+						{message.status === "rejected" && `. ${relayReasonMessage(message.reason ?? "")}`}
+						{message.deliveredAt && message.status === "delivered" && ` (${formatDateTime(message.deliveredAt)})`}
+					</Fact>
 				)}
-				{message.notified && (
-					<div className="flex items-baseline gap-3 px-4 py-2">
-						<dt className="w-24 shrink-0 text-subtle">Woke</dt>
-						<dd className="min-w-0 flex-1 break-words text-ink">{message.notified.length > 0 ? names(message.notified) : "No one"}</dd>
-					</div>
+				{receipt && receipt.woke.length > 0 && (
+					<Fact label="Woke" className="break-words">
+						{names(receipt.woke)}
+					</Fact>
 				)}
+				{receipt && receipt.notified.length > 0 && (
+					<Fact label="Notified" className="break-words">
+						{names(receipt.notified)}
+					</Fact>
+				)}
+				{message.notified && !receipt && <Fact label="Notified">No one</Fact>}
 				{message.replyTo && (
-					<div className="flex items-baseline gap-3 px-4 py-2">
-						<dt className="w-24 shrink-0 text-subtle">Replying to</dt>
-						<dd className="min-w-0 flex-1 truncate text-ink">
-							{hasParentInStream ? (
-								<Button
-									type="button"
-									onClick={() => onJumpToMessage(message.replyTo!)}
-									variant="ghost"
-									size="xs"
-									className="mono p-0 text-ink underline decoration-line underline-offset-[3px] hover:decoration-ink"
-								>
-									{message.replyTo}
-								</Button>
-							) : (
-								<span className="mono !text-meta">{message.replyTo}</span>
-							)}
-						</dd>
-					</div>
-				)}
-				<div className="flex items-baseline gap-3 px-4 py-2">
-					<dt className="w-24 shrink-0 text-subtle">Hops</dt>
-					<dd className="tnum min-w-0 flex-1 text-ink">
-						{message.hops}
-						{message.hops > MAX_BOT_ROOM_HOPS && (
-							<span className="ml-2 inline-flex items-center rounded-xs bg-yellow-soft px-1.5 py-0.5 text-meta font-medium text-yellow">
-								bot wake limit reached
-							</span>
+					<Fact label="Replying to" className="truncate">
+						{hasParentInStream ? (
+							<Button
+								type="button"
+								onClick={() => onJumpToMessage(message.replyTo!)}
+								variant="ghost"
+								size="xs"
+								className="mono p-0 text-ink underline decoration-line underline-offset-[3px] hover:decoration-ink"
+							>
+								{message.replyTo}
+							</Button>
+						) : (
+							<span className="mono !text-meta">{message.replyTo}</span>
 						)}
-					</dd>
-				</div>
-				<div className="flex items-baseline gap-3 px-4 py-2">
-					<dt className="w-24 shrink-0 text-subtle">Id</dt>
-					<dd className="mono min-w-0 flex-1 truncate !text-meta text-ink">{message.id}</dd>
-				</div>
+					</Fact>
+				)}
+				<Fact label="Hops" className="tnum">
+					{message.hops}
+					{message.hops > MAX_BOT_ROOM_HOPS && (
+						<span className="ml-2 inline-flex items-center rounded-xs bg-yellow-soft px-1.5 py-0.5 text-meta font-medium text-yellow">
+							Bot wake limit reached
+						</span>
+					)}
+				</Fact>
+				<Fact label="ID" className="mono truncate !text-meta">
+					{message.id}
+				</Fact>
 			</dl>
 		</aside>
 	);

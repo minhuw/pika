@@ -4,9 +4,10 @@ import {
 	elementScroll,
 	useVirtualizer,
 } from "@tanstack/react-virtual";
-import { ArrowDown, Bot, Check, Copy, PanelRight, Reply, Terminal, User } from "lucide-react";
+import { ArrowDown, Bell, Check, CircleAlert, Copy, CornerDownRight, PanelRight, Reply } from "lucide-react";
 import {
 	type CSSProperties,
+	Fragment,
 	type ReactNode,
 	type Ref,
 	type RefObject,
@@ -19,28 +20,101 @@ import {
 	useState,
 } from "react";
 import { Link } from "react-router";
+import type { CloudBotRecord } from "../../lib/api";
 import { useCopyFeedback } from "../../lib/clipboard";
-import { formatDateTime, formatRelative, plural } from "../../lib/format";
-import { formatBytes, messageShape, plainLine, previewSource, relayName, relayTitle, shortId } from "../../lib/relay";
+import { formatDateTime, plural } from "../../lib/format";
+import { formatBytes, messageShape, plainLine, previewSource, relayName } from "../../lib/relay";
+import type { RelaySender, RelayTarget } from "../../lib/types";
+import { MessageText } from "../DocumentEmbed";
 import { uiIcon } from "../icons";
-import { Markdown } from "../Markdown";
 import { cn } from "../ui";
 import { Button, IconButton } from "../ui/button";
 import { Pressable } from "../ui/pressable";
-import { formatError, isBotTarget, MAX_BOT_ROOM_HOPS, names, STICK_PX, senderName, senderWhere } from "./helpers";
-import { DeliveryStatus } from "./primitives";
+import { formatError, isBotTarget, STICK_PX, senderName } from "./helpers";
+import { agentFace, botFace, type MemberFace } from "./memberFace";
+import { clockOf, estimateMessageRow, type MessageReceipt, messageExceptions, messageReceipt, messageRows } from "./messageRows";
+import { DeliveryStatus, FaceMark } from "./primitives";
 import type { ChatMessage } from "./types";
 
 const MESSAGE_OVERSCAN = 8;
+const NO_BOTS: readonly CloudBotRecord[] = [];
 
-function estimateMessageRow(message: ChatMessage | undefined, isExpanded: boolean): number {
-	if (!message) return 104;
-	let height = 84;
-	if (message.replyTo) height += 38;
-	if (message.notified || message.status) height += 28;
-	const lines = Math.max(1, Math.min(isExpanded ? 40 : 10, message.text.split("\n").length));
-	height += lines * 22;
-	return height;
+/** Who sent it, when the caller knows no more about the senders than the messages say. */
+function faceOfSender(sender: RelaySender): MemberFace | null {
+	if (sender.kind === "web") return null;
+	return sender.kind === "bot" ? botFace(sender) : agentFace(sender);
+}
+
+/** The start of a long message, without a document id that the cut may have broken. */
+function previewText(text: string): string {
+	return previewSource(text).replace(/(?:https?:\/\/[^\s…]*|doc:cloud:)?doc_[A-Za-z0-9_-]*…$/, "…");
+}
+
+function firstLine(text: string): string {
+	for (const line of text.split("\n")) {
+		const plain = plainLine(line);
+		if (plain) return plain;
+	}
+	return "";
+}
+
+const targetName = (target: RelayTarget): string =>
+	isBotTarget(target) ? target.name || (target.slug ? `@${target.slug.replace(/^@/, "")}` : (target.botId ?? "Bot")) : relayName(target);
+
+function Names({ targets }: { targets: readonly RelayTarget[] }) {
+	const shown = targets.length > 3 ? targets.slice(0, 2) : targets;
+	return (
+		<>
+			{shown.map((target, index) => (
+				<Fragment key={target.botId ?? target.sessionId ?? index}>
+					{index > 0 && ", "}
+					<span
+						className="font-medium text-ink"
+						{...(isBotTarget(target) ? { "data-notified-bot": target.slug ?? target.botId ?? "" } : {})}
+					>
+						{targetName(target)}
+					</span>
+				</Fragment>
+			))}
+			{shown.length < targets.length && ` and ${targets.length - shown.length} others`}
+		</>
+	);
+}
+
+function Receipt({ receipt: { woke, notified }, urgent }: { receipt: MessageReceipt; urgent: boolean }) {
+	const Glyph = urgent ? CircleAlert : Bell;
+	const title = [
+		woke.length > 0 && `Woke ${woke.map(targetName).join(", ")}`,
+		notified.length > 0 && `Notified ${notified.map(targetName).join(", ")}`,
+		urgent && "Urgent",
+	]
+		.filter(Boolean)
+		.join(" · ");
+	return (
+		<div className="mt-1.5 flex">
+			<span
+				data-notified=""
+				title={title}
+				className="inline-flex h-6 max-w-full min-w-0 items-center gap-1.5 rounded-xs bg-soft px-2 text-meta text-muted"
+			>
+				<Glyph {...uiIcon(14)} className="shrink-0" />
+				<span className="min-w-0 truncate">
+					{woke.length > 0 && (
+						<>
+							Woke <Names targets={woke} />
+						</>
+					)}
+					{woke.length > 0 && notified.length > 0 && " · "}
+					{notified.length > 0 && (
+						<>
+							Notified <Names targets={notified} />
+						</>
+					)}
+					{urgent && " · Urgent"}
+				</span>
+			</span>
+		</div>
+	);
 }
 
 type ViewportMode = "pending" | "virtualized" | "fallback";
@@ -63,12 +137,21 @@ function useViewportMode(ref: RefObject<HTMLElement | null>): ViewportMode {
 	return mode;
 }
 
+/** Hidden without pointer events, so it never covers the text of the row above; Tab still reaches it. */
+const REVEALED =
+	"opacity-0 transition-opacity duration-(--dur-fast) group-hover:opacity-100 group-has-[:focus-visible]:opacity-100 motion-reduce:transition-none";
+
+const ACTION = "text-muted hover:text-ink max-sm:size-11";
+
 function MessageRecord({
 	message,
 	parentMessage,
+	grouped,
+	day,
+	isNew,
+	face,
+	bots,
 	canLinkSender,
-	canLinkRecipient,
-	now,
 	readerMode,
 	selected,
 	highlighted,
@@ -84,15 +167,17 @@ function MessageRecord({
 }: {
 	message: ChatMessage;
 	parentMessage?: ChatMessage;
+	grouped: boolean;
+	day?: string;
+	isNew: boolean;
+	face: MemberFace | null;
+	bots: readonly CloudBotRecord[];
 	canLinkSender: boolean;
-	canLinkRecipient: boolean;
-	now: number;
 	/** Long messages open in the reader on wide screens; otherwise Show all expands in place. */
 	readerMode: boolean;
 	selected: boolean;
 	highlighted: boolean;
 	expanded: boolean;
-	isLast: boolean;
 	rowRef?: Ref<HTMLLIElement>;
 	dataIndex?: number;
 	rowClassName?: string;
@@ -106,310 +191,214 @@ function MessageRecord({
 	const readLabelId = useId();
 	const { copied, copy } = useCopyFeedback(1_600);
 	const shape = useMemo(() => messageShape(message.text), [message.text]);
+	const receipt = useMemo(() => messageReceipt(message), [message]);
+	const exceptions = useMemo(() => messageExceptions(message, bots), [message, bots]);
 	const whole = !shape.long || (!readerMode && expanded);
-	const where = senderWhere(message.from);
-	const senderTitle = message.from.kind === "session" ? relayTitle(message.from) : undefined;
-	const recipientTitle = message.to && relayTitle(message.to);
-	const bareSender = message.from.kind === "session" && !message.from.handle && !message.from.name && !message.from.title;
-	const bareRecipient = Boolean(message.to && !message.to.handle && !message.to.name && !message.to.title);
-	const readLabel = readerMode ? (selected ? "Close reader" : "Read in full") : expanded ? "Show less" : "Show all";
-	const hopsLimitReached = message.hops > MAX_BOT_ROOM_HOPS;
-	const notifiedSessions = useMemo(
-		() => (message.notified ? message.notified.filter((target) => !isBotTarget(target)) : []),
-		[message.notified],
+	const { from } = message;
+	const name = senderName(from);
+	const senderClass = cn(
+		"min-w-0 truncate text-ui font-semibold text-ink",
+		from.kind === "session" && !from.handle && !from.name && !from.title && "mono",
 	);
-	const notifiedBots = useMemo(() => (message.notified ? message.notified.filter(isBotTarget) : []), [message.notified]);
-
-	const handleCopy = () => {
-		void copy(message.text);
-	};
+	const readLabel = readerMode ? (selected ? "Close reader" : "Read in full") : expanded ? "Show less" : "Show all";
+	const time = (
+		<time dateTime={message.at} title={formatDateTime(message.at)} className="shrink-0 text-meta whitespace-nowrap text-subtle tnum">
+			{clockOf(message.at)}
+		</time>
+	);
 
 	return (
 		<li
 			ref={rowRef}
 			data-index={dataIndex}
 			data-imessage-bubble={message.id}
+			data-grouped={grouped ? "" : undefined}
 			data-selected={selected ? "" : undefined}
 			data-highlighted={highlighted ? "" : undefined}
 			style={rowStyle}
-			className={cn(
-				"group min-w-0 px-5 py-3 transition-colors duration-[120ms] max-sm:px-4",
-				selected ? "bg-accent-soft" : highlighted ? "bg-accent-soft/75 ring-1 ring-inset ring-accent/35" : "hover:bg-soft/65",
-				rowClassName,
-			)}
+			// The space between rows is padding: the virtualizer measures it, and it would not measure a margin.
+			className={cn("min-w-0 px-5 pb-0 max-sm:px-4", grouped && !isNew ? "pt-1" : "pt-3", rowClassName)}
 		>
-			<div className="mx-auto w-full max-w-[780px]">
+			<div className="mx-auto w-full max-w-[720px]">
+				{day && (
+					<div data-day-label="" className="mb-3 text-center text-meta font-medium text-subtle">
+						{day}
+					</div>
+				)}
+				{isNew && (
+					<div data-new-line="" className="mb-3 flex h-5 items-center gap-2 text-meta font-medium text-ink">
+						<span aria-hidden="true" className="h-px flex-1 bg-line" />
+						New
+						<span aria-hidden="true" className="h-px flex-1 bg-line" />
+					</div>
+				)}
 				<div
-					data-imessage-msg-head=""
-					className="flex flex-wrap items-center gap-x-2 gap-y-1 text-ui leading-5 max-sm:flex-nowrap max-sm:gap-x-1.5"
+					data-message-row=""
+					// A tap gives a grouped row the focus, which shows its actions on a phone.
+					tabIndex={grouped ? -1 : undefined}
+					className={cn(
+						"group relative -mx-2 grid grid-cols-[28px_minmax(0,1fr)] gap-x-3 rounded-sm px-2 py-1 outline-none transition-colors duration-(--dur-fast)",
+						highlighted ? "bg-accent-soft ring-1 ring-inset ring-accent/35" : selected ? "bg-soft/60" : "hover:bg-soft/60",
+					)}
 				>
-					<span
-						data-sender-avatar={message.from.kind}
-						className="inline-flex size-6 shrink-0 items-center justify-center rounded-sm bg-soft text-muted"
-					>
-						{message.from.kind === "web" ? (
-							<User {...uiIcon(14)} />
-						) : message.from.kind === "bot" ? (
-							<Bot {...uiIcon(14)} />
-						) : (
-							<Terminal {...uiIcon(14)} />
-						)}
-					</span>
-					<span className="sm:contents max-sm:flex max-sm:min-w-0 max-sm:flex-1 max-sm:items-center max-sm:gap-x-1.5 max-sm:overflow-hidden">
-						{message.from.kind === "session" && canLinkSender ? (
-							<Link
-								to={`/s/${encodeURIComponent(message.from.sessionId)}`}
-								data-sender=""
-								title={message.from.sessionId}
-								className={cn(
-									"text-ui font-semibold text-ink underline decoration-line underline-offset-[3px] hover:decoration-accent max-sm:max-w-[60%] max-sm:shrink-0 max-sm:truncate",
-									bareSender && "mono",
-								)}
+					{grouped ? (
+						<span className={cn("flex justify-end leading-[22px] *:leading-[22px] max-sm:group-focus-within:opacity-100", REVEALED)}>
+							<span className="sr-only">{name}</span>
+							{time}
+						</span>
+					) : (
+						<span data-sender-avatar={from.kind} className="flex size-7 max-sm:mt-2">
+							<FaceMark face={face} dim={28} ring="off" />
+						</span>
+					)}
+
+					<div className="min-w-0">
+						{!grouped && (
+							<div
+								data-imessage-msg-head=""
+								className="flex h-5 min-w-0 items-baseline gap-2 max-sm:h-11 max-sm:items-center max-sm:pr-[136px]"
 							>
-								{senderName(message.from)}
-							</Link>
-						) : (
-							<span
-								className={cn("text-ui font-semibold text-ink max-sm:max-w-[60%] max-sm:shrink-0 max-sm:truncate", bareSender && "mono")}
-								data-sender=""
-								data-sender-kind={message.from.kind === "bot" ? "bot" : undefined}
-								title={
-									message.from.kind === "session" ? message.from.sessionId : message.from.kind === "bot" ? message.from.botId : undefined
-								}
-							>
-								{senderName(message.from)}
-							</span>
-						)}
-						{message.from.kind === "bot" && message.from.slug && message.from.name && (
-							<span
-								data-sender-bot-slug=""
-								className="mono inline-flex h-4 shrink-0 items-center rounded-xs bg-soft px-1.5 text-meta leading-none font-medium text-muted"
-							>
-								@{message.from.slug}
-							</span>
-						)}
-						{message.from.kind === "bot" && !message.from.name && (
-							<span
-								data-sender-bot-badge=""
-								className="inline-flex h-4 shrink-0 items-center rounded-xs bg-soft px-1.5 text-meta leading-none font-medium text-muted"
-							>
-								Bot
-							</span>
-						)}
-						{senderTitle && (
-							<span
-								data-sender-title=""
-								className="max-w-[30ch] min-w-0 truncate text-meta text-subtle max-sm:shrink-[99]"
-								title={senderTitle}
-							>
-								{senderTitle}
-							</span>
-						)}
-						{where && (
-							<span data-sender-where="" className="text-meta text-subtle max-sm:min-w-0 max-sm:shrink-[99] max-sm:truncate" title={where}>
-								{where}
-							</span>
-						)}
-						{message.to && (
-							<>
-								<span aria-hidden="true" className="text-subtle max-sm:shrink-0">
-									→
-								</span>
-								<span className="sr-only">to</span>
-								{canLinkRecipient ? (
+								{from.kind === "session" && canLinkSender ? (
 									<Link
-										to={`/s/${encodeURIComponent(message.to.sessionId)}`}
-										title={message.to.sessionId}
-										className={cn(
-											"text-ui font-semibold text-ink underline decoration-line underline-offset-[3px] hover:decoration-accent max-sm:min-w-0 max-sm:truncate",
-											bareRecipient && "mono",
-										)}
+										to={`/s/${encodeURIComponent(from.sessionId)}`}
+										data-sender=""
+										title={from.sessionId}
+										className={cn(senderClass, "hover:underline")}
 									>
-										{relayName(message.to)}
+										{name}
 									</Link>
 								) : (
 									<span
-										className={cn("text-ui font-semibold text-ink max-sm:min-w-0 max-sm:truncate", bareRecipient && "mono")}
-										title={message.to.sessionId}
+										className={senderClass}
+										data-sender=""
+										data-sender-kind={from.kind === "bot" ? "bot" : undefined}
+										title={from.kind === "session" ? from.sessionId : from.kind === "bot" ? from.botId : undefined}
 									>
-										{relayName(message.to)}
+										{name}
 									</span>
 								)}
-								{recipientTitle && (
-									<span className="max-w-[30ch] min-w-0 truncate text-meta text-subtle max-sm:hidden" title={recipientTitle}>
-										{recipientTitle}
+								{from.kind === "bot" && from.slug && from.name && (
+									<span data-sender-bot-slug="" className="min-w-0 truncate text-meta text-subtle max-sm:shrink-[99]">
+										@{from.slug}
 									</span>
 								)}
-							</>
+								{time}
+							</div>
 						)}
-						{message.urgent && (
-							<span className="inline-flex h-4 items-center rounded-xs bg-red-soft px-1.5 text-meta font-medium text-red max-sm:shrink-0">
-								Urgent
-							</span>
-						)}
-						{message.hops > 0 && (
-							<span
-								data-imessage-hops={message.hops}
-								data-hops-limit-reached={hopsLimitReached ? "true" : undefined}
-								title={
-									hopsLimitReached
-										? `Server-computed hop ${message.hops} exceeds MAX_BOT_ROOM_HOPS (${MAX_BOT_ROOM_HOPS}); Cloud Bots are not woken`
-										: `Server-computed relay hop ${message.hops} (${MAX_BOT_ROOM_HOPS} max for Cloud Bot wakes)`
-								}
-								className={cn(
-									"tnum inline-flex h-4 shrink-0 items-center rounded-xs px-1.5 text-meta leading-none font-medium max-sm:shrink-0",
-									hopsLimitReached ? "bg-yellow-soft text-yellow" : "bg-soft text-muted",
-								)}
-							>
-								{hopsLimitReached ? `hop ${message.hops} · bot wake limit reached` : `hop ${message.hops}`}
-							</span>
-						)}
-					</span>
 
-					<span className="ml-auto flex shrink-0 items-center gap-2 max-sm:gap-0.5">
-						<time className="tnum text-meta text-subtle max-sm:whitespace-nowrap" dateTime={message.at} title={formatDateTime(message.at)}>
-							{formatRelative(message.at, now)}
-						</time>
-						<span
+						{message.replyTo && (
+							<div data-imessage-reply-context={message.replyTo} className="mt-0.5">
+								{parentMessage ? (
+									<Pressable
+										variant="row"
+										onClick={() => onJumpToMessage(parentMessage.id)}
+										className="flex h-5 rounded-xs text-meta text-subtle hover:text-ink max-sm:h-11"
+									>
+										<CornerDownRight {...uiIcon(14)} className="shrink-0" />
+										<span className="sr-only">replying to </span>
+										<span className="max-w-[40%] shrink-0 truncate font-medium text-muted">{senderName(parentMessage.from)}</span>
+										<span className="min-w-0 truncate">{firstLine(parentMessage.text)}</span>
+									</Pressable>
+								) : (
+									<div className="flex h-5 items-center gap-1.5 text-meta text-subtle">
+										<CornerDownRight {...uiIcon(14)} className="shrink-0" />
+										Reply to an earlier message
+									</div>
+								)}
+							</div>
+						)}
+
+						<div
+							id={bodyId}
+							data-message-body=""
 							className={cn(
-								"inline-flex items-center gap-0.5 transition-opacity duration-[120ms]",
-								selected ? "opacity-100" : "opacity-0 group-focus-within:opacity-100 group-hover:opacity-100 max-sm:opacity-100",
+								"min-w-0 font-reading text-talk text-ink",
+								!whole && "max-h-[12.5rem] overflow-hidden [mask-image:linear-gradient(to_bottom,#000_64%,transparent)]",
 							)}
 						>
-							<Button
-								type="button"
-								onClick={() => onReply(message)}
-								data-imessage-reply={message.id}
-								title="Reply to this message"
-								variant="ghost"
-								size="xs"
-								className="gap-1 text-muted hover:text-ink max-sm:h-11 max-sm:px-2.5"
-							>
-								<Reply {...uiIcon(14)} />
-								<span className="max-sm:sr-only">Reply</span>
-							</Button>
-							<IconButton
-								type="button"
-								onClick={handleCopy}
-								label={copied ? "Copied message" : "Copy message"}
-								title={copied ? "Copied" : "Copy message"}
-								variant="ghost"
-								size="icon-xs"
-								className="text-muted hover:text-ink max-sm:size-11"
-							>
-								{copied ? <Check {...uiIcon(14)} /> : <Copy {...uiIcon(14)} />}
-							</IconButton>
-							{readerMode && (
-								<IconButton
-									label={selected ? "Close inspector" : "Inspect message"}
-									onClick={() => onInspect(message.id)}
-									data-imessage-inspect={message.id}
-									title={selected ? "Close inspector" : "Open in message reader"}
-									className={cn("size-6", selected ? "bg-accent-soft text-ink" : "text-muted hover:text-ink")}
-								>
-									<PanelRight {...uiIcon(14)} />
-								</IconButton>
-							)}
-						</span>
-					</span>
-				</div>
-
-				<div className="sm:pl-8">
-					{message.replyTo && (
-						<div className="mt-1.5" data-imessage-reply-context={message.replyTo}>
-							{parentMessage ? (
-								<Pressable
-									variant="row"
-									onClick={() => onJumpToMessage(parentMessage.id)}
-									className="gap-2 rounded-sm border-l-2 border-l-ink/35 bg-soft px-2.5 py-1 text-meta text-muted hover:text-ink max-sm:min-h-11"
-								>
-									<Reply {...uiIcon(14)} className="shrink-0 text-subtle" />
-									<span className="sr-only">replying to </span>
-									<span className="shrink-0 font-medium text-ink">{senderName(parentMessage.from)}</span>
-									<span className="mono shrink-0 text-meta text-subtle">{shortId(message.replyTo)}</span>
-									<span className="min-w-0 flex-1 truncate">{plainLine(parentMessage.text)}</span>
-								</Pressable>
-							) : (
-								<div className="flex w-full items-center gap-2 rounded-sm border-l-2 border-l-ink/35 bg-soft px-2.5 py-1 text-meta text-muted">
-									<Reply {...uiIcon(14)} className="shrink-0 text-subtle" />
-									<span>replying to</span>
-									<span className="mono shrink-0 text-meta">{shortId(message.replyTo)}</span>
-								</div>
-							)}
+							<MessageText text={whole ? message.text : previewText(message.text)} />
 						</div>
-					)}
 
-					<div
-						id={bodyId}
-						data-message-body=""
-						className={cn(
-							"font-reading mt-1.5 min-w-0 text-talk leading-[1.6] text-ink",
-							!whole && "max-h-[12.5rem] overflow-hidden [mask-image:linear-gradient(to_bottom,#000_64%,transparent)]",
+						{shape.long && (
+							<Pressable
+								variant="row"
+								onClick={() => onRead(message.id)}
+								data-imessage-read={message.id}
+								aria-labelledby={readLabelId}
+								{...(readerMode ? { "aria-pressed": selected } : { "aria-expanded": expanded, "aria-controls": bodyId })}
+								className={cn(
+									"mt-2 flex-wrap gap-x-2.5 gap-y-1 rounded-sm bg-soft px-3 py-1.5 text-meta text-muted hover:bg-hover max-sm:min-h-11",
+									!readerMode && expanded && "sticky bottom-2 z-10 border border-line-strong bg-raised shadow-float",
+								)}
+							>
+								<span id={readLabelId} className="font-medium text-ink">
+									{readLabel}
+								</span>
+								<span className="tnum text-subtle">
+									{plural(shape.lines, "line")} · {formatBytes(shape.bytes)}
+								</span>
+								{shape.sections.length > 0 && (
+									<span className="max-w-full min-w-0 truncate text-subtle" title={shape.sections.join(" · ")}>
+										{shape.sections.join(" · ")}
+									</span>
+								)}
+							</Pressable>
 						)}
-					>
-						<Markdown text={whole ? message.text : previewSource(message.text)} highlightMentions />
+
+						{receipt && <Receipt receipt={receipt} urgent={message.urgent} />}
+						{exceptions.map((line) => (
+							<p key={line} data-message-exception="" className="mt-1 text-meta text-muted">
+								{line}
+							</p>
+						))}
+						{message.status && message.status !== "delivered" && (
+							<div className="mt-1.5 flex min-h-6 items-center text-meta">
+								<DeliveryStatus message={message} />
+							</div>
+						)}
 					</div>
 
-					{shape.long && (
-						<Pressable
-							variant="row"
-							onClick={() => onRead(message.id)}
-							data-imessage-read={message.id}
-							aria-labelledby={readLabelId}
-							{...(readerMode ? { "aria-pressed": selected } : { "aria-expanded": expanded, "aria-controls": bodyId })}
-							className={cn(
-								"mt-2 flex-wrap gap-x-2.5 gap-y-1 rounded-sm bg-soft px-3 py-1.5 text-meta text-muted hover:bg-hover max-sm:min-h-11",
-								!readerMode && expanded && "sticky bottom-2 z-10 border border-line-strong bg-raised shadow-float",
-							)}
+					<div
+						data-message-actions=""
+						className={cn(
+							"pointer-events-none absolute -top-3 right-2 z-10 flex items-center rounded-sm border border-line bg-raised p-px shadow-card group-hover:pointer-events-auto group-has-[:focus-visible]:pointer-events-auto",
+							REVEALED,
+							grouped
+								? "max-sm:-top-11 max-sm:group-focus-within:pointer-events-auto max-sm:group-focus-within:opacity-100"
+								: "max-sm:pointer-events-auto max-sm:top-1 max-sm:right-0 max-sm:border-transparent max-sm:bg-transparent max-sm:p-0 max-sm:opacity-100 max-sm:shadow-none",
+						)}
+					>
+						<IconButton
+							size="icon-xs"
+							label="Reply"
+							title="Reply"
+							onClick={() => onReply(message)}
+							data-imessage-reply={message.id}
+							className={ACTION}
 						>
-							<span id={readLabelId} className="font-medium text-ink">
-								{readLabel}
-							</span>
-							<span className="tnum text-subtle">
-								{plural(shape.lines, "line")} · {formatBytes(shape.bytes)}
-							</span>
-							{shape.sections.length > 0 && (
-								<span className="max-w-full min-w-0 truncate text-subtle" title={shape.sections.join(" · ")}>
-									{shape.sections.join(" · ")}
-								</span>
-							)}
-						</Pressable>
-					)}
-
-					{(message.notified || message.status) && (
-						<div className="mt-2 flex flex-wrap items-center gap-2 text-meta text-subtle">
-							{message.status && <DeliveryStatus message={message} />}
-							{message.notified && notifiedBots.length === 0 && (
-								<span data-notified="">
-									{notifiedSessions.length > 0 ? `Notified ${names(notifiedSessions)}` : "Room history only; no one notified"}
-								</span>
-							)}
-							{message.notified && notifiedBots.length > 0 && (
-								<>
-									{notifiedSessions.length > 0 && <span data-notified="">Notified {names(notifiedSessions)}</span>}
-									<span data-notified-bots="" className="inline-flex flex-wrap items-center gap-1.5">
-										<span>{notifiedSessions.length > 0 ? "· Woke" : "Woke"}</span>
-										{notifiedBots.map((target, idx) => {
-											const slug = target.slug ? `@${target.slug.replace(/^@/, "")}` : undefined;
-											const key = target.botId ?? target.slug ?? String(idx);
-											return (
-												<span
-													key={key}
-													data-notified-bot={target.slug ?? target.botId ?? ""}
-													title={target.name && slug ? `Cloud Bot ${target.name} (${slug})` : `Cloud Bot ${slug ?? target.name ?? ""}`}
-													className="inline-flex items-center gap-1 rounded-xs bg-blue-soft px-1.5 py-0.5 text-meta leading-none font-medium text-blue"
-												>
-													<Bot {...uiIcon(14)} className="shrink-0" />
-													{target.name && <span>{target.name}</span>}
-													{slug && <span className="mono">{slug}</span>}
-												</span>
-											);
-										})}
-									</span>
-								</>
-							)}
-						</div>
-					)}
+							<Reply {...uiIcon(14)} />
+						</IconButton>
+						<IconButton
+							size="icon-xs"
+							label={copied ? "Copied message" : "Copy message"}
+							title={copied ? "Copied" : "Copy message"}
+							onClick={() => void copy(message.text)}
+							className={ACTION}
+						>
+							{copied ? <Check {...uiIcon(14)} /> : <Copy {...uiIcon(14)} />}
+						</IconButton>
+						<IconButton
+							size="icon-xs"
+							label="Message details"
+							title="Message details"
+							aria-pressed={selected}
+							onClick={() => onInspect(message.id)}
+							data-imessage-inspect={message.id}
+							className={cn(ACTION, selected && "bg-active text-ink")}
+						>
+							<PanelRight {...uiIcon(14)} />
+						</IconButton>
+					</div>
 				</div>
 			</div>
 		</li>
@@ -434,6 +423,9 @@ export function MessageList({
 	retryingDm,
 	onRetryDm,
 	emptyConversation,
+	faceOf = faceOfSender,
+	bots = NO_BOTS,
+	newAfterSeq,
 	onAtBottomChange,
 	onJumpLatest,
 	onRead,
@@ -458,6 +450,12 @@ export function MessageList({
 	retryingDm: boolean;
 	onRetryDm: () => void;
 	emptyConversation: ReactNode;
+	/** The face of a sender; `null` is the owner. */
+	faceOf?: (sender: RelaySender) => MemberFace | null;
+	/** The Bots of the account, for the lines about Bots that were not woken. */
+	bots?: readonly CloudBotRecord[];
+	/** Up to which message the room was read when it was opened; the `New` line stands after it. */
+	newAfterSeq?: number | null;
 	onAtBottomChange: (atBottom: boolean) => void;
 	onJumpLatest: () => void;
 	onRead: (id: string) => void;
@@ -477,13 +475,16 @@ export function MessageList({
 		return map;
 	}, [messages]);
 
+	const rows = useMemo(() => messageRows(messages, { now, newAfterSeq }), [messages, now, newAfterSeq]);
+	const estimateRow = (index: number): number => {
+		const message = messages[index];
+		return estimateMessageRow(message, rows[index], message ? expanded.has(message.id) : false);
+	};
+
 	const virtualizer = useVirtualizer({
 		count: messages.length,
 		getScrollElement: () => streamRef.current,
-		estimateSize: (index) => {
-			const message = messages[index];
-			return estimateMessageRow(message, message ? expanded.has(message.id) : false);
-		},
+		estimateSize: estimateRow,
 		overscan: MESSAGE_OVERSCAN,
 		getItemKey: (index) => messages[index]?.id ?? index,
 		initialOffset: () => {
@@ -510,9 +511,7 @@ export function MessageList({
 		measureElement: (element, entry, instance) => {
 			const measured = defaultMeasureElement(element, entry, instance);
 			if (measured > 0) return measured;
-			const index = instance.indexFromElement(element);
-			const message = messages[index];
-			return estimateMessageRow(message, message ? expanded.has(message.id) : false);
+			return estimateRow(instance.indexFromElement(element));
 		},
 		enabled: virtualized,
 	});
@@ -522,17 +521,22 @@ export function MessageList({
 	const pendingHeight = useMemo(() => {
 		if (mode !== "pending") return 0;
 		let sum = 0;
-		for (const message of messages) {
-			sum += estimateMessageRow(message, expanded.has(message.id));
-		}
+		messages.forEach((message, index) => {
+			sum += estimateMessageRow(message, rows[index], expanded.has(message.id));
+		});
 		return sum;
-	}, [mode, messages, expanded]);
+	}, [mode, messages, rows, expanded]);
 	const totalSize = mode === "pending" ? pendingHeight : virtualized ? virtualizer.getTotalSize() : 0;
 
 	const userScrolledUpRef = useRef(scrolledUp);
 	const prevTotalSizeRef = useRef(0);
 	const lastJumpedIdRef = useRef<string | null>(null);
 	const lastMessageId = messages[messages.length - 1]?.id ?? "";
+	/** How far from the end the owner stands while the stream sticks to it. */
+	const endGapRef = useRef(0);
+	useLayoutEffect(() => {
+		if (lastMessageId) endGapRef.current = 0;
+	}, [lastMessageId]);
 
 	useEffect(() => {
 		if (!scrolledUp) userScrolledUpRef.current = false;
@@ -548,23 +552,35 @@ export function MessageList({
 		const clamped = Math.min(node.scrollTop, maxOffset);
 		if (Math.abs(clamped - (virtualizer.scrollOffset ?? 0)) > 1) {
 			if (Math.abs(node.scrollTop - clamped) > 0.5) node.scrollTop = clamped;
-			node.dispatchEvent(new Event("scroll"));
+			// The virtualizer answers with `flushSync`, which React refuses inside an effect.
+			queueMicrotask(() => node.dispatchEvent(new Event("scroll")));
 		}
 	}, [virtualized, messages.length, lastMessageId, streamRef, virtualizer]);
 
-	// Keep pinned to the bottom if dynamic row measurements shift total height while sticking.
+	/** A stream that sticks to its end keeps its distance from it. */
+	const keepEnd = useCallback(() => {
+		const node = streamRef.current;
+		if (!node || userScrolledUpRef.current) return;
+		const target = Math.max(0, node.scrollHeight - node.clientHeight - endGapRef.current);
+		if (Math.abs(node.scrollTop - target) > 1) node.scrollTop = target;
+	}, [streamRef]);
+	// The composer takes height from the stream: a longer draft, a document, a line below it.
+	useEffect(() => {
+		const node = streamRef.current;
+		if (!node || typeof ResizeObserver === "undefined") return;
+		const observer = new ResizeObserver(keepEnd);
+		observer.observe(node);
+		return () => observer.disconnect();
+	}, [streamRef, keepEnd]);
+
+	// Rows change their height after they were drawn: they are measured, and a document card settles late.
 	useLayoutEffect(() => {
 		const prevTotal = prevTotalSizeRef.current;
 		prevTotalSizeRef.current = totalSize;
-		if (!virtualized || messages.length === 0 || scrolledUp || userScrolledUpRef.current || highlightedId !== null) return;
+		if (!virtualized || messages.length === 0 || scrolledUp || highlightedId !== null) return;
 		if (prevTotal <= 0 || prevTotal === totalSize) return;
-		const node = streamRef.current;
-		if (!node || node.scrollTop <= 0) return;
-		const maxOffset = Math.max(0, node.scrollHeight - node.clientHeight);
-		if (maxOffset > 0 && Math.abs(node.scrollTop - maxOffset) >= STICK_PX) {
-			node.scrollTop = node.scrollHeight;
-		}
-	}, [virtualized, totalSize, messages.length, scrolledUp, highlightedId, streamRef]);
+		keepEnd();
+	}, [virtualized, totalSize, messages.length, scrolledUp, highlightedId, keepEnd]);
 
 	const scrollToMessage = useCallback(
 		(id: string) => {
@@ -604,6 +620,28 @@ export function MessageList({
 			scrollToMessage(highlightedId);
 		}
 	}, [highlightedId, virtualized, scrollToMessage]);
+
+	const recordProps = (message: ChatMessage, index: number) => {
+		const row = rows[index];
+		return {
+			message,
+			parentMessage: message.replyTo ? messagesById.get(message.replyTo) : undefined,
+			grouped: row?.grouped ?? false,
+			day: row?.day,
+			isNew: row?.isNew ?? false,
+			face: faceOf(message.from),
+			bots,
+			canLinkSender: message.from.kind === "session" && canLinkSession(message.from.sessionId),
+			readerMode,
+			selected: readerMessageId === message.id,
+			highlighted: highlightedId === message.id,
+			expanded: expanded.has(message.id),
+			onRead,
+			onInspect,
+			onReply,
+			onJumpToMessage: handleJumpToMessage,
+		};
+	};
 
 	/** As in `JumpToBottomChip`: room of its own, which the end of the list has while the button is hidden. */
 	const showJump = scrolledUp && messages.length > 0;
@@ -654,8 +692,10 @@ export function MessageList({
 				data-scroll-pane=""
 				onScroll={(event) => {
 					const node = event.currentTarget;
-					const atBottom = node.scrollHeight - node.scrollTop - node.clientHeight < STICK_PX;
+					const gap = node.scrollHeight - node.scrollTop - node.clientHeight;
+					const atBottom = gap < STICK_PX;
 					userScrolledUpRef.current = !atBottom;
+					if (atBottom) endGapRef.current = Math.max(0, gap);
 					onAtBottomChange(atBottom);
 				}}
 				className={cn("min-h-0 flex-1 overflow-y-auto scroll-stable pt-3", showJump ? "pb-1" : "pb-10")}
@@ -686,20 +726,7 @@ export function MessageList({
 									dataIndex={virtual.index}
 									rowClassName="absolute top-0 left-0 w-full"
 									rowStyle={{ transform: `translateY(${virtual.start}px)` }}
-									message={message}
-									parentMessage={message.replyTo ? messagesById.get(message.replyTo) : undefined}
-									canLinkSender={message.from.kind === "session" && canLinkSession(message.from.sessionId)}
-									canLinkRecipient={Boolean(message.to && canLinkSession(message.to.sessionId))}
-									now={now}
-									readerMode={readerMode}
-									selected={readerMessageId === message.id}
-									highlighted={highlightedId === message.id}
-									expanded={expanded.has(message.id)}
-									isLast={virtual.index === messages.length - 1}
-									onRead={onRead}
-									onInspect={onInspect}
-									onReply={onReply}
-									onJumpToMessage={handleJumpToMessage}
+									{...recordProps(message, virtual.index)}
 								/>
 							);
 						})}
@@ -707,23 +734,7 @@ export function MessageList({
 				) : (
 					<ol aria-label="Messages" data-virtual-list="">
 						{messages.map((message, index) => (
-							<MessageRecord
-								key={message.id}
-								message={message}
-								parentMessage={message.replyTo ? messagesById.get(message.replyTo) : undefined}
-								canLinkSender={message.from.kind === "session" && canLinkSession(message.from.sessionId)}
-								canLinkRecipient={Boolean(message.to && canLinkSession(message.to.sessionId))}
-								now={now}
-								readerMode={readerMode}
-								selected={readerMessageId === message.id}
-								highlighted={highlightedId === message.id}
-								expanded={expanded.has(message.id)}
-								isLast={index === messages.length - 1}
-								onRead={onRead}
-								onInspect={onInspect}
-								onReply={onReply}
-								onJumpToMessage={handleJumpToMessage}
-							/>
+							<MessageRecord key={message.id} {...recordProps(message, index)} />
 						))}
 					</ol>
 				)}

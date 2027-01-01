@@ -12,27 +12,11 @@ import {
 	type Store,
 	type WritableStore,
 } from "@pika/documents";
-import { FileText, Globe, type LucideIcon, Presentation, Radical, Sigma, Table2, Workflow } from "lucide-react";
 import { late } from "../lib/late";
 import type { DocumentMode } from "./mode";
+import { typeInfo } from "./typeInfo";
 
-export interface DocumentTypeInfo {
-	type: KnownDocumentType;
-	label: string;
-	icon: LucideIcon;
-	/** The heading of the left sidebar, for a mode that has one. */
-	sidebarHeading?: string;
-}
-
-export const DOCUMENT_TYPE_INFO: readonly DocumentTypeInfo[] = [
-	{ type: "text", label: "Text", icon: FileText, sidebarHeading: "Outline" },
-	{ type: "slides", label: "Slides", icon: Presentation },
-	{ type: "diagram", label: "Diagram", icon: Workflow },
-	{ type: "typst", label: "Typst", icon: Sigma, sidebarHeading: "Files" },
-	{ type: "latex", label: "LaTeX", icon: Radical, sidebarHeading: "Files" },
-	{ type: "web", label: "Web page", icon: Globe, sidebarHeading: "Elements" },
-	{ type: "table", label: "Table", icon: Table2, sidebarHeading: "Views" },
-];
+export { DOCUMENT_TYPE_INFO, type DocumentTypeInfo, typeInfo } from "./typeInfo";
 
 export type ModeLoader = () => Promise<{ default: DocumentMode }>;
 export type ModeLoaders = Partial<Record<KnownDocumentType, ModeLoader>>;
@@ -60,8 +44,6 @@ function createdBy(client: DocumentsClient): WritableStore<readonly string[]> {
 export const creatableTypes = (client: DocumentsClient): Store<readonly string[]> => createdBy(client);
 export const learnTypes = (client: DocumentsClient, { types = [...FIRST_TYPES] }: Pick<DocumentList, "types">): void =>
 	createdBy(client).set(types);
-
-export const typeInfo = (type: DocumentType): DocumentTypeInfo | undefined => DOCUMENT_TYPE_INFO.find((item) => item.type === type);
 
 export async function loadMode(loaders: ModeLoaders, type: DocumentType): Promise<DocumentMode> {
 	const info = typeInfo(type);

@@ -1,13 +1,4 @@
-import type {
-	BotPreset,
-	RelayBotTarget,
-	RelayRejection,
-	RelayRoom,
-	RelaySender,
-	RelayStatus,
-	RelaySuppressedBot,
-	RelayTarget,
-} from "../../lib/types";
+import type { RelayRejection, RelayRoom, RelaySender, RelayStatus, RelayTarget } from "../../lib/types";
 
 export type ThreadSelection = { kind: "dm"; sessionId: string } | { kind: "room"; room: string };
 
@@ -51,6 +42,8 @@ export interface ChatMessage {
 	from: RelaySender;
 	/** Direct messages only: who it went to. */
 	to?: RelayTarget;
+	/** Room posts only: the session ids it named. */
+	mentions?: string[];
 	/** Room posts only: the members it woke. */
 	notified?: RelayTarget[];
 	status?: RelayStatus;
@@ -66,15 +59,31 @@ export interface MentionCandidate {
 	kind?: "broadcast" | "agent" | "bot";
 	token: string;
 	label: string;
+	/** The one quiet fact beside the name. */
 	detail: string;
 	representative: boolean;
-	preset?: BotPreset;
 	paused?: boolean;
+	/** Words that find it and are not shown. */
+	search?: string;
+	sessionId?: string;
+	botId?: string;
+	/** A Bot's tile, from `botFaceSlots`. */
+	slot?: number;
 }
 
+/** A Bot that posted in the loaded history, or was woken there. */
+export interface RoomBot {
+	botId: string;
+	slug?: string;
+	name: string;
+	paused: boolean;
+	/** Its tile, from `botFaceSlots`; a deleted Bot has none. */
+	slot?: number;
+}
+
+/** Bots a message named and did not wake. */
 export interface BotRoutingFeedback {
-	wokenBots: RelayBotTarget[];
-	suppressedBots: RelaySuppressedBot[];
+	notWoken: { name: string; why: string }[];
 }
 
 export interface ReplyDraft {

@@ -402,6 +402,20 @@ const VIEWS = [
 				.locator("[data-imessage-input]")
 				.fill("@pika-dev 太好了 — once worker clippy is green, cut v0.12.0-rc2 and post the changelog here.");
 			await page.waitForTimeout(500);
+			// The document card with its title and excerpt, the inline link with its title, and the members rail.
+			await page
+				.locator("[data-document-embed]")
+				.filter({ hasText: "v0.12.0 release notes" })
+				.filter({ hasText: "Chatrooms, cloud documents" })
+				.first()
+				.waitFor({ state: "visible", timeout: 20_000 });
+			await page.locator("[data-imessage-bubble='rm-4']").filter({ hasText: "Release blockers" }).waitFor({ state: "visible", timeout: 20_000 });
+			await page.waitForFunction(() => !document.querySelector("[data-imessage-stream] [data-slot='skeleton']"), null, { timeout: 20_000 });
+			await ready(page, "[data-imessage-room-members]", 15_000);
+			const text = await page.locator("body").innerText();
+			for (const noise of ["hop ", "Room history only", "minhu minhu"]) {
+				if (text.includes(noise)) throw new Error(`10-rooms-collab: the page says ${JSON.stringify(noise)}`);
+			}
 		},
 	},
 	{

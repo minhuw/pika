@@ -1,8 +1,9 @@
-import { createContext, memo, type ReactNode, useContext } from "react";
+import { type ComponentType, createContext, memo, type ReactNode, useContext } from "react";
 import ReactMarkdown, { type Components, defaultUrlTransform, type UrlTransform } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { ApiContext } from "../lib/api";
 import { useCopyFeedback } from "../lib/clipboard";
+import { addressedDocument } from "../lib/documentRefs";
 import { findMentions } from "../lib/mentions";
 import { classifyImageSrc } from "../lib/safe-image";
 import { CodeBlock } from "./code";
@@ -22,6 +23,14 @@ export const MarkdownFileOpenerContext = createContext<((target: MarkdownFileTar
 
 /** Optional workspace resolver turning relative/basename inline file references (e.g. `global.css`) into absolute paths. */
 export const MarkdownFileResolverContext = createContext<((rawPath: string) => string | undefined) | undefined>(undefined);
+
+/** Draws a link to a document of the server (`DocumentEmbed`). Without it, the words of the link stand alone. */
+export const MarkdownDocumentLinkContext = createContext<ComponentType<{ id: string; children: ReactNode }> | undefined>(undefined);
+
+function DocumentReference({ id, children }: { id: string; children: ReactNode }) {
+	const Link = useContext(MarkdownDocumentLinkContext);
+	return Link ? <Link id={id}>{children}</Link> : children;
+}
 
 const LinkAncestryContext = createContext<"none" | "file" | "external">("none");
 
@@ -146,7 +155,7 @@ function MarkdownWebLink({ href, children }: { href: string | undefined; childre
 	);
 }
 
-const MENTION_CHIP_CLASS = "rounded-full bg-soft px-1.5 py-px font-mono text-meta font-medium text-ink";
+const MENTION_CHIP_CLASS = "rounded-xs bg-soft px-1 py-px font-medium text-ink";
 
 const SKIP_TAGS = new Set(["a", "code", "pre", "script", "style"]);
 
@@ -247,6 +256,7 @@ export const markdownUrlTransform: UrlTransform = (url, key, node) => {
 		if (url.startsWith(STREAMING_FILE_SCHEME) || url.startsWith(STREAMING_LINK_SCHEME)) {
 			return url;
 		}
+		if (addressedDocument(url)) return url;
 		const fileLink = parseFileLinkHref(url);
 		if (fileLink) return fileLink.href;
 	}
@@ -275,6 +285,10 @@ function createMarkdownComponents(streaming: boolean): Components {
 					</span>
 				);
 			}
+			// A refused address: an empty `href` would open this page again.
+			if (!href) return children;
+			const documentId = addressedDocument(href);
+			if (documentId) return <DocumentReference id={documentId}>{children}</DocumentReference>;
 			const fileLink = parseFileLinkHref(href);
 			if (fileLink) return <MarkdownFileLink parsed={fileLink}>{children}</MarkdownFileLink>;
 			return <MarkdownWebLink href={href}>{children}</MarkdownWebLink>;

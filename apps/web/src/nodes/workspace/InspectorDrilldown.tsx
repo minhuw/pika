@@ -6,7 +6,7 @@ import { uiIcon } from "../../components/icons";
 import { Markdown } from "../../components/Markdown";
 import { formatError, names, senderName, threadSelectionKey } from "../../components/messenger/helpers";
 import { RepBadge } from "../../components/messenger/primitives";
-import { useThreadDraft } from "../../components/messenger/useThreadDraft";
+import { draftMessage, refusedLine, toggleMention, useThreadDraft } from "../../components/messenger/useThreadDraft";
 import {
 	Button,
 	ComposerSubmitButton,
@@ -30,11 +30,22 @@ import { sendRelayIdempotent } from "../../lib/relaySend";
 import type { MemoryScopeSummary, RelayRoom, RelayRoomMessage } from "../../lib/types";
 import { tip } from "../chrome/Tooltips";
 import { sanitize } from "../contract";
+import type { ThreadDraftMeta } from "../message-drafts";
 import type { AgentChatroomSummary } from "./hud/types";
 import { shortAgo } from "./inbox";
 import type { InspectorMemoryData, InspectorMemoryItem } from "./inspectorMemory";
 import { ThreadDraft } from "./sidebarShared";
 import { WorkingRing } from "./status";
+
+/** What a draft from the full view has that the small one cannot show or change. */
+function draftExtras(meta: ThreadDraftMeta | undefined): string {
+	const count = meta?.documents?.length ?? 0;
+	return [
+		...(count > 0 ? [`${count} ${count === 1 ? "document" : "documents"} attached`] : []),
+		...(meta?.urgent ? ["Urgent"] : []),
+		...(meta?.replyTo ? [meta.replyTo.sender ? `Reply to ${sanitize(meta.replyTo.sender)}` : "Reply"] : []),
+	].join(" · ");
+}
 
 const MINI_ROOM_LIMIT = 30;
 const DEFAULT_LIMIT_LINES = 200;
@@ -167,10 +178,16 @@ export function InspectorRoomDrilldown({
 	const [loading, setLoading] = useState(true);
 	const [loadError, setLoadError] = useState<string | null>(null);
 	const inputRef = useRef<HTMLTextAreaElement>(null);
-	const { text, setText, composingRef, send, fieldProps } = useThreadDraft(threadSelectionKey({ kind: "room", room: cleanRoom }), inputRef);
-	const [selectedMentions, setSelectedMentions] = useState<ReadonlySet<string>>(() => new Set());
+	const { text, meta, changeMeta, waiting, setText, composingRef, send, fieldProps } = useThreadDraft(
+		threadSelectionKey({ kind: "room", room: cleanRoom }),
+		inputRef,
+	);
+	const message = draftMessage(text, meta);
+	const empty = message.text.trim() === "";
+	const mentions = meta?.mentions ?? [];
+	const extras = draftExtras(meta);
 	const [sending, setSending] = useState(false);
-	const [sendError, setSendError] = useState<string | null>(null);
+	const [sendError, setSendError] = useState<{ message: string; refused?: string } | null>(null);
 	const feedRef = useRef<HTMLDivElement>(null);
 
 	const fetchRoom = useCallback(
@@ -196,7 +213,6 @@ export function InspectorRoomDrilldown({
 		setMessages([]);
 		setLoadError(null);
 		setSendError(null);
-		setSelectedMentions(new Set());
 		void fetchRoom(false);
 		const timer = setInterval(() => void fetchRoom(true), RELAY_POLL_MS);
 		return () => clearInterval(timer);
@@ -210,45 +226,22 @@ export function InspectorRoomDrilldown({
 		if (el) el.scrollTop = el.scrollHeight;
 	}, [lastMessageId, messages.length]);
 
-	const toggleMention = (target: string) => {
-		setSelectedMentions((prev) => {
-			const next = new Set(prev);
-			if (target === "all") {
-				return next.has("all") ? new Set() : new Set(["all"]);
-			}
-			next.delete("all");
-			if (!next.delete(target)) next.add(target);
-			return next;
-		});
-	};
-
 	const handleSend = async () => {
-		const body = text.trim();
-		if (!api || !body || sending || composingRef.current) return;
+		if (!api || empty || sending || composingRef.current) return;
 		setSending(true);
 		setSendError(null);
-		const mentions = selectedMentions.size > 0 ? [...selectedMentions] : undefined;
-		const message = send(mentions ? { mentions } : undefined);
+		const entry = send();
 		try {
-			await sendRelayIdempotent(
-				api,
-				{
-					room: cleanRoom,
-					text: body,
-					...(mentions ? { mentions } : {}),
-					urgent: false,
-				},
-				{ ...(message ? { id: message.id, sentAt: message.sentAt } : {}) },
-			);
-			message?.taken();
+			await sendRelayIdempotent(api, { room: cleanRoom, ...message }, { ...(entry ? { id: entry.id, sentAt: entry.sentAt } : {}) });
+			entry?.taken();
 			if (queryClient) {
 				void queryClient.invalidateQueries({ queryKey: RELAY_ROOMS_KEY });
 				void queryClient.invalidateQueries({ queryKey: relayRoomKey(cleanRoom) });
 			}
 			await fetchRoom(true);
 		} catch (cause) {
-			message?.failed();
-			setSendError(formatError(cause));
+			entry?.failed();
+			setSendError({ message: formatError(cause), refused: entry?.id });
 		} finally {
 			setSending(false);
 		}
@@ -338,36 +331,44 @@ export function InspectorRoomDrilldown({
 							<Pressable
 								variant="chip"
 								type="button"
-								onClick={() => toggleMention("all")}
-								aria-pressed={selectedMentions.has("all")}
+								onClick={() => changeMeta((now) => toggleMention(now, "all"))}
+								aria-pressed={mentions.includes("all")}
 								className={cn(
 									"inline-flex h-6 items-center rounded-xs px-1.5 font-medium transition-colors duration-[120ms] max-sm:h-11 max-sm:shrink-0 max-sm:whitespace-nowrap",
-									selectedMentions.has("all") ? "bg-accent text-on-accent" : "bg-soft text-muted hover:bg-hover hover:text-ink",
+									mentions.includes("all") ? "bg-accent text-on-accent" : "bg-soft text-muted hover:bg-hover hover:text-ink",
 								)}
 							>
 								@all
 							</Pressable>
-							{room.members.slice(0, 6).map((m) => {
-								const active = selectedMentions.has("all") || selectedMentions.has(m.sessionId);
-								const isRep = m.sessionId === room.representative;
-								return (
-									<Pressable
-										variant="chip"
-										key={m.sessionId}
-										type="button"
-										onClick={() => toggleMention(m.sessionId)}
-										aria-pressed={active}
-										className={cn(
-											"inline-flex h-6 max-w-[160px] items-center gap-1 rounded-xs px-1.5 font-medium transition-colors duration-[120ms] max-sm:h-11 max-sm:shrink-0 max-sm:whitespace-nowrap",
-											active ? "bg-accent text-on-accent" : "bg-soft text-muted hover:bg-hover hover:text-ink",
-										)}
-									>
-										<span className="truncate">{relayName(m)}</span>
-										{isRep && <RepBadge inverted={active} />}
-									</Pressable>
-								);
-							})}
+							{/* The first six, and everybody chosen in the full view: nobody is notified unseen. */}
+							{room.members
+								.filter((m, index) => index < 6 || mentions.includes(m.sessionId))
+								.map((m) => {
+									const active = mentions.includes("all") || mentions.includes(m.sessionId);
+									const isRep = m.sessionId === room.representative;
+									return (
+										<Pressable
+											variant="chip"
+											key={m.sessionId}
+											type="button"
+											onClick={() => changeMeta((now) => toggleMention(now, m.sessionId))}
+											aria-pressed={active}
+											className={cn(
+												"inline-flex h-6 max-w-[160px] items-center gap-1 rounded-xs px-1.5 font-medium transition-colors duration-[120ms] max-sm:h-11 max-sm:shrink-0 max-sm:whitespace-nowrap",
+												active ? "bg-accent text-on-accent" : "bg-soft text-muted hover:bg-hover hover:text-ink",
+											)}
+										>
+											<span className="truncate">{relayName(m)}</span>
+											{isRep && <RepBadge inverted={active} />}
+										</Pressable>
+									);
+								})}
 						</div>
+					)}
+					{extras && (
+						<p data-inspector-draft-extras="" className="truncate text-meta text-muted">
+							{extras}
+						</p>
 					)}
 					<div className="flex min-h-7 items-center gap-1.5 rounded-sm border border-line bg-soft px-2 py-1 focus-within:border-blue-glyph">
 						<Textarea
@@ -394,7 +395,7 @@ export function InspectorRoomDrilldown({
 						<ComposerSubmitButton
 							label="Send message"
 							type="submit"
-							disabled={sending || !text.trim()}
+							disabled={sending || empty}
 							data-inspector-room-send=""
 							className="max-sm:size-11"
 						>
@@ -403,7 +404,7 @@ export function InspectorRoomDrilldown({
 					</div>
 					{sendError && (
 						<p role="alert" className="text-meta text-red">
-							{sendError}
+							{refusedLine(sendError.message, Boolean(sendError.refused && waiting?.has(sendError.refused)))}
 						</p>
 					)}
 				</form>

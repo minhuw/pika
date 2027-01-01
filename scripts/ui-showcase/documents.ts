@@ -3,20 +3,24 @@
  *
  * Uses `@pika/documents/memory` (the real document authority and client engine) to create:
  * - a rich-text release spec in Review mode with open proposals plus comment threads;
- * - a multi-file LaTeX paper with a saved version and later agent edits for the history diff.
+ * - a multi-file LaTeX paper with a saved version and later agent edits for the history diff;
+ * - the release notes and the table of release blockers that the messages of View 10 refer to.
  *
  * Created only in `entry.tsx` (DEV build of the showcase entry); never part of any production bundle.
  */
 import { createTextAnchor, sourceOf, textModule } from "../../packages/docs-text/src/index.ts";
 import { addSourceFile, fileAnchor, latexModule, renameSourceFile, sourceFiles } from "../../packages/docs-source/src/index.ts";
-import { createMemoryDocuments, type MemoryDocuments } from "../../packages/documents/src/memory.ts";
+import { createMemoryTables, type MemoryTables } from "../../packages/docs-table/src/memory/index.ts";
 import type { AgentRef, DocumentSession } from "../../packages/documents/src/index.ts";
+import { NOTES_EDIT, RELEASE_BLOCKERS_ID, RELEASE_NOTES, RELEASE_NOTES_ID } from "./release-documents";
 
 export const TEXT_DOC_ID = "doc_release_spec";
 export const LATEX_DOC_ID = "doc_icml_latex";
 
 const ATLAS: AgentRef = { sessionId: "sess-ag-review", name: "Atlas", nodeId: "macbook", agentId: "ag-review" };
 const NOVA: AgentRef = { sessionId: "sess-ag-translate", name: "Nova", nodeId: "macbook", agentId: "ag-translate" };
+const PIKA_DEV: AgentRef = { sessionId: "sess-bot-pika-dev", name: "Pika Dev", nodeId: "macbook", agentId: "bot_pika_dev" };
+const ROOM_ATLAS: AgentRef = { sessionId: "sess-ag-clippy", name: "Atlas", nodeId: "linux-build-01", agentId: "ag-clippy" };
 
 const TEXT_TITLE = "Pika 0.12.0 Release Spec — 资源回收与界面设计";
 
@@ -123,14 +127,48 @@ function anchorOfText(session: DocumentSession, needle: string): ReturnType<type
 	return createTextAnchor(session.doc, at, at + needle.length);
 }
 
-export async function seedShowcaseDocuments(): Promise<{ memory: MemoryDocuments; docs: { text: string; latex: string } }> {
-	const memory = createMemoryDocuments({
-		modules: [textModule, latexModule],
-		seed: [
-			{ id: LATEX_DOC_ID, type: "latex", title: "ICML 2026 — Pika GC", source: MAIN_TEX },
-			{ id: TEXT_DOC_ID, type: "text", title: TEXT_TITLE, source: TEXT_SOURCE },
-		],
-	});
+/** The two documents of View 10: notes with three open comments, last edited by Pika Dev, and a table with two rows. */
+async function seedReleaseDocuments(memory: MemoryTables): Promise<void> {
+	memory.seed({ id: RELEASE_BLOCKERS_ID, title: "Release blockers" });
+	const blockers = memory.tableAgent(ROOM_ATLAS);
+	const column = memory.table(RELEASE_BLOCKERS_ID).reads.describe().columns[0]!.id;
+	const schema = blockers.editSchema(RELEASE_BLOCKERS_ID, [
+		{ op: "update_column", column, name: "Blocker" },
+		{ op: "add_column", name: "Owner", type: "text" },
+		{ op: "add_column", name: "Status", type: "select", options: ["Open", "In progress"] },
+	]);
+	if (!schema.ok) throw new Error(`Release blockers: ${schema.message}`);
+	const rows = blockers.editRows(RELEASE_BLOCKERS_ID, [
+		{ insert: { Blocker: "Worker clippy gate after the latest commit", Owner: "Pika Dev", Status: "In progress" } },
+		{ insert: { Blocker: "Desktop QA pass on macOS", Owner: "Juno", Status: "Open" } },
+	]);
+	if (!rows.ok) throw new Error(`Release blockers: ${JSON.stringify(rows.refused)}`);
+
+	memory.add({ id: RELEASE_NOTES_ID, type: "text", title: "v0.12.0 release notes", source: RELEASE_NOTES.replace(NOTES_EDIT.after, NOTES_EDIT.before) });
+	const session = memory.client.open(RELEASE_NOTES_ID);
+	await whenLive(session);
+	session.createThread(anchorOfText(session, "warm paper theme"), "Name the setting that switches it, or people will look for it.");
+	session.createThread(anchorOfText(session, "Update Desktop and every node"), "Does the order matter here? 如果先升级节点会怎样？");
+	session.createThread(anchorOfText(session, "An older server cannot open the file after that."), "Say how to go back: restore the copy and start 0.11 again.");
+	await session.flush();
+	session.close();
+	memory.agent(PIKA_DEV).edit(RELEASE_NOTES_ID, [
+		{
+			op: "replace_text",
+			address: textBlockAddress(memory.authority(RELEASE_NOTES_ID).doc, NOTES_EDIT.before),
+			expected: NOTES_EDIT.before,
+			content: NOTES_EDIT.after,
+		},
+	]);
+}
+
+export async function seedShowcaseDocuments(): Promise<{ memory: MemoryTables; docs: { text: string; latex: string } }> {
+	let ago = 4 * 60_000;
+	const memory = await createMemoryTables({ text: textModule, modules: [latexModule], now: () => Date.now() - ago });
+	await seedReleaseDocuments(memory);
+	ago = 0;
+	memory.add({ id: LATEX_DOC_ID, type: "latex", title: "ICML 2026 — Pika GC", source: MAIN_TEX });
+	memory.add({ id: TEXT_DOC_ID, type: "text", title: TEXT_TITLE, source: TEXT_SOURCE });
 
 	// --- LaTeX paper: extra files, an initial saved version, then agent edits for the history diff.
 	const latexAuthority = memory.authority(LATEX_DOC_ID);

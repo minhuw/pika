@@ -1,6 +1,6 @@
 /**
  * What the owner wrote for an agent, bot, chatroom, DM, or cloud conversation and has not sent:
- * messages with their chips, pictures, and thread metadata (mentions, urgency, reply target),
+ * messages with their chips, pictures, and thread metadata (mentions, urgency, reply target, documents),
  * plus answers to agent questions.
  *
  * Backed by `@pika/outbox` (`Holder`, IndexedDB + synchronous page-end mirror, Web Locks, and
@@ -43,11 +43,19 @@ export function placeAddress({ node, conversation }: DraftPlace): string {
 	return `agent:${node}:${conversation}`;
 }
 
+/**
+ * In a room or a direct message, one draft is shown at a time: a refused message never mixes with the one being written,
+ * because mentions, urgency and the reply target hold for a whole message. Other composers join the texts.
+ */
+const showsOneAtATime = (address: string): boolean => address.startsWith("room:");
+
 /** Room/DM composer metadata preserved with its message entry across reload and failed sends. */
 export interface ThreadDraftMeta {
 	readonly mentions?: readonly string[];
 	readonly urgent?: boolean;
 	readonly replyTo?: { readonly id: string; readonly text?: string; readonly sender?: string };
+	/** Ids of the documents attached to it. They join the text only when it is sent. */
+	readonly documents?: readonly string[];
 }
 
 interface MessageEntryData {
@@ -70,23 +78,30 @@ interface View extends MessageContent {
 	readonly back: ReadonlySet<string>;
 	/** Ids of all entries whose images were already reflected in `images`. */
 	readonly seenIds: ReadonlySet<string>;
+	/** Ids of entries that are shown only when this one is gone. */
+	readonly waiting: ReadonlySet<string>;
 }
 
-const NOTHING: View = { text: "", images: [], chips: [], back: new Set(), seenIds: new Set() };
+const NO_IDS: ReadonlySet<string> = new Set();
+const NOTHING: View = { text: "", images: [], chips: [], back: NO_IDS, seenIds: NO_IDS, waiting: NO_IDS };
 
 const hasMeta = (meta: ThreadDraftMeta | undefined): boolean =>
-	Boolean(meta && ((meta.mentions && meta.mentions.length > 0) || meta.urgent || meta.replyTo));
+	Boolean(
+		meta && ((meta.mentions && meta.mentions.length > 0) || meta.urgent || meta.replyTo || (meta.documents && meta.documents.length > 0)),
+	);
 
-const cleanMeta = (meta: ThreadDraftMeta | undefined): ThreadDraftMeta | undefined => {
+export const cleanMeta = (meta: ThreadDraftMeta | undefined): ThreadDraftMeta | undefined => {
 	if (!meta) return undefined;
 	const mentions = meta.mentions && meta.mentions.length > 0 ? [...meta.mentions] : undefined;
 	const urgent = meta.urgent ? true : undefined;
 	const replyTo = meta.replyTo ? { ...meta.replyTo } : undefined;
-	if (!mentions && !urgent && !replyTo) return undefined;
+	const documents = meta.documents && meta.documents.length > 0 ? [...meta.documents] : undefined;
+	if (!mentions && !urgent && !replyTo && !documents) return undefined;
 	return {
 		...(mentions && { mentions }),
 		...(urgent && { urgent }),
 		...(replyTo && { replyTo }),
+		...(documents && { documents }),
 	};
 };
 
@@ -107,6 +122,9 @@ const sameMeta = (a: ThreadDraftMeta | undefined, b: ThreadDraftMeta | undefined
 	if (!ca || !cb) return false;
 	return JSON.stringify(ca) === JSON.stringify(cb);
 };
+
+const sameDocuments = (a: ThreadDraftMeta | undefined, b: ThreadDraftMeta | undefined): boolean =>
+	JSON.stringify(a?.documents ?? []) === JSON.stringify(b?.documents ?? []);
 
 function asMessageData(value: unknown): MessageEntryData {
 	if (!value || typeof value !== "object") return { images: [], chips: [] };
@@ -308,7 +326,7 @@ export interface MessageField {
 	changed(): boolean;
 	/** Every change. Messages that came back and are not shown yet stay. */
 	write(text: string, images: readonly AgentImage[], meta?: ThreadDraftMeta): void;
-	/** Updates room/DM metadata (mentions, urgency, reply target) without disturbing the text. */
+	/** Updates room/DM metadata (mentions, urgency, reply target, documents) without disturbing the text. */
 	writeMeta(meta: ThreadDraftMeta | undefined): void;
 	/** `chips` are the ids of those that go with it. The others stay. */
 	send(
@@ -520,7 +538,12 @@ export class MessageDrafts {
 		if (slot.cachedView && slot.cachedEntries === raw && slot.cachedInFlightSeq === this.#inFlightSeq) {
 			return slot.cachedView;
 		}
-		const entries = this.#shownEntries(slot.holder);
+		const all = this.#shownEntries(slot.holder);
+		// A page that closes returns what was being written, too. It was never sent, so it still comes first.
+		const one = showsOneAtATime(address)
+			? (all.find((entry) => entry.state === "open") ?? all.find((entry) => entry.data.sentAt === undefined) ?? all[0])
+			: undefined;
+		const entries = one ? [one] : all;
 		if (entries.length === 0) {
 			slot.cachedEntries = raw;
 			slot.cachedInFlightSeq = this.#inFlightSeq;
@@ -533,6 +556,7 @@ export class MessageDrafts {
 		const images: AgentImage[] = [];
 		const chips: SurfaceContextChip[] = [];
 		let meta: ThreadDraftMeta | undefined;
+		const documents = new Set<string>();
 		for (const entry of entries) {
 			seenIds.add(entry.id);
 			if (entry.state === "returned" || entry.state === "pending") back.add(entry.id);
@@ -540,7 +564,10 @@ export class MessageDrafts {
 			images.push(...entry.data.images);
 			chips.push(...entry.data.chips);
 			if (hasMeta(entry.data.meta)) meta = entry.data.meta;
+			for (const id of entry.data.meta?.documents ?? []) documents.add(id);
 		}
+		// A message that came back and what was written meanwhile become one draft, which has the documents of both.
+		if (documents.size > 0) meta = { ...meta, documents: [...documents] };
 		const view: View = {
 			text: texts.join("\n\n"),
 			images,
@@ -548,6 +575,7 @@ export class MessageDrafts {
 			...(meta ? { meta } : {}),
 			back,
 			seenIds,
+			waiting: one && all.length > 1 ? new Set(all.filter((entry) => entry !== one).map((entry) => entry.id)) : NO_IDS,
 		};
 		slot.cachedEntries = raw;
 		slot.cachedInFlightSeq = this.#inFlightSeq;
@@ -568,6 +596,11 @@ export class MessageDrafts {
 		const address = placeAddress(place);
 		this.#slot(address);
 		return this.#view(address).chips;
+	}
+
+	/** Ids of the messages that come back only when the one that is shown is sent or cleared. */
+	waiting(place: DraftPlace): ReadonlySet<string> {
+		return this.#view(placeAddress(place)).waiting;
 	}
 
 	/** Non-zero while an unopened conversation's holder is still loading its persisted draft + images from storage. */
@@ -599,10 +632,14 @@ export class MessageDrafts {
 	}
 
 	#openEntriesOf(holder: Holder): Entry<MessageEntryData>[] {
-		return holder.entries
-			.get()
-			.filter((item): item is Entry<MessageEntryData> => isMessageEntry(item) && item.state === "open" && item.holder === holder.id)
-			.map((item) => ({ ...item, data: asMessageData(item.data) }));
+		return (
+			holder.entries
+				.get()
+				.filter((item): item is Entry<MessageEntryData> => isMessageEntry(item) && item.state === "open" && item.holder === holder.id)
+				// A retry is open until the device has it. What is typed meanwhile is another message.
+				.filter((item) => !(showsOneAtATime(holder.address) && this.#inFlight.has(item.id)))
+				.map((item) => ({ ...item, data: asMessageData(item.data) }))
+		);
 	}
 
 	#openEntryOf(holder: Holder): Entry<MessageEntryData> | undefined {
@@ -737,12 +774,15 @@ export class MessageDrafts {
 					...shownReturned.flatMap((item) => asMessageData(item.data).chips),
 					...(existingOpen ? existingOpen.data.chips : []),
 				];
+				// Its listeners read the field, which takes in what came back meanwhile, though nobody was shown it.
+				const shown = base;
+				const { text, images } = own;
 				runChange(() => {
-					this.#putDraft(slot, { text: own.text, images: own.images, chips, ...(resolvedMeta ? { meta: resolvedMeta } : {}) }, base.back);
+					this.#putDraft(slot, { text, images, chips, ...(resolvedMeta ? { meta: resolvedMeta } : {}) }, shown.back);
 				});
-				own = { text: own.text, images: own.images, ...(resolvedMeta ? { meta: resolvedMeta } : {}) };
+				own = { text, images, ...(resolvedMeta ? { meta: resolvedMeta } : {}) };
 				base = {
-					...base,
+					...shown,
 					...(resolvedMeta ? { meta: resolvedMeta } : { meta: undefined }),
 					back: new Set(),
 				};
@@ -770,7 +810,8 @@ export class MessageDrafts {
 					!existingOpen &&
 					shownReturned[0]!.state === "returned" &&
 					shownReturned[0]!.words === text &&
-					sameImages(shownReturned[0]!.data.images, images)
+					sameImages(shownReturned[0]!.data.images, images) &&
+					sameDocuments(shownReturned[0]!.data.meta, meta)
 						? shownReturned[0]!
 						: undefined;
 
@@ -853,18 +894,22 @@ export class MessageDrafts {
 					sentAt,
 					taken: () => {
 						settled = "taken";
-						this.#inFlight.delete(pendingId);
-						this.#inFlightSeq++;
 						const liveHolder = this.#slot(address).holder;
 						const current = liveHolder.get(pendingId);
-						if (!current) return;
-						if (current.state === "pending" && current.holder === liveHolder.id) {
-							void liveHolder.letGo([pendingId], { because: "kept by the server" }).catch(() => {});
-						} else if (current.state === "open" && current.holder === liveHolder.id) {
-							void liveHolder.letGo([pendingId], { because: "cancelled" }).catch(() => {});
-						} else if (current.state === "returned") {
-							void liveHolder.claimReturned(pendingId, "removed").catch(() => {});
+						let gone: Promise<unknown> = Promise.resolve();
+						if (current?.state === "pending" && current.holder === liveHolder.id) {
+							gone = liveHolder.letGo([pendingId], { because: "kept by the server" });
+						} else if (current?.state === "open" && current.holder === liveHolder.id) {
+							gone = liveHolder.letGo([pendingId], { because: "cancelled" });
+						} else if (current?.state === "returned") {
+							gone = liveHolder.claimReturned(pendingId, "removed");
 						}
+						// Hidden until it is gone. The device tells of its change before the entry is away, and the field would show it again.
+						const forgetIt = () => {
+							this.#inFlight.delete(pendingId);
+							this.#inFlightSeq++;
+						};
+						void gone.then(forgetIt, forgetIt);
 						this.#syncListed(address, liveHolder);
 						this.#tell();
 					},
@@ -877,7 +922,8 @@ export class MessageDrafts {
 						if (!current) return;
 						const targetAddress = placeAddress(to);
 						if (targetAddress === address) {
-							if (current.state === "pending" && current.holder === sourceHolder.id) {
+							const unsettled = current.state === "pending" || (current.state === "open" && showsOneAtATime(address));
+							if (unsettled && current.holder === sourceHolder.id) {
 								void sourceHolder.giveBack([pendingId], reason).catch(() => {});
 							}
 							this.#syncListed(address, sourceHolder);

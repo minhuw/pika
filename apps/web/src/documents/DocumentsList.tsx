@@ -150,12 +150,17 @@ export function DocumentsList({
 	loaders,
 	onOpen,
 	cameFrom,
+	startInTrash = false,
+	onLeaveTrash,
 }: {
 	client: DocumentsClient;
 	loaders: ModeLoaders;
 	onOpen: (id: string) => void;
 	/** The document that was just closed: its row takes the focus. */
 	cameFrom?: string;
+	/** Trash has an address (`?trash=1`), which leads here. */
+	startInTrash?: boolean;
+	onLeaveTrash?: () => void;
 }) {
 	const queryClient = useQueryClient();
 	const atRisk = useStore(editsAtRisk(client));
@@ -166,7 +171,7 @@ export function DocumentsList({
 	const [deleting, setDeleting] = useState<LocalDocument | null>(null);
 	const [acknowledged, setAcknowledged] = useState(false);
 	const [discarding, setDiscarding] = useState<DeviceDocument | null>(null);
-	const [showTrash, setShowTrash] = useState(false);
+	const [showTrash, setShowTrash] = useState(startInTrash);
 	const toast = useToast();
 	const [busy, setBusy] = useState<string | null>(null);
 	const [error, setError] = useState<string | null>(null);
@@ -350,7 +355,10 @@ export function DocumentsList({
 		return (
 			<DocumentTrashView
 				trash={trashClient}
-				onBack={() => setShowTrash(false)}
+				onBack={() => {
+					setShowTrash(false);
+					onLeaveTrash?.();
+				}}
 				onRestored={() => {
 					void queryClient.invalidateQueries({ queryKey: LIST_KEY });
 				}}

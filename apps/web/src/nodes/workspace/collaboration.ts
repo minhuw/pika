@@ -454,13 +454,12 @@ export function collaborationPeerLabel(peer: CollaborationPeer | undefined): str
 	return "Another session";
 }
 
-/** Quiet wake reason / hop tags for an inbound collaboration message. */
+/** Quiet wake reason tags for an inbound collaboration message. */
 export function collaborationTags(event: CollaborationEvent): string[] {
 	const tags: string[] = [];
 	if (event.urgent) tags.push("urgent");
 	if (event.room && event.mentions?.length) tags.push("mention");
 	else if (event.replyTo) tags.push("reply");
-	if (event.hops !== undefined && event.hops > 0) tags.push(`hop ${event.hops}`);
 	return tags.slice(0, 2);
 }
 

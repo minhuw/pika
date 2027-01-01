@@ -11,10 +11,11 @@ import { useSigningOut, useSignOut } from "../components/Layout";
 import { MarkdownFileOpenerContext, type MarkdownFileTarget } from "../components/Markdown";
 import { isProjectRoomVisible } from "../components/messenger/helpers";
 import { Callout } from "../components/ui";
-import type { DocumentKeys } from "../documents/host";
+import type { DocumentAgents, DocumentKeys } from "../documents/host";
 import { useApi } from "../lib/api";
 import { CloudApiClient } from "../lib/cloud";
 import { getDesktopBridge, useDesktop } from "../lib/desktop";
+import { roomReturnOf } from "../lib/documentRefs";
 import { late } from "../lib/late";
 import { askBeforeLeaving } from "../lib/leaveGuard";
 import { latePart, useLate } from "../lib/onDemand";
@@ -236,7 +237,7 @@ function NodesWorkspaceContent({ routeView, documentsEnabled }: { routeView: Wor
 	const cloudMode = useMemo(() => cloudModeOf(health.data), [health.data]);
 	const snapshot = useSnapshot(client);
 	const navigate = useNavigate();
-	const { pathname, search } = useLocation();
+	const { pathname, search, state: routeState } = useLocation();
 	const theme = useAppliedTheme();
 	const { node: routeNodeId, terminal: routeTerminal, conversationId: routeCloudId, documentId } = useParams();
 	const [searchParams, setSearchParams] = useSearchParams();
@@ -357,7 +358,7 @@ function NodesWorkspaceContent({ routeView, documentsEnabled }: { routeView: Wor
 		...(botAttention ? { attention: botAttention } : {}),
 		liveConversations: botConversations,
 	});
-	const chatroomsCtrl = useChatroomsWorkspace({ enabled: domain === "chatrooms", baseRoute: "/workspace/chatrooms" });
+	const chatroomsCtrl = useChatroomsWorkspace({ enabled: domain === "chatrooms", baseRoute: "/workspace/chatrooms", snapshot });
 	// `?bot=` opens a bot's chat (an alert's click, a link in a room). It is taken out again, so the next one counts.
 	const linkedBot = searchParams.get("bot");
 	const { openBot } = botsCtrl;
@@ -1372,6 +1373,9 @@ function NodesWorkspaceContent({ routeView, documentsEnabled }: { routeView: Wor
 	};
 
 	const documentMachines = useDocumentMachines(client, snapshot, ready?.info.id);
+	const openDocumentAgents: DocumentAgents = { ...documentAgents, openAgents: () => cmd.handleSelectDomain("agents") };
+	const fromRoom = documentId ? roomReturnOf(routeState) : undefined;
+	const inTrash = searchParams.get("trash") === "1";
 
 	const agentsMap = useMemo(() => new Map((ready?.agents ?? []).map((item) => [item.agentId, item])), [ready?.agents]);
 
@@ -1594,8 +1598,11 @@ function NodesWorkspaceContent({ routeView, documentsEnabled }: { routeView: Wor
 							overlays={overlays}
 							{...(documentId ? { documentId } : {})}
 							onOpenDocument={(id) => navigate(documentWorkspaceUrl(id))}
+							{...(fromRoom ? { room: { name: fromRoom.name, onBack: () => navigate(fromRoom.address) } } : {})}
+							trash={inTrash}
+							onLeaveTrash={() => inTrash && navigate(documentWorkspaceUrl(), { replace: true })}
 							keysRef={documentKeysRef}
-							agents={{ ...documentAgents, openAgents: () => cmd.handleSelectDomain("agents") }}
+							agents={openDocumentAgents}
 							machines={documentMachines}
 							{...(dockUpdate ? { dockUpdate } : {})}
 							{...(dockAccess ? { dockAccess } : {})}
@@ -1863,6 +1870,14 @@ function NodesWorkspaceContent({ routeView, documentsEnabled }: { routeView: Wor
 							{...(place ? { onOpenPlaceMenu: cmd.openPlaceMenu } : {})}
 							{...(fileAgents ? { fileAgents } : {})}
 							documentMachines={documentMachines}
+							documentAgents={openDocumentAgents}
+							documentKeysRef={documentKeysRef}
+							onOpenRoomAgent={(sessionId) => handleSelectPeer({ kind: "session", sessionId })}
+							onOpenRoomBot={(botId) => {
+								// Leaves the address of the room, too: Back then leads to it again.
+								cmd.handleSelectDomain("bots");
+								botsCtrl.openBot(botId);
+							}}
 							appSidebarVisible={domain === "agents" && layout.railOpen && (layout.majorMode === "code" || layout.majorMode === "writing")}
 							onSelectSurfaceChip={(chip) => {
 								if (!ready || !chip.file) return;

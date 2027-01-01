@@ -1,19 +1,24 @@
 import { AlertCircle, ArrowLeft, MessageSquarePlus, MessagesSquare, Plus } from "lucide-react";
-import { type MutableRefObject, useRef } from "react";
-import type { OnlineSession, RelayEvent } from "../lib/types";
+import { type MutableRefObject, type RefObject, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useApi } from "../lib/api";
+import { serverAddress } from "../lib/documentRefs";
+import { useMediaQuery } from "../lib/hooks";
+import type { OnlineSession, RelayEvent, RelayRoom } from "../lib/types";
 import { ShowSidebarButton, useTopBar } from "../nodes/chrome/SidebarColumn";
 import type { PageCommands } from "../nodes/keys";
+import { DocumentPlacesContext, useRoomDocumentRows } from "./DocumentEmbed";
 import { uiIcon } from "./icons";
 import { Composer } from "./messenger/Composer";
 import { formatError, isManagedRoom, ROOM_NAME_RE } from "./messenger/helpers";
 import { MessageList } from "./messenger/MessageList";
 import { MessageReader } from "./messenger/MessageReader";
-import { DeleteRoomDialog, MessageSessionDialog, NewRoomDialog } from "./messenger/RoomDialogs";
+import { AddAgentDialog, DeleteRoomDialog, MessageAgentDialog, NewRoomDialog } from "./messenger/RoomDialogs";
 import { RoomMembersRail } from "./messenger/RoomMembersRail";
 import { Sidebar } from "./messenger/Sidebar";
 import { DmHeader, RoomHeader } from "./messenger/ThreadHeader";
-import type { ThreadSelection } from "./messenger/types";
-import { type MessengerController, useMessengerController } from "./messenger/useMessengerController";
+import type { ChatMessage, ThreadSelection } from "./messenger/types";
+import { type MessengerController, type UseMessengerControllerParams, useMessengerController } from "./messenger/useMessengerController";
+import { RoomDocumentPane, type RoomDocumentsSetup } from "./RoomDocumentPane";
 import { cn, Sheet, SheetContent } from "./ui";
 import { Button } from "./ui/button";
 
@@ -40,7 +45,8 @@ export function MessengerSidebarView({
 			search={ctrl.search}
 			onSearchChange={ctrl.setSearch}
 			restingCount={data.restingThreads.length}
-			onlineSessionCount={ctrl.sessions.length}
+			live={ctrl.live}
+			isUnread={ctrl.isUnread}
 			roomMatches={data.roomMatches}
 			dmMatches={data.dmMatches}
 			idleOnlineMatches={data.idleOnlineMatches}
@@ -54,7 +60,7 @@ export function MessengerSidebarView({
 				onNavigate?.();
 				ctrl.setNewRoomPrefill("");
 			}}
-			onMessageSession={() => {
+			onMessageAgent={() => {
 				onNavigate?.();
 				ctrl.setNewDmOpen(true);
 			}}
@@ -66,11 +72,83 @@ export function MessengerSidebarView({
 	);
 }
 
-export function MessengerCanvasView({ ctrl, embeddedInShell = false }: { ctrl: MessengerController; embeddedInShell?: boolean }) {
-	const { data, composer, topicEditor } = ctrl;
+/** What a room keeps beside a document, and the least a document can be used at. */
+const ROOM_MIN = 480;
+const DOCUMENT_MIN = 560;
+/** Their split view needs the width more than the room does. */
+const WIDE_DOCUMENTS = new Set(["latex", "typst", "web"]);
+const DOCUMENT_WIDTH = `clamp(${DOCUMENT_MIN}px, 100% - 640px, 720px)`;
+const WIDE_DOCUMENT_WIDTH = `min(720px, 100% - ${ROOM_MIN}px)`;
+
+/** Whether a room and a document fit side by side. Until the canvas has a width, the window decides alone. */
+function useFitsDocument(canvas: RefObject<HTMLElement | null>): boolean {
+	const [fits, setFits] = useState(true);
+	useLayoutEffect(() => {
+		const node = canvas.current;
+		if (!node) return;
+		const measure = () => setFits(node.clientWidth === 0 || node.clientWidth >= ROOM_MIN + DOCUMENT_MIN);
+		measure();
+		if (typeof ResizeObserver === "undefined") return;
+		const observer = new ResizeObserver(measure);
+		observer.observe(node);
+		return () => observer.disconnect();
+	}, [canvas]);
+	return fits;
+}
+
+interface MessengerCanvasProps {
+	ctrl: MessengerController;
+	embeddedInShell?: boolean;
+	/** Documents in messages, and beside the room. Without it an id in a message stays text. */
+	documents?: RoomDocumentsSetup;
+	onOpenAgent?: (sessionId: string) => void;
+	onOpenBot?: (botId: string) => void;
+}
+
+export function MessengerCanvasView(props: MessengerCanvasProps) {
+	return (
+		<DocumentPlacesContext.Provider value={props.documents?.places}>
+			<MessengerCanvas {...props} />
+		</DocumentPlacesContext.Provider>
+	);
+}
+
+function MessengerCanvas({ ctrl, embeddedInShell = false, documents, onOpenAgent, onOpenBot }: MessengerCanvasProps) {
+	const api = useApi();
+	const { data, composer, topicEditor, setRoomShown, setReaderId, streamRef, stickToBottom, readerMode: wide } = ctrl;
 	const { resolvedSelection, activeRoom, activeDm, messages, messagesById } = data;
 	const canvasRef = useRef<HTMLDivElement>(null);
-	const wide = ctrl.readerMode;
+	const narrow = useMediaQuery("(max-width: 767px)");
+	const shown = embeddedInShell || !narrow || ctrl.mobileView === "chat";
+	useLayoutEffect(() => {
+		setRoomShown(shown);
+		return () => setRoomShown(false);
+	}, [shown, setRoomShown]);
+
+	// One right slot: the document, else the details of a message, else the members.
+	const beside = documents?.beside;
+	const places = documents?.places;
+	const documentId = beside && (activeRoom || activeDm) ? places?.openId : undefined;
+	const documentType = useRoomDocumentRows(documentId ? [documentId] : [])[0]?.type;
+	const fits = useFitsDocument(canvasRef);
+	const documentDocked = wide && fits;
+	const closeDocument = () => {
+		if (documentId) places?.open(documentId);
+	};
+	const { readerMessage } = ctrl;
+	const membersShown = ctrl.membersShown && !documentId;
+	// The members come back when a document closes, not the details that stood there before it.
+	useEffect(() => {
+		if (documentId) setReaderId(null);
+	}, [documentId, setReaderId]);
+
+	// Beside something else the lines are shorter and the stream is higher: its end stays its end.
+	const slot = documentId ? documentDocked && "document" : wide && ((readerMessage && "details") || (membersShown && "members"));
+	useLayoutEffect(() => {
+		const node = streamRef.current;
+		if (slot !== undefined && node && stickToBottom.current) node.scrollTop = node.scrollHeight;
+	}, [slot, streamRef, stickToBottom]);
+
 	const topBar = useTopBar();
 	const fallbackBar = embeddedInShell ? (
 		<header
@@ -96,9 +174,38 @@ export function MessengerCanvasView({ ctrl, embeddedInShell = false }: { ctrl: M
 			</div>
 		) : null;
 
+	const reader = (message: ChatMessage) => (
+		<MessageReader
+			message={message}
+			onClose={() => setReaderId(null)}
+			onJumpToMessage={ctrl.jumpToMessage}
+			hasParentInStream={Boolean(message.replyTo && messagesById.has(message.replyTo))}
+		/>
+	);
+	const members = (room: RelayRoom) => (
+		<RoomMembersRail
+			room={room}
+			live={ctrl.live}
+			bots={ctrl.roomBots}
+			documentIds={ctrl.documentIds}
+			memberBusyId={data.memberBusyId}
+			onToggleMember={data.handleToggleRoomMember}
+			onToggleRepresentative={data.handleToggleRepresentative}
+			onMention={(token) => {
+				// Over the room it would hide what was just written.
+				if (!wide) ctrl.setMembers(false);
+				composer.appendMentionToken?.(token);
+			}}
+			onAddAgent={() => ctrl.setAddingAgent(true)}
+			canLinkSession={data.canLinkSession}
+			onOpenAgent={onOpenAgent}
+			onOpenBot={onOpenBot}
+			docked={wide}
+		/>
+	);
+
 	return (
-		<div ref={canvasRef} className="relative flex min-h-0 min-w-0 flex-1 overflow-hidden bg-page">
-			{/* Center Conversation Sheet */}
+		<div ref={canvasRef} data-imessage-canvas="" className="relative flex min-h-0 min-w-0 flex-1 overflow-hidden bg-page">
 			<div
 				className={cn("flex min-h-0 min-w-0 flex-1 flex-col bg-page", !embeddedInShell && ctrl.mobileView === "list" && "max-md:hidden")}
 			>
@@ -163,7 +270,7 @@ export function MessengerCanvasView({ ctrl, embeddedInShell = false }: { ctrl: M
 								</Button>
 								<Button type="button" variant="outline" onClick={() => ctrl.setNewDmOpen(true)}>
 									<MessageSquarePlus {...uiIcon(14)} />
-									Message session
+									Message an agent
 								</Button>
 							</div>
 						</div>
@@ -173,12 +280,15 @@ export function MessengerCanvasView({ ctrl, embeddedInShell = false }: { ctrl: M
 						{resolvedSelection.kind === "room" && activeRoom ? (
 							<RoomHeader
 								room={activeRoom}
-								projectsById={data.projectsById}
-								managingMembers={ctrl.managingMembers}
+								memberCount={ctrl.memberCount}
+								membersShown={membersShown}
 								onToggleMembers={() => {
-									ctrl.setReaderId(null);
-									ctrl.setManagingMembers((v) => !v);
+									if (documentId) {
+										closeDocument();
+										ctrl.setMembers(true);
+									} else ctrl.toggleMembers();
 								}}
+								roomLink={`${serverAddress(api.url(""))}${embeddedInShell ? "workspace/" : ""}chatrooms/${encodeURIComponent(activeRoom.name)}`}
 								onAskDelete={() => ctrl.setConfirmingDelete(true)}
 								topicEditor={topicEditor}
 								embeddedInShell={embeddedInShell}
@@ -192,114 +302,140 @@ export function MessengerCanvasView({ ctrl, embeddedInShell = false }: { ctrl: M
 							/>
 						) : null}
 
-						<MessageList
-							streamRef={ctrl.streamRef}
-							messages={messages}
-							messagesById={messagesById}
-							canLinkSession={data.canLinkSession}
-							now={ctrl.now}
-							readerMode={ctrl.readerMode}
-							readerMessageId={ctrl.readerMessage?.id}
-							highlightedId={ctrl.highlightedId}
-							expanded={ctrl.expanded}
-							scrolledUp={ctrl.scrolledUp}
-							roomLoadError={data.roomLoadError}
-							retryingRoom={data.roomDetailQuery.isFetching}
-							onRetryRoom={() => void data.roomDetailQuery.refetch()}
-							dmLoadError={data.dmLoadError}
-							retryingDm={data.dmSessionQuery.isFetching}
-							onRetryDm={() => void data.dmSessionQuery.refetch()}
-							emptyConversation={emptyConversation}
-							onAtBottomChange={(atBottom) => {
-								ctrl.stickToBottom.current = atBottom;
-								ctrl.setScrolledUp(!atBottom);
-							}}
-							onJumpLatest={() => {
-								ctrl.stickToBottom.current = true;
-								ctrl.setScrolledUp(false);
-								ctrl.streamRef.current?.scrollTo({ top: ctrl.streamRef.current.scrollHeight, behavior: "smooth" });
-							}}
-							onRead={ctrl.onRead}
-							onInspect={ctrl.onInspect}
-							onReply={ctrl.onReply}
-							onJumpToMessage={ctrl.jumpToMessage}
-						/>
+						<div className="flex min-h-0 min-w-0 flex-1">
+							<div className="flex min-h-0 min-w-0 flex-1 flex-col">
+								<MessageList
+									streamRef={ctrl.streamRef}
+									messages={messages}
+									messagesById={messagesById}
+									canLinkSession={data.canLinkSession}
+									now={ctrl.now}
+									readerMode={ctrl.readerMode}
+									readerMessageId={ctrl.readerMessage?.id}
+									highlightedId={ctrl.highlightedId}
+									expanded={ctrl.expanded}
+									scrolledUp={ctrl.scrolledUp}
+									roomLoadError={data.roomLoadError}
+									retryingRoom={data.roomDetailQuery.isFetching}
+									onRetryRoom={() => void data.roomDetailQuery.refetch()}
+									dmLoadError={data.dmLoadError}
+									retryingDm={data.dmSessionQuery.isFetching}
+									onRetryDm={() => void data.dmSessionQuery.refetch()}
+									emptyConversation={emptyConversation}
+									faceOf={ctrl.faceOf}
+									bots={data.bots}
+									newAfterSeq={ctrl.newAfterSeq}
+									onAtBottomChange={(atBottom) => {
+										ctrl.stickToBottom.current = atBottom;
+										ctrl.setScrolledUp(!atBottom);
+									}}
+									onJumpLatest={() => {
+										ctrl.stickToBottom.current = true;
+										ctrl.setScrolledUp(false);
+										ctrl.streamRef.current?.scrollTo({ top: ctrl.streamRef.current.scrollHeight, behavior: "smooth" });
+									}}
+									onRead={(id) => {
+										if (wide) closeDocument();
+										ctrl.onRead(id);
+									}}
+									onInspect={(id) => {
+										closeDocument();
+										ctrl.onInspect(id);
+									}}
+									onReply={ctrl.onReply}
+									onJumpToMessage={ctrl.jumpToMessage}
+								/>
 
-						<Composer
-							key={data.resolvedKey}
-							selection={resolvedSelection}
-							activeRoom={activeRoom}
-							activeDm={activeDm}
-							replyTo={ctrl.replyTo}
-							onClearReply={() => ctrl.setReplyTo(null)}
-							composer={composer}
-						/>
+								<Composer
+									key={data.resolvedKey}
+									selection={resolvedSelection}
+									activeRoom={activeRoom}
+									activeDm={activeDm}
+									replyTo={ctrl.replyTo}
+									onClearReply={() => ctrl.setReplyTo(null)}
+									composer={composer}
+									live={ctrl.live}
+									beside={beside}
+								/>
+							</div>
+							{wide && !documentId && (readerMessage ? reader(readerMessage) : membersShown && activeRoom ? members(activeRoom) : null)}
+						</div>
 					</>
 				)}
 			</div>
 
-			{/* Right Unified Inspector Rail: docked 3rd column on wide screens, Sheet slide-over below xl. */}
-			{wide ? (
-				ctrl.managingMembers && activeRoom ? (
-					<RoomMembersRail
-						room={activeRoom}
-						onlineSessions={ctrl.sessions}
-						bots={data.bots}
-						memberBusyId={data.memberBusyId}
-						onToggleMember={data.handleToggleRoomMember}
-						onToggleRepresentative={data.handleToggleRepresentative}
-						onMentionBot={composer.appendMentionToken}
-						onClose={() => ctrl.setManagingMembers(false)}
+			{documentId && beside && documentDocked && (
+				<div
+					data-imessage-document="docked"
+					className="flex min-h-0 shrink-0 flex-col border-l border-line"
+					style={{ width: WIDE_DOCUMENTS.has(documentType ?? "") ? WIDE_DOCUMENT_WIDTH : DOCUMENT_WIDTH }}
+				>
+					<RoomDocumentPane
+						key={documentId}
+						id={documentId}
+						beside={beside}
+						onClose={closeDocument}
+						onOpenFull={() => places?.openFull(documentId)}
 					/>
-				) : ctrl.readerMessage ? (
-					<MessageReader
-						message={ctrl.readerMessage}
-						onClose={() => ctrl.setReaderId(null)}
-						onJumpToMessage={ctrl.jumpToMessage}
-						hasParentInStream={Boolean(ctrl.readerMessage.replyTo && messagesById.has(ctrl.readerMessage.replyTo))}
-					/>
-				) : null
-			) : ctrl.managingMembers && activeRoom ? (
-				<Sheet open modal={false} disablePointerDismissal onOpenChange={(open) => !open && ctrl.setManagingMembers(false)}>
+				</div>
+			)}
+			{documentId && beside && !documentDocked && (
+				<Sheet
+					open
+					modal={false}
+					disablePointerDismissal
+					onOpenChange={(open, details) => {
+						// Escape belongs to the editor.
+						if (!open && details.reason !== "escape-key") closeDocument();
+					}}
+				>
+					<SheetContent
+						side="right"
+						container={canvasRef}
+						aria-label="Document"
+						aria-modal={false}
+						onBackdropClick={closeDocument}
+						data-imessage-document="sheet"
+						className="w-[min(720px,100vw)] p-0"
+					>
+						<RoomDocumentPane
+							key={documentId}
+							id={documentId}
+							beside={beside}
+							onClose={closeDocument}
+							onOpenFull={() => places?.openFull(documentId)}
+						/>
+					</SheetContent>
+				</Sheet>
+			)}
+			{!wide && !documentId && readerMessage && (
+				<Sheet open modal={false} disablePointerDismissal onOpenChange={(open) => !open && setReaderId(null)}>
+					<SheetContent
+						side="right"
+						container={canvasRef}
+						aria-label="Message details"
+						aria-modal={false}
+						onBackdropClick={() => setReaderId(null)}
+						className="w-[min(400px,100vw)] p-0"
+					>
+						{reader(readerMessage)}
+					</SheetContent>
+				</Sheet>
+			)}
+			{!wide && !documentId && !readerMessage && membersShown && activeRoom && (
+				<Sheet open modal={false} disablePointerDismissal onOpenChange={(open) => !open && ctrl.setMembers(false)}>
 					<SheetContent
 						side="right"
 						container={canvasRef}
 						aria-label="Room members"
 						aria-modal={false}
-						onBackdropClick={() => ctrl.setManagingMembers(false)}
-						className="top-11 bottom-11 h-auto w-[min(360px,100vw)] max-w-[360px] border-l border-line-strong p-0"
+						onBackdropClick={() => ctrl.setMembers(false)}
+						className="w-[min(320px,100vw)] p-0"
 					>
-						<RoomMembersRail
-							room={activeRoom}
-							onlineSessions={ctrl.sessions}
-							bots={data.bots}
-							memberBusyId={data.memberBusyId}
-							onToggleMember={data.handleToggleRoomMember}
-							onToggleRepresentative={data.handleToggleRepresentative}
-							onMentionBot={composer.appendMentionToken}
-							onClose={() => ctrl.setManagingMembers(false)}
-						/>
+						{members(activeRoom)}
 					</SheetContent>
 				</Sheet>
-			) : ctrl.readerMessage ? (
-				<Sheet open modal={false} disablePointerDismissal onOpenChange={(open) => !open && ctrl.setReaderId(null)}>
-					<SheetContent
-						side="right"
-						container={canvasRef}
-						aria-label="Message reader"
-						aria-modal={false}
-						onBackdropClick={() => ctrl.setReaderId(null)}
-						className="top-11 bottom-11 h-auto w-[min(400px,100vw)] max-w-[400px] border-l border-line-strong p-0"
-					>
-						<MessageReader
-							message={ctrl.readerMessage}
-							onClose={() => ctrl.setReaderId(null)}
-							onJumpToMessage={ctrl.jumpToMessage}
-							hasParentInStream={Boolean(ctrl.readerMessage.replyTo && messagesById.has(ctrl.readerMessage.replyTo))}
-						/>
-					</SheetContent>
-				</Sheet>
-			) : null}
+			)}
 
 			{ctrl.newRoomPrefill !== null && (
 				<NewRoomDialog
@@ -315,7 +451,7 @@ export function MessengerCanvasView({ ctrl, embeddedInShell = false }: { ctrl: M
 			)}
 
 			{ctrl.newDmOpen && (
-				<MessageSessionDialog
+				<MessageAgentDialog
 					sessions={ctrl.sessions}
 					onCancel={() => ctrl.setNewDmOpen(false)}
 					onSelectSession={(sessionId) => {
@@ -323,6 +459,16 @@ export function MessengerCanvasView({ ctrl, embeddedInShell = false }: { ctrl: M
 						ctrl.selectThread({ kind: "dm", sessionId });
 						requestAnimationFrame(() => composer.focusInput());
 					}}
+				/>
+			)}
+
+			{ctrl.addingAgent && activeRoom && !isManagedRoom(activeRoom) && (
+				<AddAgentDialog
+					room={activeRoom}
+					onlineSessions={ctrl.sessions}
+					memberBusyId={data.memberBusyId}
+					onAdd={(sessionId) => data.handleToggleRoomMember(activeRoom.name, sessionId, false)}
+					onCancel={() => ctrl.setAddingAgent(false)}
 				/>
 			)}
 
@@ -340,14 +486,18 @@ export function Messenger({
 	selectedThread,
 	hasUrlSelection = false,
 	onSelectThread,
-}: {
-	sessions: readonly OnlineSession[];
-	events: readonly RelayEvent[];
-	now: number;
-	selectedThread?: ThreadSelection | null;
-	hasUrlSelection?: boolean;
-	onSelectThread?: (thread: ThreadSelection | null) => void;
-}) {
+	liveAgents,
+	documentsServer,
+	...canvas
+}: Pick<UseMessengerControllerParams, "liveAgents" | "documentsServer"> &
+	Omit<MessengerCanvasProps, "ctrl" | "embeddedInShell"> & {
+		sessions: readonly OnlineSession[];
+		events: readonly RelayEvent[];
+		now: number;
+		selectedThread?: ThreadSelection | null;
+		hasUrlSelection?: boolean;
+		onSelectThread?: (thread: ThreadSelection | null) => void;
+	}) {
 	const ctrl = useMessengerController({
 		sessions,
 		events,
@@ -355,6 +505,8 @@ export function Messenger({
 		selectedThread,
 		hasUrlSelection,
 		onSelectThread,
+		liveAgents,
+		documentsServer,
 	});
 
 	return (
@@ -364,7 +516,7 @@ export function Messenger({
 			className="relative flex h-full min-h-0 w-full flex-1 flex-col overflow-hidden bg-page md:flex-row"
 		>
 			<MessengerSidebarView ctrl={ctrl} />
-			<MessengerCanvasView ctrl={ctrl} />
+			<MessengerCanvasView ctrl={ctrl} {...canvas} />
 		</section>
 	);
 }

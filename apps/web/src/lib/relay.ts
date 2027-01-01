@@ -3,6 +3,7 @@ import { type QueryClient, type UseQueryResult, useQuery, useQueryClient } from 
 import { useCallback, useEffect } from "react";
 import { ApiError, apiErrorCode, type PikaApi, useApi } from "./api";
 import { deviceLabel } from "./devices";
+import { plainDocuments } from "./documentRefs";
 import { formatDuration } from "./format";
 import { useFailure, useNow } from "./hooks";
 import { readLocal, removeLocal, writeLocal } from "./storage";
@@ -284,9 +285,11 @@ export function relayName(session: { handle?: string; id?: string; sessionId?: s
 	return session.handle || sessionLabel(session);
 }
 
-/** The session's own name or title, shown beside its handle; without a handle `relayName` says it already. */
+/** The session's own name or title, shown beside its handle, unless it says the same; without a handle `relayName` says it already. */
 export function relayTitle(session: { handle?: string; name?: string; title?: string }): string | undefined {
-	return session.handle ? session.name || session.title : undefined;
+	const { handle } = session;
+	if (!handle) return undefined;
+	return [session.name, session.title].find((words) => words && words.toLowerCase() !== handle.toLowerCase());
 }
 
 export function senderLabel(sender: RelaySender): string {
@@ -403,9 +406,10 @@ export function previewSource(text: string): string {
 	return head;
 }
 
-/** A message as one line of plain words, for a conversation's preview in the thread list. */
+/** A message as one line of plain words, for a conversation's preview in the thread list. A document is only called that: its title is not in the message. */
 export function plainLine(text: string): string {
-	return text
+	// First, while the ids still have their `_`.
+	return plainDocuments(text)
 		.replace(/^\s{0,3}(`{3,}|~{3,}).*$/gm, "")
 		.replace(/^\s{0,3}(#{1,6}|>|[-*+]|\d+[.)])\s+/gm, "")
 		.replace(/[*_`]+/g, "")

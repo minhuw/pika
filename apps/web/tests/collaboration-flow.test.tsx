@@ -307,14 +307,14 @@ describe("relay collaboration entries (packages/agent-modules/pika/relay shapes)
 		expect(liveWorklog.collaboration?.find((event) => event.messageId === "m-cache")?.status).toBe("delivered");
 	});
 
-	it("derives wake/hop tags and strips the relay header wrapper for fallback content", () => {
+	it("derives wake tags without the hop count and strips the relay header wrapper for fallback content", () => {
 		const inbound = collaborationFromEntry(
 			relayMessageEntry(
 				{ id: "m-5", from: fromPeer, room: "pika-012-release", mentions: ["sess-agent"], text: "review this", hops: 2 },
 				"raw",
 			),
 		)!;
-		expect(collaborationTags(inbound)).toEqual(["mention", "hop 2"]);
+		expect(collaborationTags(inbound)).toEqual(["mention"]);
 		expect(stripRelayMessageWrapper("[relay] Message m-5 in room #x from Milo:\n\nbody text\n\naction text")).toBe("body text");
 		expect(stripRelayMessageWrapper("plain body")).toBe("plain body");
 		expect(collaborationPeerLabel({ kind: "web" })).toBe("Your user");
@@ -353,7 +353,7 @@ describe("Agent transcript collaboration strips", () => {
 		expect(q("[data-collaboration-arrow='inbound']", strip)).not.toBeNull();
 		expect(q("[data-collaboration-peer]", strip)?.textContent).toBe("@pika-dev");
 		expect(q("[data-collaboration-tags]", strip)?.textContent).toContain("mention");
-		expect(q("[data-collaboration-tags]", strip)?.textContent).toContain("hop 1");
+		expect(q("[data-collaboration-tags]", strip)?.textContent).not.toContain("hop");
 		expect(q("[data-collaboration-time]", strip)).not.toBeNull();
 
 		const roomLink = q("[data-collaboration-room-link='pika-012-release']", strip)!;

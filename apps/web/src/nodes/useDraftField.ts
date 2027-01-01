@@ -1,6 +1,6 @@
 import { type RefObject, useCallback, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import type { AgentImage } from "./contract";
-import { type DraftPlace, isWriting, type MessageDrafts } from "./message-drafts";
+import { type DraftPlace, isWriting, type MessageContent, type MessageDrafts, type MessageField } from "./message-drafts";
 
 /** While an input method composes, what stands on the screen is written this often: the composition may never end. */
 const COMPOSING_WRITE_MS = 300;
@@ -15,8 +15,10 @@ export function useDraftField(options: {
 	/** Those of an owner who has them in a state of its own. */
 	text?: string | undefined;
 	images?: AgentImage[] | undefined;
+	/** Called with the draft whenever it is put into the field, for what belongs to its text. Must be stable. */
+	onShow?: (content: MessageContent, field: MessageField) => void;
 }) {
-	const { drafts, area, defaultText = "" } = options;
+	const { drafts, area, defaultText = "", onShow } = options;
 	const node = options.place?.node;
 	const conversation = options.place?.conversation;
 	const field = useMemo(
@@ -47,12 +49,14 @@ export function useDraftField(options: {
 
 	const showStored = useCallback(() => {
 		if (!field) return;
-		const { text: kept, images: keptImages } = field.read();
+		const content = field.read();
+		const { text: kept, images: keptImages } = content;
 		if (kept !== textRef.current) setLocalText(kept);
 		if (keptImages.length > 0 || imagesRef.current.length > 0) setLocalImages([...keptImages]);
 		textRef.current = kept;
 		imagesRef.current = [...keptImages];
-	}, [field]);
+		onShow?.(content, field);
+	}, [field, onShow]);
 	/** Shows what another window wrote, or a message that came back, but never under the hands of somebody who writes here. */
 	const followStored = useCallback(() => {
 		// When the composer is empty or not focused, restore text and pictures together before scanning for late pictures.

@@ -20,6 +20,7 @@ import {
 	isActiveDmThread,
 	isProjectRoomVisible,
 	MAX_ROOM_MESSAGES,
+	roomBotsOf,
 	threadSelectionKey,
 } from "./helpers";
 import type { DmThread, RoomThread, ThreadSelection } from "./types";
@@ -200,6 +201,7 @@ export function useMessengerData({
 		[resolvedSelection, roomDetailQuery.data, events],
 	);
 	const messagesById = useMemo(() => new Map(messages.map((m) => [m.id, m])), [messages]);
+	const roomBots = useMemo(() => roomBotsOf(messages, bots), [messages, bots]);
 
 	const handleToggleRoomMember = async (roomName: string, sessionId: string, isMember: boolean) => {
 		setMemberBusyId(sessionId);
@@ -279,7 +281,9 @@ export function useMessengerData({
 		roomsQuery,
 		dmSessionQuery,
 		roomDetailQuery,
+		rooms,
 		bots,
+		roomBots,
 		projects,
 		projectsById,
 		threads,

@@ -1,157 +1,92 @@
-import { Hash, MessageSquarePlus, Plus, Search } from "lucide-react";
-import { type MutableRefObject, type ReactNode, useEffect, useRef, useState } from "react";
-import { formatDateTime } from "../../lib/format";
-import type { LogicalProject } from "../../lib/types";
+import { Hash, Plus, Search } from "lucide-react";
+import { type MutableRefObject, type ReactNode, useCallback, useEffect, useRef, useState } from "react";
+import type { LogicalProject, RelayRoom } from "../../lib/types";
 import { tip } from "../../nodes/chrome/Tooltips";
 import type { PageCommands } from "../../nodes/keys";
+import { threadPlace, useHasDraft } from "../../nodes/message-drafts";
 import { shortAgo } from "../../nodes/workspace/inbox";
 import { SidebarSearch } from "../../nodes/workspace/SidebarSearch";
-import { SidebarHeader, ThreadDraft } from "../../nodes/workspace/sidebarShared";
+import { SidebarHeader } from "../../nodes/workspace/sidebarShared";
 import { uiIcon } from "../icons";
 import { cn } from "../ui";
 import { Button, IconButton } from "../ui/button";
 import { Pressable } from "../ui/pressable";
-import { formatError, isProjectRoomVisible, projectDisplayName, roomKindOf, roomLogicalProjectId, STATE_WORD } from "./helpers";
-import { RepBadge, SessionName, StateDot } from "./primitives";
+import { formatError, isProjectRoomVisible, projectDisplayName, roomLogicalProjectId, STATE_WORD } from "./helpers";
+import { agentFace, type LiveAgents } from "./memberFace";
+import { FaceMark } from "./primitives";
 import type { DmThread, RoomThread, ThreadItem, ThreadSelection } from "./types";
+
+/** A preview is a whole message, and a tooltip shows all it is given. */
+const PREVIEW_CHARS = 140;
+
+function clip(line: string): string {
+	return line.length > PREVIEW_CHARS ? `${line.slice(0, PREVIEW_CHARS).replace(/[\uD800-\uDBFF]$/, "")}…` : line;
+}
+
+/** Everything the row leaves out, a fact per line. */
+function threadFacts(item: ThreadItem, projectsById?: ReadonlyMap<string, LogicalProject>): string {
+	if (item.kind === "room") {
+		const projectId = roomLogicalProjectId(item.room);
+		const project = projectId ? projectsById?.get(projectId) : undefined;
+		return [`#${item.room.name}`, project ? projectDisplayName(project) : projectId, clip(item.preview)].filter(Boolean).join("\n");
+	}
+	const where = [item.project !== "—" ? item.project : "", item.device].filter(Boolean).join(" · ");
+	return [item.label, item.title, where, clip(item.preview)].filter(Boolean).join("\n");
+}
 
 function ThreadRow({
 	item,
 	selected,
+	unread,
 	now,
-	projectsById,
+	face,
+	facts,
+	embeddedInShell,
 	onSelect,
 }: {
 	item: ThreadItem;
 	selected: boolean;
+	unread: boolean;
 	now: number;
-	projectsById?: ReadonlyMap<string, LogicalProject>;
+	face: ReactNode;
+	facts: string;
+	embeddedInShell: boolean;
 	onSelect: () => void;
 }) {
-	if (item.kind === "room") {
-		const total = item.room.members.length;
-		const onlineCount = item.room.members.filter((m) => m.online || m.state !== "offline").length;
-		const anyBusy = item.room.members.some((m) => m.state === "busy");
-		const hasRep = Boolean(item.room.representative && item.room.members.some((m) => m.sessionId === item.room.representative));
-		const hasPreview = Boolean(item.preview);
-		const countMeta = total > 0 ? `${onlineCount}/${total}` : undefined;
-		const logicalProjectId = roomLogicalProjectId(item.room);
-		const logicalProject = logicalProjectId ? projectsById?.get(logicalProjectId) : undefined;
-		const logicalProjectLabel = logicalProjectId ? (logicalProject ? projectDisplayName(logicalProject) : logicalProjectId) : null;
-		return (
-			<li>
-				<Pressable
-					variant="stack"
-					onClick={onSelect}
-					data-imessage-thread={item.key}
-					data-active={selected ? "true" : undefined}
-					aria-current={selected ? "true" : undefined}
-					className={cn(
-						"group gap-0.5 rounded-sm px-2 ws-nav-row max-sm:min-h-11 max-sm:justify-center",
-						hasPreview ? "py-1.5" : "h-7 justify-center",
-					)}
-				>
-					<span className="flex min-w-0 items-center gap-2">
-						{anyBusy ? (
-							<span className="flex size-3.5 shrink-0 items-center justify-center">
-								<StateDot state="busy" />
-							</span>
-						) : (
-							<Hash {...uiIcon(14)} className={cn("shrink-0", selected ? "text-ink" : "text-subtle group-hover:text-muted")} />
-						)}
-						<span className={cn("min-w-0 flex-1 truncate text-ui leading-[1.35]", selected ? "font-medium text-ink" : "text-ink/90")}>
-							{item.room.name}
-						</span>
-						{logicalProjectId && logicalProjectLabel && (
-							<span
-								data-imessage-room-project-tag={logicalProjectId}
-								title={`Project: ${logicalProjectLabel}`}
-								className="max-w-[10ch] shrink-0 truncate rounded-xs bg-soft px-1.5 text-meta leading-none text-subtle"
-							>
-								{logicalProjectLabel}
-							</span>
-						)}
-						{hasRep && <RepBadge />}
-						<ThreadDraft threadKey={item.key} />
-						{item.room.lastMessage && item.lastAt > 0 ? (
-							<span className="tnum shrink-0 text-meta text-subtle" title={formatDateTime(new Date(item.lastAt).toISOString())}>
-								{shortAgo(item.lastAt, now)}
-							</span>
-						) : (
-							countMeta && <span className="tnum shrink-0 text-meta text-subtle">{countMeta}</span>
-						)}
-					</span>
-					{hasPreview && <span className="truncate pl-[22px] text-meta leading-[1.35] text-subtle">{item.preview}</span>}
-				</Pressable>
-			</li>
-		);
-	}
-
-	const meta = [item.project !== "—" ? item.project : "", item.device].filter(Boolean).join(" · ");
-	const secondary = item.preview || meta;
+	const place = threadPlace(item.key);
+	const hasDraft = useHasDraft(place.node, place.conversation);
+	const spokeAt = item.kind === "room" && !item.room.lastMessage ? 0 : item.lastAt;
 	return (
 		<li>
 			<Pressable
-				variant="stack"
+				variant="row"
 				onClick={onSelect}
 				data-imessage-thread={item.key}
 				data-active={selected ? "true" : undefined}
+				data-unread={unread ? "" : undefined}
 				aria-current={selected ? "true" : undefined}
-				className={cn(
-					"group gap-0.5 rounded-sm px-2 ws-nav-row max-sm:min-h-11 max-sm:justify-center",
-					secondary ? "py-1.5" : "h-7 justify-center",
-				)}
+				{...(embeddedInShell ? tip(facts) : { title: facts })}
+				className="flex h-7 gap-1 rounded-sm px-1 text-muted ws-nav-row before:hidden hover:bg-hover hover:text-ink data-active:bg-nav-active data-active:text-ink max-sm:h-11"
 			>
-				<span className="flex min-w-0 items-center gap-2">
-					<span className="flex size-3.5 shrink-0 items-center justify-center">
-						<StateDot state={item.state} />
-					</span>
-					<span
-						className={cn(
-							"min-w-0 flex-1 truncate text-ui leading-[1.35]",
-							selected ? "font-medium text-ink" : "text-ink/90",
-							!item.named && "mono",
-						)}
-					>
-						<SessionName label={item.label} title={item.title} />
-					</span>
-					<ThreadDraft threadKey={item.key} />
-					{item.lastAt > 0 && (
-						<span className="tnum shrink-0 text-meta text-subtle" title={formatDateTime(new Date(item.lastAt).toISOString())}>
-							{shortAgo(item.lastAt, now)}
-						</span>
+				<span className="flex size-6 shrink-0 items-center justify-center">{face}</span>
+				<span
+					className={cn(
+						"min-w-0 flex-1 truncate text-ui",
+						unread ? "font-semibold text-ink" : selected ? "font-medium text-ink" : "text-ink/85",
+						item.kind === "dm" && !item.named && "mono",
 					)}
+				>
+					{item.kind === "room" ? item.room.name : item.label}
 				</span>
-				{secondary && (
-					<span className="truncate pl-[22px] text-meta leading-[1.35] text-subtle">
-						<span className="sr-only">{STATE_WORD[item.state]} · </span>
-						{secondary}
+				{item.kind === "dm" && <span className="sr-only">{STATE_WORD[item.state]}</span>}
+				{unread && <span className="sr-only">Unread</span>}
+				{(hasDraft || spokeAt > 0) && (
+					<span className="hidden shrink-0 pr-1 text-meta text-subtle tnum @min-[208px]/sidebar:inline-block">
+						{hasDraft ? <span data-agent-draft="">Draft</span> : shortAgo(spokeAt, now)}
 					</span>
 				)}
 			</Pressable>
 		</li>
-	);
-}
-
-function ThreadGroup({
-	title,
-	count,
-	groupKind,
-	children,
-}: {
-	title: string;
-	count: number;
-	groupKind?: "workspace" | "project" | "custom" | "direct" | "online";
-	children: ReactNode;
-}) {
-	return (
-		<section aria-label={title} data-room-group={groupKind} className="pt-2 first:pt-0">
-			<div className="flex h-6 items-center justify-between gap-2 px-2">
-				<span className="text-meta font-medium text-subtle">{title}</span>
-				<span className="tnum text-meta text-subtle">{count}</span>
-			</div>
-			<ul className="space-y-0.5">{children}</ul>
-		</section>
 	);
 }
 
@@ -163,18 +98,20 @@ export interface ChatroomsSidebarProps {
 	search: string;
 	onSearchChange: (next: string) => void;
 	restingCount: number;
-	onlineSessionCount: number;
 	roomMatches: readonly RoomThread[];
 	dmMatches: readonly DmThread[];
+	/** Online agents without a conversation yet; only while searching. */
 	idleOnlineMatches: readonly DmThread[];
 	projectsById?: ReadonlyMap<string, LogicalProject>;
+	live: LiveAgents;
+	isUnread: (room: RelayRoom) => boolean;
 	resolvedKey: string;
 	now: number;
 	roomsError: unknown;
 	retryingRooms: boolean;
 	onRetryRooms: () => void;
 	onNewRoom: () => void;
-	onMessageSession: () => void;
+	onMessageAgent: () => void;
 	onSelectThread: (next: ThreadSelection) => void;
 }
 
@@ -185,52 +122,47 @@ export function Sidebar({
 	search,
 	onSearchChange,
 	restingCount,
-	onlineSessionCount,
 	roomMatches,
 	dmMatches,
 	idleOnlineMatches,
 	projectsById,
+	live,
+	isUnread,
 	resolvedKey,
 	now,
 	roomsError,
 	retryingRooms,
 	onRetryRooms,
 	onNewRoom,
-	onMessageSession,
+	onMessageAgent,
 	onSelectThread,
 }: ChatroomsSidebarProps) {
 	const [searchOpen, setSearchOpen] = useState(false);
 	const searchInputRef = useRef<HTMLInputElement>(null);
 	const listRef = useRef<HTMLElement>(null);
 
-	const openSearch = () => {
+	const openSearch = useCallback(() => {
 		setSearchOpen(true);
 		requestAnimationFrame(() => {
 			searchInputRef.current?.focus();
 			searchInputRef.current?.select();
 		});
-	};
+	}, []);
 
 	useEffect(() => {
 		const bag = commands?.current;
 		if (!bag) return;
-		const handler = () => openSearch();
-		bag["rail.filter"] = handler;
-		bag["rail.find"] = handler;
+		bag["rail.filter"] = openSearch;
+		bag["rail.find"] = openSearch;
 		return () => {
-			if (bag["rail.filter"] === handler) delete bag["rail.filter"];
-			if (bag["rail.find"] === handler) delete bag["rail.find"];
+			if (bag["rail.filter"] === openSearch) delete bag["rail.filter"];
+			if (bag["rail.find"] === openSearch) delete bag["rail.find"];
 		};
-	}, [commands]);
+	}, [commands, openSearch]);
 
 	const selectedRoomName = resolvedKey.startsWith("room:") ? resolvedKey.slice("room:".length) : undefined;
-	const visibleRoomMatches = roomMatches.filter((item) => isProjectRoomVisible(item.room, selectedRoomName));
-	const workspaceRooms = visibleRoomMatches.filter((item) => roomKindOf(item.room) === "workspace");
-	const projectRooms = visibleRoomMatches.filter((item) => roomKindOf(item.room) === "project");
-	const customRooms = visibleRoomMatches.filter((item) => roomKindOf(item.room) === "custom");
-	const hasCategorizedRooms = workspaceRooms.length > 0 || projectRooms.length > 0;
-
-	const hasAnyResults = visibleRoomMatches.length > 0 || dmMatches.length > 0 || idleOnlineMatches.length > 0;
+	const rooms = roomMatches.filter((item) => isProjectRoomVisible(item.room, selectedRoomName));
+	const direct = [...dmMatches, ...idleOnlineMatches];
 	const isSearching = Boolean(search.trim());
 
 	const renderThreadRow = (item: ThreadItem) => (
@@ -238,77 +170,62 @@ export function Sidebar({
 			key={item.key}
 			item={item}
 			now={now}
-			projectsById={projectsById}
 			selected={resolvedKey === item.key}
+			unread={item.kind === "room" && isUnread(item.room)}
+			facts={threadFacts(item, projectsById)}
+			embeddedInShell={embeddedInShell}
+			face={
+				item.kind === "room" ? (
+					<Hash {...uiIcon(14)} />
+				) : (
+					<FaceMark face={agentFace({ sessionId: item.sessionId, model: item.model, state: item.state }, live)} dim={24} ring="live" />
+				)
+			}
 			onSelect={() =>
 				onSelectThread(item.kind === "room" ? { kind: "room", room: item.room.name } : { kind: "dm", sessionId: item.sessionId })
 			}
 		/>
 	);
 
-	const renderRoomGroups = () => {
-		if (visibleRoomMatches.length === 0) return null;
-		if (!hasCategorizedRooms) {
-			return (
-				<ThreadGroup title="Rooms" count={customRooms.length} groupKind="custom">
-					{customRooms.map(renderThreadRow)}
-				</ThreadGroup>
-			);
-		}
-		return (
-			<>
-				{workspaceRooms.length > 0 && (
-					<ThreadGroup title="Workspace rooms" count={workspaceRooms.length} groupKind="workspace">
-						{workspaceRooms.map(renderThreadRow)}
-					</ThreadGroup>
-				)}
-				{projectRooms.length > 0 && (
-					<ThreadGroup title="Project peer rooms" count={projectRooms.length} groupKind="project">
-						{projectRooms.map(renderThreadRow)}
-					</ThreadGroup>
-				)}
-				{customRooms.length > 0 && (
-					<ThreadGroup title="Custom rooms" count={customRooms.length} groupKind="custom">
-						{customRooms.map(renderThreadRow)}
-					</ThreadGroup>
-				)}
-			</>
-		);
-	};
-
-	const searchToggle = (
-		<IconButton
-			label="Filter rooms or sessions"
-			onClick={() => {
-				if (searchOpen && !search.trim()) {
-					setSearchOpen(false);
-				} else {
-					openSearch();
-				}
-			}}
-			aria-pressed={searchOpen || isSearching}
-			data-imessage-search-toggle=""
-			{...tip("Filter rooms or sessions")}
-			className={cn(
-				"max-sm:size-11",
-
-				(searchOpen || isSearching) && "bg-hover text-ink",
-			)}
-		>
-			<Search {...uiIcon(14)} />
-		</IconButton>
+	const roomActions = (
+		<>
+			<IconButton
+				label="Filter rooms and agents"
+				size="icon-xs"
+				onClick={() => {
+					if (searchOpen && !isSearching) setSearchOpen(false);
+					else openSearch();
+				}}
+				aria-pressed={searchOpen || isSearching}
+				data-imessage-search-toggle=""
+				{...tip("Filter rooms and agents")}
+				className={cn("max-sm:size-11", (searchOpen || isSearching) && "bg-hover text-ink")}
+			>
+				<Search {...uiIcon(14)} />
+			</IconButton>
+			<IconButton
+				label="New room"
+				size="icon-xs"
+				onClick={onNewRoom}
+				data-imessage-new-room=""
+				{...tip("New room")}
+				className="max-sm:size-11"
+			>
+				<Plus {...uiIcon(14)} />
+			</IconButton>
+		</>
 	);
 
 	const content = (
 		<>
-			{embeddedInShell ? (
-				<SidebarHeader heading="Chatrooms" headerAttr="data-chatrooms-header" right={searchToggle} />
-			) : (
-				<div data-chatrooms-header="" className="flex h-11 shrink-0 items-center justify-between gap-2 border-b border-line px-4">
+			{!embeddedInShell && (
+				<div data-chatrooms-header="" className="flex h-11 shrink-0 items-center border-b border-line px-4">
 					<h1 className="truncate text-ui font-semibold text-ink">Chatrooms</h1>
-					{searchToggle}
 				</div>
 			)}
+			<div className={cn("shrink-0", !embeddedInShell && "pt-3")}>
+				<SidebarHeader heading="Rooms" headerAttr={embeddedInShell ? "data-chatrooms-header" : "data-rooms-header"} right={roomActions} />
+			</div>
 
 			<SidebarSearch
 				inputRef={searchInputRef}
@@ -317,32 +234,10 @@ export function Sidebar({
 				onChange={onSearchChange}
 				onClose={() => setSearchOpen(false)}
 				onArrowDown={() => listRef.current?.querySelector<HTMLElement>("[data-imessage-thread]")?.focus()}
-				placeholder="Filter rooms or sessions…"
+				placeholder="Filter rooms and agents…"
 				ariaLabel="Search conversations by agent, project, or room"
 				inputAttrs={{ "data-imessage-search": "", "data-rail-filter": "" }}
 			/>
-
-			<div className="shrink-0 space-y-0.5 px-2 pb-2">
-				<Pressable
-					variant="row"
-					onClick={onNewRoom}
-					data-imessage-new-room=""
-					className="group h-7 gap-2 px-2 text-ui font-medium text-ink ws-nav-row max-sm:h-11"
-				>
-					<Plus {...uiIcon(14)} className="shrink-0 text-muted transition-colors duration-[120ms] group-hover:text-ink" />
-					<span className="min-w-0 flex-1 truncate">New room</span>
-				</Pressable>
-				<Pressable
-					variant="row"
-					onClick={onMessageSession}
-					data-imessage-new-dm=""
-					className="group h-7 gap-2 px-2 text-ui font-medium text-muted hover:text-ink ws-nav-row max-sm:h-11"
-				>
-					<MessageSquarePlus {...uiIcon(14)} className="shrink-0 text-subtle transition-colors duration-[120ms] group-hover:text-ink" />
-					<span className="min-w-0 flex-1 truncate">Message session</span>
-					{onlineSessionCount > 0 && <span className="tnum shrink-0 text-meta font-normal text-subtle">{onlineSessionCount}</span>}
-				</Pressable>
-			</div>
 
 			{roomsError !== null && roomsError !== undefined && (
 				<div
@@ -364,30 +259,46 @@ export function Sidebar({
 				</div>
 			)}
 
-			<nav ref={listRef} aria-label="Conversations" className="min-h-0 flex-1 space-y-1 overflow-y-auto px-2 pb-3" data-imessage-threads="">
-				{!hasAnyResults ? (
-					<div className="px-2 py-6 text-meta leading-[1.5] text-subtle" data-imessage-sidebar-empty="">
+			<nav
+				ref={listRef}
+				aria-label="Conversations"
+				className="min-h-0 flex-1 overflow-y-auto pb-3"
+				data-imessage-threads=""
+				data-tip-side="right"
+			>
+				{rooms.length === 0 && direct.length === 0 && (
+					<p className="px-4 py-1.5 text-meta text-subtle" data-imessage-sidebar-empty="">
 						{isSearching
 							? `Nothing matches “${search.trim()}”.`
 							: restingCount === 0
-								? "No rooms or relay messages yet."
+								? "No rooms or messages yet."
 								: "No matching conversations."}
-					</div>
-				) : (
-					<>
-						{renderRoomGroups()}
-						{dmMatches.length > 0 && (
-							<ThreadGroup title="Direct" count={dmMatches.length} groupKind="direct">
-								{dmMatches.map(renderThreadRow)}
-							</ThreadGroup>
-						)}
-						{idleOnlineMatches.length > 0 && (
-							<ThreadGroup title="Online sessions" count={idleOnlineMatches.length} groupKind="online">
-								{idleOnlineMatches.map(renderThreadRow)}
-							</ThreadGroup>
-						)}
-					</>
+					</p>
 				)}
+				{rooms.length > 0 && (
+					<section aria-label="Rooms" data-room-group="rooms">
+						<ul className="space-y-0.5 px-2">{rooms.map(renderThreadRow)}</ul>
+					</section>
+				)}
+				<section aria-label="Direct messages" data-room-group="direct" className="pt-3">
+					<SidebarHeader
+						heading="Direct messages"
+						headerAttr="data-direct-header"
+						right={
+							<IconButton
+								label="Message an agent"
+								size="icon-xs"
+								onClick={onMessageAgent}
+								data-imessage-new-dm=""
+								{...tip("Message an agent")}
+								className="max-sm:size-11"
+							>
+								<Plus {...uiIcon(14)} />
+							</IconButton>
+						}
+					/>
+					{direct.length > 0 && <ul className="space-y-0.5 px-2">{direct.map(renderThreadRow)}</ul>}
+				</section>
 			</nav>
 		</>
 	);
@@ -405,7 +316,7 @@ export function Sidebar({
 			aria-label="Conversation directory"
 			data-chatrooms-sidebar=""
 			className={cn(
-				"flex min-h-0 w-full flex-col border-line bg-sidebar select-none md:w-[272px] md:shrink-0 md:border-r",
+				"@container/sidebar flex min-h-0 w-full flex-col border-line bg-sidebar select-none md:w-[272px] md:shrink-0 md:border-r",
 				hiddenOnMobile && "max-md:hidden",
 			)}
 		>

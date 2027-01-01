@@ -113,6 +113,8 @@ interface OpenDocumentProps {
 	/** Whether there is a docked agent, which the owner can close. */
 	docked: boolean;
 	onClose: () => void;
+	/** Beside something else: the last buttons of the bar, in place of the way back. `close` asks first when edits would be lost. */
+	besideActions?: (close: () => void) => ReactNode;
 	children: (regions: DocumentRegions) => ReactNode;
 }
 
@@ -349,7 +351,9 @@ function directEditMessage(fresh: readonly AgentChange[], targets: DocumentAgent
 
 export function OpenDocument(props: OpenDocumentProps) {
 	const session = useDocumentSession(props.client, props.id);
-	if (!session) return props.children({ title: backButton(props.onClose), canvas: <Waiting /> });
+	const { onClose, besideActions } = props;
+	if (!session)
+		return props.children({ title: !besideActions && backButton(onClose), actions: besideActions?.(onClose), canvas: <Waiting /> });
 	return <SessionView key={props.id} {...props} session={session} />;
 }
 
@@ -365,7 +369,7 @@ function SessionView({ session, ...props }: OpenDocumentProps & { session: Docum
 	const summary = useStore(session.summary);
 	const connection = useSteadyConnection(session);
 	const mode = useMode(props.loaders, summary?.type);
-	const { onClose, children } = props;
+	const { onClose, besideActions, children } = props;
 	if (!summary || mode.state !== "ready") {
 		const withLeft = (words: ReactNode) => (
 			<UnpostedContext.Provider value={draftsOfSession(session)}>
@@ -381,10 +385,11 @@ function SessionView({ session, ...props }: OpenDocumentProps & { session: Docum
 		return children({
 			title: (
 				<>
-					{backButton(onClose)}
+					{!besideActions && backButton(onClose)}
 					{summary && <span className="truncate text-ui font-medium text-ink">{sanitize(summary.title)}</span>}
 				</>
 			),
+			actions: besideActions?.(onClose),
 			canvas:
 				problem !== undefined && mode.state === "failed" && mode.reason ? (
 					<div className="p-5" data-document-problem="">
@@ -429,6 +434,7 @@ function DocumentView({
 	keysRef,
 	docked: hasDock,
 	onClose,
+	besideActions,
 	children,
 }: OpenDocumentProps & { session: DocumentSession; summary: DocumentSummary; mode: DocumentMode }) {
 	const connection = useSteadyConnection(session);
@@ -1502,6 +1508,7 @@ function DocumentView({
 	const diffOnly = Boolean(preview && isLineDiffType(summary.type) && historyView === "diff");
 	const toolbar = Toolbar && !diffOnly ? part("the document controls", <Toolbar {...shown} {...(output && { output })} />) : undefined;
 	const statusLine = StatusLine && !diffOnly ? part("the document status", <StatusLine {...shown} />) : undefined;
+	const close = () => (losesText ? setClosing(true) : onClose());
 	const regions = children({
 		...(Sidebar && {
 			sidebar: (
@@ -1518,7 +1525,7 @@ function DocumentView({
 		title: (
 			<>
 				{/* It also asks before edits are lost, which the sidebar does not. */}
-				{(phone || !(narrowWindow && sidebarShown) || losesText) && backButton(() => (losesText ? setClosing(true) : onClose()), phone)}
+				{!besideActions && (phone || !(narrowWindow && sidebarShown) || losesText) && backButton(close, phone)}
 				{renaming ? (
 					<TitleField
 						holder={sessionHolderOf(session)}
@@ -1824,6 +1831,7 @@ function DocumentView({
 						</HistoryPanel>
 					</div>
 				</PopoverContent>
+				{besideActions?.(close)}
 			</>
 		),
 		canvas: (

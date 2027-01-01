@@ -2,6 +2,7 @@ import { render } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
 import { Markdown } from "../src/components/Markdown";
 import { buildMentionCandidates, detectActiveMention } from "../src/components/messenger/helpers";
+import type { CloudBotRecord } from "../src/lib/api";
 import { findMentions } from "../src/lib/mentions";
 import type { RelayRoom, RelayRoomMember } from "../src/lib/types";
 
@@ -89,17 +90,40 @@ describe("mention candidates", () => {
 		],
 		representative: "s-1",
 	};
-	const matching = (query: string) => buildMentionCandidates(room, query).map((item) => item.token);
+	const bot = (slug: string, name: string, extra: Partial<CloudBotRecord> = {}): CloudBotRecord => ({
+		id: `bot_${slug}`,
+		slug,
+		name,
+		enabled: true,
+		createdAt: 1,
+		updatedAt: 1,
+		...extra,
+	});
+	const matching = (query: string, bots: CloudBotRecord[] = []) => buildMentionCandidates(room, query, bots).map((item) => item.token);
 
-	it("offers members by handle, else by session id, with title and project as detail", () => {
-		expect(buildMentionCandidates(room, "").slice(1)).toEqual([
-			{ token: "Milo", label: "修复中继重连", detail: "pika-server · mini", representative: true },
-			{ token: "Rosa", label: "Frontend", detail: "pika-web · mini", representative: false },
-			{ token: "s-3", label: "Older", detail: "notes · mini", representative: false },
+	it("offers members by handle, else by session id, with the title as the one fact beside the name", () => {
+		const agents = buildMentionCandidates(room, "").filter((item) => item.kind === "agent");
+		expect(agents.map(({ token, label, detail, representative }) => [token, label, detail, representative])).toEqual([
+			["Milo", "Milo", "修复中继重连", true],
+			["Rosa", "Rosa", "Frontend", false],
+			["s-3", "Older", "", false],
 		]);
 	});
 
-	it("matches the query against handle, title, and project", () => {
+	it("offers active Bots first, then agents, everyone, and paused Bots", () => {
+		const bots = [bot("sleepy", "Sleepy", { paused: true }), bot("triage", "Triage Bot"), bot("audit", "Audit Bot")];
+		expect(matching("", bots)).toEqual(["audit", "triage", "Milo", "Rosa", "s-3", "all", "sleepy"]);
+		const everyone = buildMentionCandidates(room, "").at(-1)!;
+		expect([everyone.label, everyone.detail]).toEqual(["Everyone", "All 3 agents. Never wakes Bots"]);
+		expect(matching("s", bots)).toEqual(["s-3", "sleepy", "Milo", "Rosa"]);
+	});
+
+	it("offers everyone only in a room that has agents", () => {
+		expect(buildMentionCandidates({ ...room, members: [] }, "")).toEqual([]);
+	});
+
+	it("matches the query against handle, title, project, and machine", () => {
+		expect(matching("mini")).toEqual(["Milo", "Rosa", "s-3"]);
 		expect(matching("mil")).toEqual(["Milo"]);
 		expect(matching("front")).toEqual(["Rosa"]);
 		expect(matching("pika-s")).toEqual(["Milo"]);
@@ -107,7 +131,12 @@ describe("mention candidates", () => {
 		expect(matching("zzz")).toEqual([]);
 	});
 
-	it("puts a handle that starts with the query before @all, whose detail says room", () => {
-		expect(matching("ro")).toEqual(["Rosa", "all"]);
+	it("finds everyone by its own words only, and puts a token that starts with the query first", () => {
+		expect(matching("ro")).toEqual(["Rosa"]);
+		expect(matching("al")).toEqual(["all"]);
+		expect(matching("every")).toEqual(["all"]);
+		expect(matching("never")).toEqual([]);
+		// "Rosa" holds "o" as "Milo" and "notes" do; "older" is a title.
+		expect(matching("r")[0]).toBe("Rosa");
 	});
 });

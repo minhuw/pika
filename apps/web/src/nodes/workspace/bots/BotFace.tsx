@@ -26,15 +26,17 @@ export interface BotFaceProps {
 	state: BotFaceState;
 	/** Agents that work for the Bot: one to three dots on the ring. */
 	workingAgentCount?: number;
-	dim?: 24 | 32 | 42;
+	dim?: 24 | 28 | 32 | 42;
+	/** `off` says who and not what it does, as beside a message. */
+	ring?: "live" | "off";
 	className?: string;
 }
 
-export function BotFace({ botId, name, slotIndex, state, workingAgentCount = 1, dim = 24, className }: BotFaceProps) {
+export function BotFace({ botId, name, slotIndex, state, workingAgentCount = 1, dim = 24, ring: ringMode = "live", className }: BotFaceProps) {
 	const { activeId, sheet: ownSheet } = useAvatarPackState();
 	const packId = activeId === "model" ? "desk-bots" : activeId;
 	const sheet = activeId === "model" ? DESK_BOTS?.spriteUrl : ownSheet;
-	const ring = RING[state];
+	const ring = ringMode === "off" ? "off" : RING[state];
 	return (
 		<FaceDisc dim={dim} ring={ring} subagents={workingAgentCount} className={className} data-bot-face={botId} data-bot-state={state}>
 			{sheet ? (

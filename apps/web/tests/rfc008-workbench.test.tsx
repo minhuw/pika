@@ -509,7 +509,7 @@ describe("RFC-008 Chatrooms Relay v2 grouping & managed room guards", () => {
 		makeRoom("general", "custom", { messageCount: 1, members: [member("s1", "d1", "mac")] }),
 	];
 
-	it("groups Workspace, Project Peer (shown when active >=2 or unread), and Custom rooms, and hides delete/leave/add on managed rooms", async () => {
+	it("lists Workspace, Project Peer (shown when active >=2 or unread), and Custom rooms together, and hides delete/leave/add on managed rooms", async () => {
 		expect([isManagedRoom(rooms[0]!), isManagedRoom(rooms[1]!), isManagedRoom(rooms[3]!)]).toEqual([true, true, false]);
 		expect([isProjectRoomVisible(rooms[1]!), isProjectRoomVisible(rooms[2]!)]).toEqual([true, false]);
 
@@ -525,25 +525,35 @@ describe("RFC-008 Chatrooms Relay v2 grouping & managed room guards", () => {
 			return source.fetch(input, init);
 		});
 
-		await waitFor(() => expect(q("[data-room-group='workspace']", container)).not.toBeNull(), firstRender);
-		expect(q("[data-room-group='workspace'] [data-imessage-thread='room:ws-auth']", container)).not.toBeNull();
-		expect(q("[data-room-group='project'] [data-imessage-thread='room:proj-api-active']", container)).not.toBeNull();
+		await waitFor(() => expect(q("[data-room-group='rooms']", container)).not.toBeNull(), firstRender);
+		for (const name of ["ws-auth", "proj-api-active", "general"]) {
+			expect(q(`[data-room-group='rooms'] [data-imessage-thread='room:${name}']`, container)).not.toBeNull();
+		}
 		expect(q("[data-imessage-thread='room:proj-solo-quiet']", container)).toBeNull();
-		expect(q("[data-room-group='custom'] [data-imessage-thread='room:general']", container)).not.toBeNull();
 
 		fireEvent.click(q("[data-imessage-thread='room:ws-auth']", container)!);
 		await waitFor(() => expect(q("[data-imessage-active-title]", container)?.textContent).toContain("ws-auth"));
-		for (const sel of ["[data-imessage-delete-room-ask]", "[data-imessage-edit-topic]"]) expect(q(sel, container)).toBeNull();
+		fireEvent.click(q("[data-imessage-room-menu]", container)!);
+		await waitFor(() => expect(q("[data-imessage-copy-link]")).not.toBeNull());
+		for (const sel of ["[data-imessage-delete-room-ask]", "[data-imessage-edit-topic]"]) expect(q(sel)).toBeNull();
+		fireEvent.keyDown(q("[data-imessage-copy-link]")!, { key: "Escape" });
+		await waitFor(() => expect(q("[data-imessage-copy-link]")).toBeNull());
 		fireEvent.click(q("[data-imessage-manage-members]", container)!);
 		await waitFor(() => expect(q("[data-imessage-member-drawer]", container)).not.toBeNull());
-		for (const sel of ["[data-imessage-add-members]", "[data-imessage-toggle-member]"]) expect(q(sel, container)).toBeNull();
-		expect(q("[data-imessage-managed-room-note]", container)).not.toBeNull();
-		expect(q("[data-imessage-represent-member='s1']", container)).not.toBeNull();
-		expect(q("[data-imessage-member-drawer]", container)?.textContent).toContain("…/me/api");
-		expect(q("[data-imessage-member-drawer]", container)?.textContent).toContain("/srv/api");
+		expect(q("[data-imessage-add-agent]", container)).toBeNull();
+		const s1 = q("[data-imessage-member='s1']", container)!;
+		fireEvent.contextMenu(s1, { clientX: 10, clientY: 10 });
+		await waitFor(() => expect(q("[data-menu-item='represent']")).not.toBeNull());
+		expect(q("[data-menu-item='remove']")).toBeNull();
+		fireEvent.keyDown(q("[data-menu-item='represent']")!, { key: "Escape" });
+		await waitFor(() => expect(q("[data-menu-item='represent']")).toBeNull());
+		expect(q("[title*='…/me/api']", s1)).not.toBeNull();
+		expect(q("[title*='/srv/api']", q("[data-imessage-member='s2']", container)!)).not.toBeNull();
 
 		fireEvent.click(q("[data-imessage-thread='room:general']", container)!);
-		await waitFor(() => expect(q("[data-imessage-delete-room-ask]", container)).not.toBeNull());
+		await waitFor(() => expect(q("[data-imessage-active-title]", container)?.textContent).toBe("#general"));
+		fireEvent.click(q("[data-imessage-room-menu]", container)!);
+		await waitFor(() => expect(q("[data-imessage-delete-room-ask]")).not.toBeNull());
 	});
 });
 
@@ -732,7 +742,9 @@ describe("RFC-008 Orchestration Inspector & Typed Stop Controls", () => {
 		closeDescendant(runInspector);
 
 		// Council advisors are read-only inside the Council detail; Stop lives on the Council itself.
-		fireEvent.click(within(q("[data-highlights-council='council-7']", container)!).getByRole("button", { name: /Storage Engine Tradeoffs/ }));
+		fireEvent.click(
+			within(q("[data-highlights-council='council-7']", container)!).getByRole("button", { name: /Storage Engine Tradeoffs/ }),
+		);
 		const councilInspector = expectInspector("council");
 		expect(councilInspector.textContent).toContain("Systems Advisor");
 		expect(q("[data-highlights-council-advisor]", container)).toBeNull();
@@ -743,7 +755,9 @@ describe("RFC-008 Orchestration Inspector & Typed Stop Controls", () => {
 		await waitFor(() => expect(stopCalls).toContainEqual({ agentId: "root-1", target: { kind: "council", councilId: "council-7" } }));
 
 		// Toggling the overview while a descendant is open closes the descendant and reopens the overview cleanly.
-		fireEvent.click(within(q("[data-highlights-council='council-7']", container)!).getByRole("button", { name: /Storage Engine Tradeoffs/ }));
+		fireEvent.click(
+			within(q("[data-highlights-council='council-7']", container)!).getByRole("button", { name: /Storage Engine Tradeoffs/ }),
+		);
 		expect(q("[data-descendant-inspector]", container)).not.toBeNull();
 		expect(q("[data-floating-highlights]", container)).toBeNull();
 		expect(q(".inspector-safe-stream", container)).toBeNull();

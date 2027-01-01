@@ -14,6 +14,7 @@ import { needRecordOf } from "../../apps/web/src/dev/designBotsFixtures";
 import type { CloudConversationDetail, CloudConversationTools } from "../../apps/web/src/lib/cloud";
 import { buildShowcaseData, type ShowcaseData, type ShowcaseNodeSpec } from "./fixtures";
 import { buildLatexPreviewPdf } from "./latex-preview";
+import { RELEASE_NOTES, RELEASE_NOTES_ID } from "./release-documents";
 
 interface PinSeed {
 	node: string;
@@ -249,12 +250,7 @@ export async function createShowcaseBackend(): Promise<ShowcaseBackend> {
 			host: spec.host,
 			connectedAt: spec.online ? Date.now() - 3 * 3_600_000 : null,
 		})),
-		handles: {
-			"s-minhu": "minhu",
-			"s-claude-ui": "atlas",
-			"s-ci-bot": "ci-watcher",
-			"s-pika-dev": "pika-dev",
-		},
+		handles: Object.fromEntries(data.online.flatMap((session) => (session.handle ? [[session.id, session.handle]] : []))),
 	});
 
 	const connections = new Map<string, NodeConnection>();
@@ -732,6 +728,11 @@ export async function createShowcaseBackend(): Promise<ShowcaseBackend> {
 		}
 
 		if (!path.startsWith("/api/v1/")) return undefined;
+
+		// The documents live in the browser (`documents.ts`); a card in a message reads its excerpt from the server.
+		if (path === `/api/v1/documents/${RELEASE_NOTES_ID}/export` && method === "GET" && url.searchParams.get("format") === "md") {
+			return new Response(RELEASE_NOTES, { status: 200, headers: { "Content-Type": "text/markdown; charset=utf-8" } });
+		}
 
 		if (parts[0] === "attention") {
 			if (parts.length === 1 && method === "GET") {

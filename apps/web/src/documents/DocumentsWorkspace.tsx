@@ -1,9 +1,13 @@
 /** Documents in the workspace: the list, or the open document in the mode of its type. */
 import type { DocumentsClient } from "@pika/documents";
+import { ChevronLeft } from "lucide-react";
 import { type MutableRefObject, type ReactNode, useState } from "react";
+import { uiIcon } from "../components/icons";
+import { Button } from "../components/ui/button";
 import { usePhoneViewport } from "../lib/phone";
 import { WorkspaceTopStrip } from "../nodes/chrome/Chrome";
 import type { SidebarColumnState } from "../nodes/chrome/SidebarColumn";
+import { tip } from "../nodes/chrome/Tooltips";
 import { WorkspaceFrame } from "../pages/workspace/WorkspaceCanvas";
 import { useCompanionOpen, useWorkspaceShellSelector } from "../pages/workspace/WorkspaceContext";
 import { DocumentAccessHint, NodeUpdateHint } from "./DocumentAccessHint";
@@ -22,6 +26,12 @@ export interface DocumentsWorkspaceProps {
 	documentId?: string;
 	/** Undefined goes back to the list. */
 	onOpenDocument: (id: string | undefined) => void;
+	/** The chatroom the open document came from. */
+	room?: { name: string; onBack: () => void };
+	/** The list opens on Trash. */
+	trash?: boolean;
+	/** Leaves the address of Trash. */
+	onLeaveTrash?: () => void;
 	keysRef: MutableRefObject<DocumentKeys>;
 	agents: DocumentAgents;
 	machines?: DocumentMachines;
@@ -65,6 +75,9 @@ export function DocumentsWorkspace({
 	overlays,
 	documentId,
 	onOpenDocument,
+	room,
+	trash = false,
+	onLeaveTrash,
 	keysRef,
 	agents,
 	machines,
@@ -89,7 +102,28 @@ export function DocumentsWorkspace({
 							domain="documents"
 							majorMode={layout.majorMode}
 							showSidebarButton={!(phone && Boolean(documentId))}
-							studioLeft={title}
+							studioLeft={
+								room && documentId ? (
+									<>
+										<Button
+											type="button"
+											variant="ghost"
+											size="sm"
+											className="-ml-1.5 max-w-40 px-1.5 max-sm:h-11 max-sm:max-w-28"
+											aria-label={`Back to ${room.name}`}
+											onClick={room.onBack}
+											{...tip(`Back to ${room.name}`)}
+											data-back-to-room=""
+										>
+											<ChevronLeft {...uiIcon(14)} className="shrink-0" />
+											<span className="min-w-0 truncate">{room.name}</span>
+										</Button>
+										{title}
+									</>
+								) : (
+									title
+								)
+							}
 							studioActions={actions}
 							{...(documentId && dock
 								? {
@@ -126,7 +160,17 @@ export function DocumentsWorkspace({
 	if (!documentId) {
 		return frame({
 			title: <h1 className="truncate text-ui font-medium text-ink">Documents</h1>,
-			canvas: <DocumentsList client={client} loaders={loaders} onOpen={onOpenDocument} {...(lastOpen ? { cameFrom: lastOpen } : {})} />,
+			canvas: (
+				<DocumentsList
+					key={trash ? "trash" : "list"}
+					client={client}
+					loaders={loaders}
+					onOpen={onOpenDocument}
+					{...(lastOpen ? { cameFrom: lastOpen } : {})}
+					{...(trash ? { startInTrash: true } : {})}
+					{...(onLeaveTrash ? { onLeaveTrash } : {})}
+				/>
+			),
 		});
 	}
 	return (

@@ -83,10 +83,10 @@ The scales are closed. A size outside them is a mistake, not a variant.
 - It is the one place of the sidebar with a ground of colour: light amber, and only while something waits.
 - Projects and Machines, Recents, Workspaces and Directories are one axis at a time: Projects lists only projects and their agents, Machines only machines and their agents.
 - A project stands beside a borderless single-letter tile, its overlapping 24 px agent faces (up to 4 by sidebar width: 1 below 208, 2 to 239, 3 to 279, 4 from 280; never a +1 badge), and its actions to the left of the faces on hover. Clicking a face opens that agent without folding the project. Branch and machine facts live in the tooltip.
-- An agent face is the same circle everywhere: by default it carries the model maker's official mark (or the first letter of an unknown model, and a spark when no model is set); the Appearance setting can switch every face to the warm-paper animal, retro desk-bot, or scientists sprite pack, or a locally generated custom pack. The ring around the face is the one state sign; colour never stands alone.
+- An agent face is the same circle everywhere, without the ring in the messages of a chatroom: by default it carries the model maker's official mark (or the first letter of an unknown model, and a spark when no model is set); the Appearance setting can switch every face to the warm-paper animal, retro desk-bot, or scientists sprite pack, or a locally generated custom pack. The ring around the face is the one state sign; colour never stands alone.
 - A Bot has the same circle, but never the mark of a model: while agents show model marks, Bots show the desk-bot sprites, otherwise they follow the owner's pack. Bots get their pictures in order of creation, so two of them never look alike.
 - Bot rows have two lines, because a Bot is the head of its work. Agent rows have one: a live agent row is one compact line with no permanent second line: a 24 px agent face (14 GPU-only state rings: approve, ask, cutoff, failed, quota, network, done, retry, delegate, stalled, edit, run, think, queued; only transform and opacity animate, and expanded project-header faces hold still while rows animate), the 13 px title (up to two lines; bot-controlled rows prepend a quiet inline 14 px bot icon), and a compact age (`now`/`3m`/`2h`, `Draft` when a draft exists, hidden below 208 px) that swaps for one 24 px `⋯` menu on hover or keyboard focus. Model, branch, diff chip, and tags stay out of the row; `Open Changes` lives in the `⋯` menu. Hovering a row does zero RPCs.
-- Idle threads fold into a collapsed `Quiet (N)` section at the bottom as one-line 28 px rows; active threads stay under their project or machine. An idle agent with active subagents counts as working, is not flagged stale, and keeps its unread title bold.
+- Idle threads fold into a collapsed `Quiet (N)` section at the bottom as one-line 28 px rows; active threads stay under their project or machine. An idle agent with active subagents counts as working, is not flagged stale, and keeps its unread title in medium weight.
 - A project header face opens the same passive K2 hover card (`surface-popover`, 300–316 px wide) as a row: 32 px face, title and semantic state line, optional callout, up to four recently-doing steps, and a strictly two-row footer (18 px official model logo + name + prior-model pill + host; 18 px context ring with compaction count + window ratio + compact input/output tokens and cache-hit badge). The card takes no pointer events or focus, opens cold at 320 ms, switches at 70 ms, closes at 120 ms, never flips left over the sidebar, and reads telemetry locally without RPCs.
 - An agent that stops working keeps its section for a moment, because it may only retry.
 - While the pointer is over the list, rows keep their places. An agent opened from `Done` stays there until another is opened.
@@ -211,6 +211,18 @@ Web pages keep one row down to 800. They first leave out who is here, then cut t
 - In a cloud conversation, `Memory` excludes `Web` and `MCP` for good, so a dialog asks before `Web` or `MCP` closes it.
 - In a diff, `Keep` marks a part as seen and writes nothing. `Revert` writes the old lines.
 - Review notes on a diff gather across files and go out as one message.
+
+### Chatrooms
+
+- Messages of one sender within 5 minutes form a group with one face and one name.
+- A face in a message has no ring. The ring stands in the members rail and on direct-message rows.
+- A Bot has the same face in a room as in `Bots`.
+- A message says who it woke or notified. It says nothing when nobody was.
+- Hops, ids, machine and project of a message stand in its details only.
+- The composer of a room says who will be woken before it is sent.
+- An unread room has a semibold name, without a dot or a count.
+- A document in a message is a reference. Its title and excerpt come from the document, never from the message.
+- A document opens beside the room, which keeps at least 480. The members give way until it closes.
 
 ### Terminals
 

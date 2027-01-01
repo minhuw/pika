@@ -1,9 +1,12 @@
 import { useCallback, useMemo } from "react";
-import { useNavigate, useParams, useSearchParams } from "react-router";
+import { useLocation, useNavigate, useParams, useSearchParams } from "react-router";
 import { useSigningOut } from "../components/Layout";
 import { Messenger, type ThreadSelection } from "../components/Messenger";
+import type { RoomDocumentsSetup } from "../components/RoomDocumentPane";
 import { ErrorState, Page, PageTitle, SkeletonLines } from "../components/ui";
-import { useRelayLiveFeed } from "../lib/relay";
+import { useApi } from "../lib/api";
+import { type RoomReturn, serverAddress } from "../lib/documentRefs";
+import { useDocumentsReachable, useRelayLiveFeed } from "../lib/relay";
 import { RelayOff } from "./ActiveSessions";
 
 export function ChatroomsPage({ baseRoute = "/chatrooms" }: { baseRoute?: string } = {}) {
@@ -11,6 +14,9 @@ export function ChatroomsPage({ baseRoute = "/chatrooms" }: { baseRoute?: string
 	const { room: roomParam } = useParams();
 	const [searchParams] = useSearchParams();
 	const { signingOut } = useSigningOut();
+	const { pathname, search } = useLocation();
+	const api = useApi();
+	const { documents: documentsOn } = useDocumentsReachable();
 
 	const dmParam = !roomParam ? searchParams.get("dm") : null;
 	const hasUrlSelection = Boolean(roomParam || dmParam);
@@ -20,6 +26,22 @@ export function ChatroomsPage({ baseRoute = "/chatrooms" }: { baseRoute?: string
 		if (dmParam) return { kind: "dm", sessionId: dmParam };
 		return null;
 	}, [roomParam, dmParam]);
+
+	// There is no shell here for an editor beside the room, so every document opens in Documents.
+	const documents = useMemo<RoomDocumentsSetup | undefined>(() => {
+		if (!documentsOn) return undefined;
+		const room: RoomReturn | undefined =
+			selectedThread?.kind === "room" ? { name: `#${selectedThread.room}`, address: `${pathname}${search}` } : undefined;
+		const openFull = (id: string) => void navigate(`/workspace/documents/${id}`, room ? { state: { room } } : {});
+		return {
+			places: {
+				server: serverAddress(api.url("")),
+				open: openFull,
+				openFull,
+				showTrash: () => void navigate("/workspace/documents?trash=1"),
+			},
+		};
+	}, [api, documentsOn, navigate, pathname, search, selectedThread]);
 
 	const handleSelectThread = useCallback(
 		(next: ThreadSelection | null) => {
@@ -82,6 +104,7 @@ export function ChatroomsPage({ baseRoute = "/chatrooms" }: { baseRoute?: string
 				selectedThread={selectedThread}
 				hasUrlSelection={hasUrlSelection}
 				onSelectThread={handleSelectThread}
+				{...(documents ? { documents, documentsServer: documents.places.server } : {})}
 			/>
 		</div>
 	);

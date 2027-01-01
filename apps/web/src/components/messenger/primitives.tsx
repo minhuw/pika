@@ -1,8 +1,21 @@
-import { formatDateTime } from "../../lib/format";
+import { BotFace } from "../../nodes/workspace/bots/BotFace";
+import { AgentFace } from "../AgentFace";
+import { Avatar } from "../Avatar";
 import { Badge } from "../ui/badge";
 import { StatusDot } from "../ui/status";
 import { relayReasonMessage, relayShortReason } from "./helpers";
+import type { MemberFace } from "./memberFace";
 import type { ChatMessage, PeerState } from "./types";
+
+/** The face of a participant; `null` is the owner. `off` is for places that say who and not what they do now. */
+export function FaceMark({ face, dim, ring }: { face: MemberFace | null; dim: 24 | 28; ring: "live" | "off" }) {
+	if (!face) return <Avatar kind="owner" size={dim} />;
+	if ("bot" in face) {
+		const { botId, name, slot } = face.bot;
+		return <BotFace botId={botId} name={name} slotIndex={slot} state="idle" dim={dim} ring={ring} />;
+	}
+	return <AgentFace agent={face.agent} node={face.node} dim={dim} ring={ring} offline={face.offline} />;
+}
 
 /** Busy is a pulsing semantic blue dot; idle (online) is semantic green; offline is a subtle hollow ring. */
 export function StateDot({ state }: { state: PeerState }) {
@@ -30,19 +43,14 @@ export function RepBadge({ inverted = false }: { inverted?: boolean }) {
 			data-imessage-representative=""
 			className={inverted ? "h-4 shrink-0 bg-page/20 leading-none text-page" : "h-4 shrink-0 leading-none"}
 		>
-			rep
+			Rep
 		</Badge>
 	);
 }
 
+/** The delivery of a direct message, only when it is not the normal case: `Delivered` says nothing. */
 export function DeliveryStatus({ message }: { message: ChatMessage }) {
 	switch (message.status) {
-		case "delivered":
-			return (
-				<span className="text-subtle" title={message.deliveredAt ? `Delivered ${formatDateTime(message.deliveredAt)}` : undefined}>
-					Delivered
-				</span>
-			);
 		case "queued":
 			return (
 				<Badge variant="yellow" title="Waiting for the session to take it; dropped after 5 minutes">

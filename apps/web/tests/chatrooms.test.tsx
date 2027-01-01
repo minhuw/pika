@@ -49,6 +49,7 @@ const makeRoom = (
 			members: opts.members ?? [],
 			...(opts.representative ? { representative: opts.representative } : {}),
 			...(opts.topic ? { topic: opts.topic } : {}),
+			...(messages.length > 0 ? { lastMessage: messages.at(-1) } : {}),
 		},
 		messages,
 	};
@@ -142,11 +143,12 @@ describe("chatrooms page", () => {
 		roomView.unmount();
 
 		await openChat("/chatrooms?dm=s-offline", server, "Investigate memory leak");
-		expect($<HTMLAnchorElement>("[data-imessage-active-title] a")?.getAttribute("href")).toBe("/s/s-offline");
-		expectContains($("[data-imessage-header]")?.textContent, ["pika-core", "Studio Mac"]);
+		expectContains($("[data-imessage-active-title]")!.parentElement!.title, ["pika-core", "Studio Mac"]);
+		click("[data-imessage-room-menu]");
+		expect((await waitSel("[data-imessage-open-session]")).getAttribute("href")).toBe("/s/s-offline");
 	});
 
-	it("lays room rows out as a full-width left-aligned column so a preview truncates inside the sidebar", async () => {
+	it("lays room rows out as one 28 px line across the sidebar, with the preview in the tooltip", async () => {
 		const server = createFakeServer({
 			relayRooms: [
 				makeRoom("ops", { messages: [makeRoomMsg("m-preview", "happy and will report back in this room once clippy is green")] }),
@@ -155,12 +157,13 @@ describe("chatrooms page", () => {
 		const messenger = await openChat("/chatrooms/ops", server, "#ops");
 		const row = messenger.querySelector<HTMLElement>('[data-imessage-thread="room:ops"]')!;
 		const classes = row.className.split(/\s+/);
-		expect(classes).toEqual(expect.arrayContaining(["flex", "flex-col", "items-stretch", "w-full"]));
-		expect(classes).not.toContain("items-center");
+		expect(classes).toEqual(expect.arrayContaining(["flex", "h-7", "w-full"]));
 		expect(classes).not.toContain("inline-flex");
+		expect(row.textContent).not.toContain("happy");
+		expect(row.title).toContain("happy and will report back");
 	});
 
-	it("hides zero-message online sessions by default, starts 1:1 DMs via Message session picker, supports room creation, topic editing & clearing, and @mention notifications", async () => {
+	it("hides zero-message online sessions by default, starts 1:1 DMs via the Message an agent picker, supports room creation, topic editing & clearing, and @mention notifications", async () => {
 		const server = createFakeServer({
 			online: [
 				onlineSession("s-backend", { name: "Backend", project: "pika-server", deviceName: "Studio Mac" }),
@@ -173,9 +176,9 @@ describe("chatrooms page", () => {
 		expect($('[data-imessage-thread="dm:s-web"]', messenger)).toBeNull();
 		expect($('[data-imessage-thread="dm:s-backend"]', messenger)).toBeNull();
 
-		// Pick an online session via the Message session picker to open a direct relay thread.
+		// Pick an online session via the Message an agent picker to open a direct relay thread.
 		click("[data-imessage-new-dm]", messenger);
-		const picker = screen.getByRole("dialog", { name: "Message session" });
+		const picker = screen.getByRole("dialog", { name: "Message an agent" });
 		fireEvent.click(await waitSel('[data-imessage-pick-session="s-web"]', picker));
 		await waitFor(() => expect($("[data-imessage-active-title]", messenger)?.textContent).toBe("Frontend"));
 
@@ -196,25 +199,26 @@ describe("chatrooms page", () => {
 		await waitFor(() => expect($("[data-imessage-active-title]", messenger)?.textContent).toBe("#auth-sync"));
 		expect($("[data-imessage-topic]", messenger)?.textContent).toBe("Sync token schema across repos");
 
-		const setTopic = (trigger: string, next: string) => {
-			click(trigger, messenger);
+		const setTopic = async (next: string) => {
+			click("[data-imessage-room-menu]", messenger);
+			fireEvent.click(await waitSel("[data-imessage-edit-topic]"));
 			const input = screen.getByLabelText("Room topic") as HTMLInputElement;
 			const prev = input.value;
 			typeIn(input, next);
 			fireEvent.submit(input.closest("form")!);
 			return prev;
 		};
-		expect(setTopic("[data-imessage-edit-topic]", "Updated auth contract")).toBe("Sync token schema across repos");
+		expect(await setTopic("Updated auth contract")).toBe("Sync token schema across repos");
 		await waitFor(() => expect($("[data-imessage-topic]", messenger)?.textContent).toBe("Updated auth contract"));
 		expectLastPost(server, "rooms", { name: "auth-sync", topic: "Updated auth contract" });
 
-		setTopic("[data-imessage-topic]", "   ");
+		await setTopic("   ");
 		await waitFor(() => expect($("[data-imessage-topic]", messenger)).toBeNull());
 		expectLastPost(server, "rooms", { name: "auth-sync", topic: null });
-		expect($("[data-imessage-edit-topic]", messenger)?.textContent).toContain("Add topic");
 
 		sendMsg(messenger, "Shared schema v2 draft.", "meta");
-		await waitFor(() => expect($("[data-imessage-stream]", messenger)?.textContent).toContain("Room history only; no one notified"));
+		await waitFor(() => expect($("[data-imessage-stream]", messenger)?.textContent).toContain("Shared schema v2 draft."));
+		expect([$("[data-notified]", messenger), $("[data-imessage-feedback]", messenger)]).toEqual([null, null]);
 
 		click("[data-imessage-notify-trigger]", messenger);
 		click('[data-imessage-notify-chip="s-web"]', document);
@@ -236,10 +240,16 @@ describe("chatrooms page", () => {
 		const form = $("[data-imessage-room-form]", screen.getByRole("dialog", { name: "New room" }))!;
 		typeIn(within(form).getByLabelText("Room name"), "#auth-sync");
 		typeIn(within(form).getByLabelText("Topic (optional)"), "Sync token schema");
+		let opened = false;
 		const clicked = new Promise<void>((resolve) => {
 			const observer = new MutationObserver(() => {
-				const edit = $<HTMLButtonElement>("[data-imessage-edit-topic]", messenger);
-				if ($("[data-imessage-active-title]", messenger)?.textContent !== "#auth-sync" || !edit) return;
+				if ($("[data-imessage-active-title]", messenger)?.textContent !== "#auth-sync") return;
+				const edit = $<HTMLButtonElement>("[data-imessage-edit-topic]");
+				if (!edit) {
+					if (!opened) fireEvent.click($("[data-imessage-room-menu]", messenger)!);
+					opened = true;
+					return;
+				}
 				observer.disconnect();
 				fireEvent.click(edit);
 				resolve();
@@ -272,7 +282,10 @@ describe("chatrooms page", () => {
 				replyTo: "msg-parent-12345678",
 			}),
 		);
-		expect($("[data-imessage-reply-banner]")).toBeNull();
+		await waitFor(() => expect($("[data-imessage-reply-banner]")).toBeNull());
+		// Neither comes back when its draft goes from the device, though the field has the focus.
+		await act(() => new Promise((resolve) => setTimeout(resolve, 100)));
+		expect([$("[data-imessage-reply-banner]"), $<HTMLTextAreaElement>("[data-imessage-input]")!.value]).toEqual([null, ""]);
 
 		const replyContext = await waitSel('[data-imessage-reply-context="msg-parent-12345678"]');
 		expectContains(replyContext.textContent, ["replying to", "Lead"]);
@@ -300,8 +313,8 @@ describe("chatrooms page", () => {
 			within(await screen.findByRole("listbox", { name: "Mention a room member" }))
 				.getAllByRole("option")
 				.map((o) => o.textContent),
-		).toEqual([expect.stringContaining("@all"), "@MiloLeadpika-server · mini", "@NoraFrontendpika-web · laptop"]);
-		for (const key of ["ArrowDown", "ArrowDown", "Enter"]) fireEvent.keyDown(input, { key });
+		).toEqual(["MiloLead", "NoraFrontend", "EveryoneAll 2 agents. Never wakes Bots@all"]);
+		for (const key of ["ArrowDown", "Enter"]) fireEvent.keyDown(input, { key });
 		expect([input.value, screen.queryByRole("listbox", { name: "Mention a room member" }), server.mutations]).toEqual([
 			"Ping @Nora ",
 			null,
@@ -328,31 +341,37 @@ describe("chatrooms page", () => {
 		const messenger = await openChat("/chatrooms/ops", server, "#ops");
 		const badged = (sel: string) =>
 			[...document.querySelectorAll<HTMLElement>(sel)].filter((n) => $("[data-imessage-representative]", n)).map((n) => n.textContent);
-		const badge = $("[data-imessage-representative]", messenger)!;
-		expect([badge.textContent, badge.title]).toEqual(["rep", "Representative"]);
+		const chosen = async (sessionId: string, action: string) => {
+			fireEvent.contextMenu($(`[data-imessage-member="${sessionId}"]`)!, { clientX: 10, clientY: 10 });
+			fireEvent.click(await waitSel(`[data-menu-item="${action}"]`));
+		};
 		click("[data-imessage-notify-trigger]", messenger);
-		expect(badged("[data-imessage-notify-chip]")).toEqual(["Leadrep"]);
+		expect(badged("[data-imessage-notify-chip]")).toEqual(["LeadRep"]);
+		click("[data-imessage-notify-trigger]", messenger);
 
 		click("[data-imessage-manage-members]", messenger);
 		await expectMemberCount(2, messenger);
 		expect(badged("[data-imessage-room-members] li")).toHaveLength(1);
+		const badge = $("[data-imessage-room-members] [data-imessage-representative]")!;
+		expect([badge.textContent, badge.title]).toEqual(["Rep", "Representative"]);
 
-		click('[data-imessage-represent-member="s-web"]', messenger);
-		click("[data-imessage-notify-trigger]", messenger);
-		await waitFor(() => expect(badged("[data-imessage-notify-chip]")).toEqual(["Frontendrep"]));
+		await chosen("s-web", "represent");
+		await waitFor(() => expect($('[data-imessage-member="s-web"] [data-imessage-representative]')).toBeTruthy());
+		expect(badged("[data-imessage-room-members] li")).toHaveLength(1);
 		expectLastPost(server, "rooms/ops/members", { sessionId: "s-web", action: "represent" });
 
-		click('[data-imessage-represent-member="s-web"]', messenger);
-		await waitFor(() => expect($("[data-imessage-representative]", messenger)).toBeNull());
+		await chosen("s-web", "represent");
+		await waitFor(() => expect($("[data-imessage-representative]")).toBeNull());
 		expectLastPost(server, "rooms/ops/members", { sessionId: "s-web", action: "unrepresent" });
 
-		click('[data-imessage-represent-member="s-lead"]', messenger);
-		await waitFor(() => expect($("[data-imessage-representative]", messenger)).toBeTruthy());
-		click('[data-imessage-toggle-member="s-lead"]', messenger);
+		await chosen("s-lead", "represent");
+		await waitFor(() => expect($("[data-imessage-representative]")).toBeTruthy());
+		await chosen("s-lead", "remove");
 		await expectMemberCount(1, messenger);
-		expect($("[data-imessage-representative]", messenger)).toBeNull();
+		expect($("[data-imessage-representative]")).toBeNull();
 
-		fireEvent.click(await waitSel('[data-imessage-toggle-member="s-recorded"]', messenger));
+		click("[data-imessage-add-agent]", messenger);
+		fireEvent.click(await waitSel('[data-imessage-toggle-member="s-recorded"]'));
 		await expectMemberCount(2, messenger);
 		expectLastPost(server, "rooms/ops/members", { sessionId: "s-recorded", action: "add" });
 	});
@@ -391,7 +410,6 @@ describe("chatrooms page", () => {
 
 	it("previews a long message with its size and sections and expands it in place on narrow screens", async () => {
 		const record = await openLongMessage();
-		expect($("[data-imessage-inspect]", record)).toBeNull();
 		expectContains(record.textContent, ["42 lines", "Handoff · Summary · Risks"]);
 		expect($("[data-message-body]", record)?.textContent).not.toContain("The final line.");
 		const read = within(record).getByRole("button", { name: "Show all" });
@@ -402,6 +420,12 @@ describe("chatrooms page", () => {
 			"true",
 			null,
 		]);
+		// Its details are there as well, over the conversation.
+		fireEvent.click($("[data-imessage-inspect]", record)!);
+		const details = await screen.findByRole("dialog", { name: "Message details" });
+		expect($("[data-imessage-reader-body]", details)?.textContent).toContain("The final line.");
+		fireEvent.click(within(details).getByRole("button", { name: "Close reader" }));
+		await waitFor(() => expect($("[data-imessage-reader]")).toBeNull());
 	});
 
 	it("opens a long message in the reader on wide screens, with sections, raw text, and close", async () => {
@@ -428,13 +452,17 @@ describe("chatrooms page", () => {
 	it("asks before deleting a room", async () => {
 		const server = opsServer();
 		renderApp("/chatrooms/ops", server.fetch);
-		fireEvent.click(await waitSel("[data-imessage-delete-room-ask]"));
+		const ask = async () => {
+			fireEvent.click(await waitSel("[data-imessage-room-menu]"));
+			fireEvent.click(await waitSel("[data-imessage-delete-room-ask]"));
+		};
+		await ask();
 		const dialog = screen.getByRole("alertdialog", { name: "Delete #ops?" });
 		expect(dialog.textContent).toContain("Deletes #ops, its room message history, and its memory. Sessions in the room are not stopped.");
 		expect(server.mutations).toEqual([]);
 		fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
 		expect(screen.queryByRole("alertdialog")).toBeNull();
-		click("[data-imessage-delete-room-ask]");
+		await ask();
 		click("[data-imessage-delete-room]");
 		await waitFor(() => expect(server.mutations.map((m) => `${m.method} ${m.path}`)).toEqual(["DELETE /api/v1/relay/rooms/ops"]));
 	});
@@ -460,14 +488,14 @@ describe("chatrooms page", () => {
 		});
 		const messenger = await openChat("/chatrooms/ops", server, "#ops");
 		sendMsg(messenger, "@Bob can you check?");
-		await waitFor(() =>
-			expect($('[data-imessage-feedback="ok"]', messenger)?.textContent).toBe("Posted to the room's history. Not members: @Bob"),
-		);
-		await waitFor(() => expect($("[data-notified]", messenger)?.textContent).toBe("Room history only; no one notified"));
+		await waitFor(() => expect($('[data-imessage-feedback="ok"]', messenger)?.textContent).toBe("Not members: @Bob"));
+		await waitFor(() => expect($("[data-imessage-bubble]", messenger)?.textContent).toContain("can you check?"));
+		expect($("[data-notified]", messenger)).toBeNull();
 		expect(server.state.relayRooms[0]!.room.members.map((m) => m.sessionId)).toEqual(["s-lead"]);
 
 		click("[data-imessage-manage-members]", messenger);
-		click('[data-imessage-toggle-member="s-bob"]', messenger);
+		click("[data-imessage-add-agent]", messenger);
+		fireEvent.click(await waitSel('[data-imessage-toggle-member="s-bob"]'));
 		await expectMemberCount(2, messenger);
 		expectLastPost(server, "rooms/ops/members", { sessionId: "s-bob", action: "add" });
 	});
@@ -480,7 +508,7 @@ describe("chatrooms page", () => {
 			representative: "s-lead",
 		});
 		const messenger = await openChat("/chatrooms/ops", server, "#ops");
-		// Idle online session is hidden at rest; searching surfaces it under Online sessions.
+		// Idle online session is hidden at rest; searching surfaces it under Direct messages.
 		expect($('[data-imessage-thread="dm:s-lead"]', messenger)).toBeNull();
 
 		click("[data-imessage-search-toggle]", messenger);
@@ -488,7 +516,7 @@ describe("chatrooms page", () => {
 		typeIn(search, "lead");
 		expect([
 			Boolean($('[data-imessage-thread="room:ops"]', messenger)),
-			Boolean($('[data-room-group="online"] [data-imessage-thread="dm:s-lead"]', messenger)),
+			Boolean($('[data-room-group="direct"] [data-imessage-thread="dm:s-lead"]', messenger)),
 		]).toEqual([true, true]);
 
 		typeIn(search, "ops");
@@ -505,9 +533,9 @@ describe("chatrooms page", () => {
 		expect(repBtn.getAttribute("aria-pressed")).toBe("true");
 
 		click("[data-imessage-manage-members]", messenger);
-		const idInput = screen.getByLabelText("Session ID to add") as HTMLInputElement;
-		typeIn(idInput, "s-custom-id");
-		fireEvent.submit(idInput.closest("form")!);
+		click("[data-imessage-add-agent]", messenger);
+		typeIn(await screen.findByRole("searchbox", { name: "Agent to add" }), "s-custom-id");
+		fireEvent.click(await waitSel("[data-imessage-pasted-session], [data-imessage-toggle-member='s-custom-id']"));
 		await expectMemberCount(2, messenger);
 
 		const rail = screen.getByLabelText("Conversation directory");
@@ -535,6 +563,102 @@ describe("chatrooms page", () => {
 			$<HTMLAnchorElement>("a[data-sender]", bubble)?.getAttribute("href"),
 			[...bubble.querySelectorAll("[data-message-body] [data-mention]")].map((el) => el.textContent),
 		]).toEqual(["/s/s-lead", ["@rhea", "@stackbench"]]);
+	});
+});
+
+describe("what is unread", () => {
+	const message = (room: string, seq: number, more: Partial<RelayRoomMessage> = {}) => ({
+		...makeRoomMsg(`${room}-${seq}`, `Message ${seq}`, { seq, room }),
+		...more,
+	});
+	const unread = (name: string) => $(`[data-imessage-thread="room:${name}"]`)?.hasAttribute("data-unread");
+	/** The message that stands under the line `New`. */
+	const firstNew = () => $("[data-new-line]")?.closest("[data-imessage-bubble]")?.getAttribute("data-imessage-bubble") ?? null;
+	const say = (server: Server, name: string, next: RelayRoomMessage) => {
+		const entry = server.state.relayRooms.find((item) => item.room.name === name)!;
+		entry.messages.push(next);
+		Object.assign(entry.room, { lastMessage: next, messageCount: entry.messages.length });
+	};
+	const poll = () => act(() => vi.advanceTimersByTimeAsync(RELAY_POLL_MS + 100));
+	const open = async () => {
+		vi.useFakeTimers({ shouldAdvanceTime: true });
+		const server = createFakeServer({
+			relayRooms: [makeRoom("ops", { messages: [message("ops", 1)] }), makeRoom("beta", { messages: [message("beta", 1)] })],
+		});
+		await openChat("/chatrooms/ops", server, "#ops");
+		await waitSel('[data-imessage-bubble="ops-1"]');
+		await waitSel('[data-imessage-thread="room:beta"]');
+		return server;
+	};
+	const goTo = async (name: string) => {
+		click(`[data-imessage-thread="room:${name}"]`);
+		await waitSel(`[data-imessage-bubble="${name}-1"]`);
+	};
+	const setPage = (state: "visible" | "hidden") => {
+		vi.spyOn(document, "visibilityState", "get").mockReturnValue(state);
+		act(() => void document.dispatchEvent(new Event("visibilitychange")));
+	};
+	afterEach(() => {
+		vi.restoreAllMocks();
+		localStorage.clear();
+	});
+
+	it("is nothing at first, then what others post elsewhere, until the room is opened", async () => {
+		localStorage.clear();
+		const server = await open();
+		expect([unread("ops"), unread("beta"), firstNew()]).toEqual([false, false, null]);
+		say(server, "beta", message("beta", 2));
+		say(server, "ops", message("ops", 2));
+		await poll();
+		await waitFor(() => expect(unread("beta")).toBe(true));
+		// It arrived on the screen.
+		expect([unread("ops"), firstNew()]).toEqual([false, null]);
+
+		await goTo("beta");
+		await waitFor(() => expect(firstNew()).toBe("beta-2"));
+		expect(unread("beta")).toBe(false);
+		// The line stays until the room is left.
+		say(server, "beta", message("beta", 3));
+		await poll();
+		await waitSel('[data-imessage-bubble="beta-3"]');
+		expect(firstNew()).toBe("beta-2");
+		await goTo("ops");
+		await goTo("beta");
+		await poll();
+		expect(firstNew()).toBeNull();
+	});
+
+	it("is not what the owner wrote", async () => {
+		localStorage.clear();
+		const server = await open();
+		say(server, "beta", message("beta", 2, { from: { kind: "web" } }));
+		await poll();
+		expect(unread("beta")).toBe(false);
+	});
+
+	it("is what came while the tab was hidden, or the stream was not at its end", async () => {
+		localStorage.clear();
+		const server = await open();
+		await poll();
+		setPage("hidden");
+		say(server, "ops", message("ops", 2));
+		await poll();
+		setPage("visible");
+		await poll();
+		await waitFor(() => expect(firstNew()).toBe("ops-2"));
+
+		await goTo("beta");
+		await poll();
+		const stream = $("[data-imessage-stream]")!;
+		Object.defineProperty(stream, "scrollHeight", { configurable: true, value: 3_000 });
+		fireEvent.scroll(stream);
+		say(server, "beta", message("beta", 2));
+		await poll();
+		await waitFor(() => expect(firstNew()).toBe("beta-2"));
+		expect(unread("beta")).toBe(true);
+		stream.scrollTop = 3_000;
+		fireEvent.scroll(stream);
+		await waitFor(() => expect(unread("beta")).toBe(false));
 	});
 });
 
@@ -602,16 +726,17 @@ describe("chatroom handles", () => {
 		const sender = first.querySelector<HTMLElement>("[data-sender]")!;
 		expect(sender.textContent).toBe("Milo");
 		expect(sender.classList.contains("mono")).toBe(false);
-		expect(within(first).getByText(TITLE).classList.contains("truncate")).toBe(true);
-		expect(first.textContent).toContain("pika-server · mini");
+		// Its title, project and machine stand in the rail and in the details.
+		expect(first.textContent).not.toContain(TITLE);
+		expect(first.textContent).not.toContain("pika-server");
 		expect(text(first, "[data-notified]")).toBe("Notified Nora");
 		expect(text(messenger, '[data-imessage-reply-context="m-1"]')).toContain("Milo");
 		expect(text(messenger, '[data-imessage-reply-context="m-1"]')).not.toContain(TITLE);
-		expect(text(messenger, "[data-imessage-header]")).toContain(`Rep:Milo ${TITLE}`);
+		expect(text(messenger, "[data-imessage-manage-members]")).toContain("3");
 		fireEvent.click(messenger.querySelector<HTMLButtonElement>("[data-imessage-notify-trigger]")!);
 		expect([...document.querySelectorAll("[data-imessage-notify-chip]")].map((node) => node.textContent)).toEqual([
 			"All@all",
-			"Milorep",
+			"MiloRep",
 			"Nora",
 		]);
 
@@ -619,8 +744,8 @@ describe("chatroom handles", () => {
 		expect(text(messenger, "[data-imessage-reply-banner]")).toContain("Replying toMilo");
 
 		fireEvent.click(messenger.querySelector<HTMLButtonElement>("[data-imessage-manage-members]")!);
-		const rows = [...messenger.querySelectorAll("[data-imessage-room-members] li")];
-		expect(rows.map((row) => row.querySelector("a")?.textContent)).toEqual([`Milo ${TITLE}`, "Nora Frontend"]);
+		const lines = [...messenger.querySelectorAll("[data-imessage-room-members] li")].map((row) => row.textContent);
+		expect(lines).toEqual([`MiloRepIdle${TITLE}`, "NoraOfflineFrontend"]);
 
 		const header = messenger.querySelector<HTMLElement>("[data-imessage-header]")!;
 		expect(within(header).queryByRole("group", { name: "Room view" })).toBeNull();
@@ -630,15 +755,18 @@ describe("chatroom handles", () => {
 	});
 
 	it("names sessions by handle in direct messages and the new room dialog, and finds them by it", async () => {
-		const messenger = await open(`/chatrooms?dm=${MILO}`, fake({ [MILO]: "Milo", [NORA]: "Nora" }), `Milo ${TITLE}`);
+		const messenger = await open(`/chatrooms?dm=${MILO}`, fake({ [MILO]: "Milo", [NORA]: "Nora" }), "Milo");
 		const row = (id: string) => messenger.querySelector<HTMLElement>(`[data-imessage-thread="dm:${id}"]`);
-		expect(row(MILO)?.textContent).toContain(`Milo ${TITLE}`);
-		expect(row(MILO)?.textContent).toContain("Milo: Is the client ready?");
-		expect(row(NORA)?.textContent).toContain("Nora Frontend");
+		expect(text(messenger, "[data-imessage-header]")).toContain(TITLE);
+		expect(row(MILO)?.textContent).toMatch(/^Milo/);
+		expect(row(MILO)?.title).toContain(TITLE);
+		expect(row(MILO)?.title).toContain("Milo: Is the client ready?");
+		expect(row(NORA)?.textContent).toMatch(/^Nora/);
+		expect(row(NORA)?.title).toContain("Frontend");
 		// Zero-message online session stays hidden at rest and appears on search.
 		expect(row("s-free")).toBeNull();
 		expect(messenger.querySelector<HTMLTextAreaElement>("[data-imessage-input]")!.placeholder).toBe("Message Milo");
-		expect(text(messenger, '[data-imessage-bubble="e-1"]')).toMatch(new RegExp(`^Milo${TITLE}pika-server · mini→toNoraFrontend`));
+		expect(text(messenger, '[data-imessage-bubble="e-1"]')).toMatch(/Milo\d\d:\d\dIs the client ready\?/);
 
 		click("[data-imessage-search-toggle]", messenger);
 		const search = await waitSel<HTMLInputElement>("[data-imessage-search]", messenger);
@@ -653,7 +781,7 @@ describe("chatroom handles", () => {
 
 		fireEvent.click(messenger.querySelector<HTMLButtonElement>("[data-imessage-new-room]")!);
 		const dialog = screen.getByRole("dialog", { name: "New room" });
-		fireEvent.change(within(dialog).getByLabelText("Filter sessions for room"), { target: { value: "milo" } });
+		fireEvent.change(within(dialog).getByLabelText("Filter agents for room"), { target: { value: "milo" } });
 		expect(within(dialog).getAllByRole("checkbox")).toHaveLength(1);
 		expect(within(dialog).getByRole("checkbox", { name: new RegExp(`^Milo ${TITLE}`) })).toBeTruthy();
 	});
@@ -673,13 +801,10 @@ describe("chatroom handles", () => {
 			fireEvent.click(messenger.querySelector<HTMLButtonElement>("[data-imessage-send]")!);
 		};
 		send("请@nora, look.");
-		await waitFor(() => expect(text(messenger, "[data-imessage-feedback]")).toBe("Posted and notified 1 agent"));
+		await waitFor(() => expect([...messenger.querySelectorAll("[data-notified]")].map((node) => node.textContent)).toHaveLength(2));
+		expect(text(messenger, "[data-imessage-feedback]")).toBeUndefined();
 		send("@0199aa00 and @Bob, look.");
-		await waitFor(() =>
-			expect(text(messenger, "[data-imessage-feedback]")).toBe(
-				"Posted to the room's history. Not members: @Bob. @0199aa00 could be Milo, Nora",
-			),
-		);
+		await waitFor(() => expect(text(messenger, "[data-imessage-feedback]")).toBe("Not members: @Bob. @0199aa00 could be Milo, Nora"));
 	});
 
 	it("shows sessions by title, else id, and mentions them by id, when the server sends no handle", async () => {
@@ -688,12 +813,11 @@ describe("chatroom handles", () => {
 		expect(text(first, "[data-sender]")).toBe(TITLE);
 		expect(within(first).getAllByText(TITLE)).toHaveLength(1);
 		expect(text(first, "[data-notified]")).toBe("Notified Frontend");
-		expect(text(messenger, "[data-imessage-header]")).toContain(`Rep:${TITLE}`);
 		expect(text(messenger, `[data-imessage-thread="dm:${NORA}"]`)).toMatch(/^Frontend/);
 
 		fireEvent.click(messenger.querySelector<HTMLButtonElement>("[data-imessage-manage-members]")!);
-		const rows = [...messenger.querySelectorAll("[data-imessage-room-members] li")];
-		expect(rows.map((row) => row.querySelector("a")?.textContent)).toEqual([TITLE, "Frontend"]);
+		const lines = [...messenger.querySelectorAll("[data-imessage-room-members] li")].map((row) => row.textContent);
+		expect(lines).toEqual([`${TITLE}RepIdle`, "FrontendOffline"]);
 
 		const input = messenger.querySelector<HTMLTextAreaElement>("[data-imessage-input]")!;
 		fireEvent.change(input, { target: { value: "@front" } });

@@ -1,5 +1,6 @@
 import { type MutableRefObject, useCallback, useMemo } from "react";
-import { useNavigate, useParams, useSearchParams } from "react-router";
+import { useLocation, useNavigate, useParams, useSearchParams } from "react-router";
+import type { DocumentPlaces } from "../../components/DocumentEmbed";
 import { useSigningOut } from "../../components/Layout";
 import {
 	MessengerCanvasView,
@@ -8,18 +9,32 @@ import {
 	type ThreadSelection,
 	useMessengerController,
 } from "../../components/Messenger";
+import { liveAgentsOf, NO_LIVE_AGENTS } from "../../components/messenger/memberFace";
+import type { DocumentBesideParts, RoomDocumentsSetup } from "../../components/RoomDocumentPane";
 import { cn, ErrorState, SkeletonLines } from "../../components/ui";
-import { useRelayLiveFeed } from "../../lib/relay";
+import { useApi } from "../../lib/api";
+import { DOCUMENT_ID, type RoomReturn, serverAddress } from "../../lib/documentRefs";
+import { usePhoneViewport } from "../../lib/phone";
+import { useDocumentsReachable, useRelayLiveFeed } from "../../lib/relay";
 import { ShowSidebarButton, useTopBar } from "../../nodes/chrome/SidebarColumn";
+import type { NodesSnapshot } from "../../nodes/client";
 import type { PageCommands } from "../../nodes/keys";
 import { SidebarHeader } from "../../nodes/workspace/sidebarShared";
 import { RelayOff } from "../ActiveSessions";
+import { documentWorkspaceUrl } from "./store";
 
 export interface ChatroomsWorkspaceController {
 	availability: ReturnType<typeof useRelayLiveFeed>["availability"];
 	healthError: unknown;
 	retryHealth: () => void;
 	messenger: MessengerController;
+	/** Undefined while the server offers no documents. */
+	documents?: RoomDocumentPlaces;
+}
+
+/** Where a document of a room can open. `openId` and `openBeside` count only where the canvas has the parts for a pane. */
+interface RoomDocumentPlaces extends Pick<DocumentPlaces, "server" | "openId" | "openFull" | "showTrash"> {
+	openBeside?: (id: string) => void;
 }
 
 /**
@@ -29,14 +44,23 @@ export interface ChatroomsWorkspaceController {
 export function useChatroomsWorkspace({
 	enabled,
 	baseRoute = "/workspace/chatrooms",
+	snapshot,
 }: {
 	enabled: boolean;
 	baseRoute?: string;
+	/** The connected machines, whose agents show what they do now. */
+	snapshot?: NodesSnapshot;
 }): ChatroomsWorkspaceController {
 	const navigate = useNavigate();
 	const { room: roomParam } = useParams();
 	const [searchParams] = useSearchParams();
+	const { pathname, search } = useLocation();
 	const { signingOut } = useSigningOut();
+	const api = useApi();
+	const phone = usePhoneViewport();
+	const { documents: documentsOn } = useDocumentsReachable();
+	const server = documentsOn ? serverAddress(api.url("")) : undefined;
+	const liveAgents = useMemo(() => (enabled && snapshot ? liveAgentsOf(snapshot) : NO_LIVE_AGENTS), [enabled, snapshot]);
 
 	const dmParam = !roomParam ? searchParams.get("dm") : null;
 	const hasUrlSelection = Boolean(roomParam || dmParam);
@@ -78,13 +102,48 @@ export function useChatroomsWorkspace({
 		selectedThread,
 		hasUrlSelection,
 		onSelectThread: handleSelectThread,
+		liveAgents,
+		...(server !== undefined ? { documentsServer: server } : {}),
 	});
+
+	const docParam = searchParams.get("doc");
+	// A phone has no room beside the room.
+	const openId = enabled && !phone && docParam && DOCUMENT_ID.test(docParam) ? docParam : undefined;
+	/** The room on the screen, also where the address leaves the choice to the page: a way back must not lead to another one. */
+	const { resolvedSelection, activeDm } = messenger.data;
+	const roomAddress = (doc: string | undefined): string => {
+		const params = new URLSearchParams(hasUrlSelection ? search : "");
+		params.delete("doc");
+		let path = hasUrlSelection ? pathname : baseRoute;
+		if (!hasUrlSelection && resolvedSelection?.kind === "room") path = `${baseRoute}/${encodeURIComponent(resolvedSelection.room)}`;
+		if (!hasUrlSelection && resolvedSelection?.kind === "dm") params.set("dm", resolvedSelection.sessionId);
+		if (doc) params.set("doc", doc);
+		return params.size > 0 ? `${path}?${params}` : path;
+	};
+	const documents: RoomDocumentPlaces | undefined =
+		server === undefined
+			? undefined
+			: {
+					server,
+					...(openId ? { openId } : {}),
+					openFull: (id) => {
+						const name = resolvedSelection?.kind === "room" ? `#${resolvedSelection.room}` : (activeDm?.label ?? "Chatrooms");
+						const room: RoomReturn = { name, address: roomAddress(openId) };
+						navigate(documentWorkspaceUrl(id), { state: { room } });
+					},
+					// Back closes the first one that was opened. Closing it by hand leaves no step that would only open it again.
+					...(!phone && {
+						openBeside: (id: string) => navigate(roomAddress(id === openId ? undefined : id), { replace: openId !== undefined }),
+					}),
+					showTrash: () => navigate(`${documentWorkspaceUrl()}?trash=1`),
+				};
 
 	return {
 		availability,
 		healthError: health.error,
 		retryHealth: () => void health.refetch(),
 		messenger,
+		...(documents ? { documents } : {}),
 	};
 }
 
@@ -110,7 +169,19 @@ export function ChatroomsWorkbenchSidebar({
 	return <MessengerSidebarView ctrl={ctrl.messenger} embeddedInShell commands={commands} onNavigate={onNavigate} />;
 }
 
-export function ChatroomsWorkbenchCanvas({ ctrl }: { ctrl: ChatroomsWorkspaceController }) {
+/** What only the connected shell can give the rooms. */
+export interface ChatroomsShellParts {
+	beside?: DocumentBesideParts;
+	onOpenAgent?: (sessionId: string) => void;
+	onOpenBot?: (botId: string) => void;
+}
+
+export function ChatroomsWorkbenchCanvas({
+	ctrl,
+	beside,
+	onOpenAgent,
+	onOpenBot,
+}: { ctrl: ChatroomsWorkspaceController } & ChatroomsShellParts) {
 	const topBar = useTopBar();
 	const fallbackBar = (
 		<header
@@ -156,9 +227,23 @@ export function ChatroomsWorkbenchCanvas({ ctrl }: { ctrl: ChatroomsWorkspaceCon
 		);
 	}
 
+	let documents: RoomDocumentsSetup | undefined;
+	if (ctrl.documents) {
+		const { openId, openBeside, ...places } = ctrl.documents;
+		documents =
+			beside && openBeside
+				? { places: { ...places, ...(openId ? { openId } : {}), open: openBeside }, beside }
+				: { places: { ...places, open: places.openFull } };
+	}
 	return (
 		<div className="flex min-h-0 flex-1 flex-col overflow-hidden bg-page text-ink" data-chatrooms-page="" data-imessage="">
-			<MessengerCanvasView ctrl={ctrl.messenger} embeddedInShell />
+			<MessengerCanvasView
+				ctrl={ctrl.messenger}
+				embeddedInShell
+				{...(documents ? { documents } : {})}
+				{...(onOpenAgent ? { onOpenAgent } : {})}
+				{...(onOpenBot ? { onOpenBot } : {})}
+			/>
 		</div>
 	);
 }

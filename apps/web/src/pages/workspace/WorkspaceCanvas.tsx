@@ -1,4 +1,4 @@
-import { type ReactNode, useContext, useMemo, useState } from "react";
+import { type MutableRefObject, type ReactNode, useContext, useMemo, useState } from "react";
 import { useShallow } from "zustand/react/shallow";
 import { CloudConversationCanvas } from "../../cloud/CloudConversationCanvas";
 import type { CloudConversationsController } from "../../cloud/useCloudConversations";
@@ -6,7 +6,7 @@ import { DesktopUpdateBanner } from "../../components/DesktopUpdateBanner";
 import { Icon } from "../../components/icons";
 import { Button, Callout, IconButton, Pressable } from "../../components/ui";
 import { PortalContainer } from "../../components/ui/portal";
-import type { DocumentMachines } from "../../documents/host";
+import type { DocumentAgents, DocumentKeys, DocumentMachines } from "../../documents/host";
 import { ApiContext } from "../../lib/api";
 import { usePhoneViewport } from "../../lib/phone";
 import type { IceServersResponse, LogicalProject, WorkspaceSummary } from "../../lib/types";
@@ -51,7 +51,7 @@ import { WorkspaceView } from "../../nodes/workspace/WorkspaceView";
 import { selectWorkspaceCanvas } from "./shellSelectors";
 import type { useAgentWorkspaceActions } from "./useAgentWorkspaceActions";
 import type { BotsWorkspaceController } from "./useBotsWorkspace";
-import { ChatroomsWorkbenchCanvas, type ChatroomsWorkspaceController } from "./useChatroomsWorkspace";
+import { type ChatroomsShellParts, ChatroomsWorkbenchCanvas, type ChatroomsWorkspaceController } from "./useChatroomsWorkspace";
 import { EMPTY_MODEL_PROVIDERS } from "./useNodeWorkspaceHooks";
 import type { useSurfaceModes } from "./useSurfaceModes";
 import type { useTerminalPaneActions } from "./useTerminalPaneActions";
@@ -69,9 +69,7 @@ export function renderWorkspaceSharedDomain({
 	domain: ShellDomain;
 	pikaSection: PikaArchiveSection;
 	fleet: Omit<FleetCanvasProps, "chatroomsPath">;
-	chatrooms?: {
-		ctrl: ChatroomsWorkspaceController;
-	};
+	chatrooms?: { ctrl: ChatroomsWorkspaceController } & ChatroomsShellParts;
 }): ReactNode | null {
 	if (domain === "pika") {
 		return (
@@ -90,7 +88,7 @@ export function renderWorkspaceSharedDomain({
 	if (domain === "chatrooms" && chatrooms) {
 		return (
 			<div className="flex min-h-0 flex-1 flex-col overflow-hidden bg-page text-ink" data-workspace-subview="chatrooms">
-				<ChatroomsWorkbenchCanvas ctrl={chatrooms.ctrl} />
+				<ChatroomsWorkbenchCanvas {...chatrooms} />
 			</div>
 		);
 	}
@@ -192,6 +190,11 @@ export interface WorkspaceMainCanvasProps {
 	onSelectSurfaceChip?: (chip: SurfaceContextChip) => void;
 	fileAgents?: FileAgents;
 	documentMachines?: DocumentMachines;
+	/** For a document beside a chatroom. */
+	documentAgents?: DocumentAgents;
+	documentKeysRef?: MutableRefObject<DocumentKeys>;
+	onOpenRoomAgent?: (sessionId: string) => void;
+	onOpenRoomBot?: (botId: string) => void;
 	appSidebarVisible?: boolean;
 	codeBranch?: string;
 	codeChangedCount?: number;
@@ -585,6 +588,11 @@ export function WorkspaceMainCanvas(props: WorkspaceMainCanvasProps) {
 		onOpenDocument,
 		cloudCtrl,
 		chatroomsCtrl,
+		documentAgents,
+		documentMachines,
+		documentKeysRef,
+		onOpenRoomAgent,
+		onOpenRoomBot,
 		surfaces,
 		terminalCtrl,
 		relayOn,
@@ -636,6 +644,15 @@ export function WorkspaceMainCanvas(props: WorkspaceMainCanvasProps) {
 		},
 		chatrooms: {
 			ctrl: chatroomsCtrl,
+			...(documentAgents && {
+				beside: {
+					agents: documentAgents,
+					...(documentMachines ? { machines: documentMachines } : {}),
+					...(documentKeysRef ? { keysRef: documentKeysRef } : {}),
+				},
+			}),
+			...(onOpenRoomAgent ? { onOpenAgent: onOpenRoomAgent } : {}),
+			...(onOpenRoomBot ? { onOpenBot: onOpenRoomBot } : {}),
 		},
 	});
 	if (sharedDomainCanvas) return sharedDomainCanvas;

@@ -1,15 +1,26 @@
 import { useQueryClient } from "@tanstack/react-query";
-import { type KeyboardEvent as ReactKeyboardEvent, type RefObject, useEffect, useMemo, useRef, useState } from "react";
+import {
+	type ClipboardEvent as ReactClipboardEvent,
+	type KeyboardEvent as ReactKeyboardEvent,
+	type RefObject,
+	useEffect,
+	useLayoutEffect,
+	useMemo,
+	useRef,
+	useState,
+} from "react";
 import { type CloudBotRecord, useApi } from "../../lib/api";
 import { isComposing } from "../../lib/composition";
-import { plural } from "../../lib/format";
+import { documentIds, standaloneDocument } from "../../lib/documentRefs";
 import { MAX_TEXT_BYTES, RELAY_EVENTS_KEY, RELAY_ROOMS_KEY, relayRoomKey, utf8Length } from "../../lib/relay";
 import { sendRelayIdempotent } from "../../lib/relaySend";
 import type { RelayRoom } from "../../lib/types";
-import type { ThreadDraftMeta } from "../../nodes/message-drafts";
-import { buildMentionCandidates, detectActiveMention, formatError, isBotTarget, names } from "./helpers";
+import { buildMentionCandidates, detectActiveMention, formatError, names, suppressedBotReasonLabel } from "./helpers";
 import type { BotRoutingFeedback, DmThread, MentionCandidate, ReplyDraft, SendFeedback, ThreadSelection } from "./types";
-import { useThreadDraft } from "./useThreadDraft";
+import { draftMessage, refusedLine, toggleMention, useThreadDraft } from "./useThreadDraft";
+import { forecastWake, type WakeForecast } from "./wakeForecast";
+
+const NO_DOCUMENTS: readonly string[] = [];
 
 export interface ComposerController {
 	inputRef: RefObject<HTMLTextAreaElement | null>;
@@ -37,6 +48,16 @@ export interface ComposerController {
 	onKeyDown: (e: ReactKeyboardEvent<HTMLTextAreaElement>) => void;
 	onSend: () => Promise<void>;
 	focusInput: () => void;
+	/** Rooms only: who the draft will reach. `null` while it is empty. */
+	forecast?: WakeForecast | null;
+	/** Ids of the attached documents. They join the text on Send. */
+	documents?: readonly string[];
+	/** Absent when documents are off. */
+	attachDocument?: (id: string) => void;
+	detachDocument?: (id: string) => void;
+	onPaste?: (e: ReactClipboardEvent<HTMLTextAreaElement>) => void;
+	/** The agents that will get a draft with documents, attached or in its text. */
+	documentReaders?: readonly string[];
 }
 
 export function useComposer({
@@ -46,9 +67,9 @@ export function useComposer({
 	activeRoom,
 	activeDm,
 	bots = [],
+	documentsServer,
 	replyTo,
 	onClearReply,
-	onReplySent,
 	onRestoreReply,
 	onWrite,
 	onMessageSent,
@@ -59,11 +80,11 @@ export function useComposer({
 	activeRoom?: RelayRoom;
 	activeDm?: DmThread;
 	bots?: readonly CloudBotRecord[];
+	/** The address of the server whose documents can be attached; absent when documents are off. */
+	documentsServer?: string;
 	replyTo: ReplyDraft | null;
 	onClearReply: () => void;
-	/** Its message is posted. The owner can have chosen another one meanwhile. */
-	onReplySent: (sent: ReplyDraft | null) => void;
-	/** Restores a persisted reply target when returning to a thread or after a failed send. */
+	/** The reply target of the draft that is shown now. */
 	onRestoreReply?: (reply: ReplyDraft | null) => void;
 	onWrite: () => void;
 	onMessageSent: () => void;
@@ -72,67 +93,47 @@ export function useComposer({
 	const queryClient = useQueryClient();
 	const inputRef = useRef<HTMLTextAreaElement>(null);
 
-	const { text, meta, setMeta, setText, composingRef, send, fieldProps } = useThreadDraft(resolvedKey, inputRef);
+	const { text, meta, changeMeta, waiting, setText, composingRef, send, fieldProps } = useThreadDraft(resolvedKey, inputRef);
 	const [cursorPos, setCursorPos] = useState(0);
 	const [dismissedMentionAt, setDismissedMentionAt] = useState<number | null>(null);
 	const [activeMentionIndex, setActiveMentionIndex] = useState(0);
-	const [urgent, setUrgent] = useState(() => Boolean(meta?.urgent));
-	const [selectedMentions, setSelectedMentions] = useState<ReadonlySet<string>>(() => new Set(meta?.mentions ?? []));
+	const urgent = Boolean(meta?.urgent);
+	const selectedMentions = useMemo<ReadonlySet<string>>(() => new Set(meta?.mentions), [meta?.mentions]);
+	const documents = meta?.documents ?? NO_DOCUMENTS;
 	const [sending, setSending] = useState(false);
-	const [sendFeedback, setSendFeedback] = useState<SendFeedback | null>(null);
+	const [feedback, setSendFeedback] = useState<(SendFeedback & { refused?: string }) | null>(null);
+	const sendFeedback: SendFeedback | null = feedback && {
+		tone: feedback.tone,
+		message: refusedLine(feedback.message, Boolean(feedback.refused && waiting?.has(feedback.refused))),
+	};
 	const [botRoutingFeedback, setBotRoutingFeedback] = useState<BotRoutingFeedback | null>(null);
 
 	const [prevThreadKey, setPrevThreadKey] = useState(resolvedKey);
 	if (prevThreadKey !== resolvedKey) {
 		setPrevThreadKey(resolvedKey);
-		setSelectedMentions(new Set(meta?.mentions ?? []));
 		setSendFeedback(null);
 		setBotRoutingFeedback(null);
 		setDismissedMentionAt(null);
 		setCursorPos(0);
-		setUrgent(Boolean(meta?.urgent));
 	}
 
-	const buildMeta = (
-		next: { mentions?: ReadonlySet<string>; urgent?: boolean; reply?: ReplyDraft | null } = {},
-	): ThreadDraftMeta | undefined => {
-		const m = [...(next.mentions ?? selectedMentions)];
-		const u = next.urgent ?? urgent;
-		const r = next.reply !== undefined ? next.reply : replyTo;
-		if (m.length === 0 && !u && !r) return undefined;
-		return {
-			...(m.length > 0 ? { mentions: m } : {}),
-			...(u ? { urgent: true } : {}),
-			...(r ? { replyTo: { id: r.id, text: r.preview, sender: r.sender } } : {}),
-		};
-	};
-
-	// Keep mentions, urgency ("Notify"), and reply target synced when switching threads, reloading, or after a failed send.
-	const lastMetaSigRef = useRef<string>("");
-	useEffect(() => {
-		const sig = `${resolvedKey}\0${JSON.stringify(meta ?? null)}`;
-		if (lastMetaSigRef.current === sig) return;
-		lastMetaSigRef.current = sig;
-		if (!meta) return;
-		if (meta.urgent !== undefined) setUrgent(Boolean(meta.urgent));
-		if (meta.mentions && meta.mentions.length > 0) setSelectedMentions(new Set(meta.mentions));
-		if (meta.replyTo && onRestoreReply) {
-			onRestoreReply({
-				id: meta.replyTo.id,
-				sender: meta.replyTo.sender ?? "",
-				preview: meta.replyTo.text ?? "",
-			});
+	// The reply target belongs to the draft, and the banner of the messenger shows it. The owner chooses it there.
+	const replyRef = useRef<{ thread: string; kept?: string; chosen?: string }>({ thread: resolvedKey });
+	useLayoutEffect(() => {
+		const before = replyRef.current;
+		const kept = meta?.replyTo;
+		replyRef.current = { thread: resolvedKey, kept: kept?.id, chosen: replyTo?.id };
+		if (kept?.id === replyTo?.id) return;
+		if (before.thread === resolvedKey && before.kept === kept?.id && before.chosen !== replyTo?.id) {
+			changeMeta((now) => ({
+				...now,
+				replyTo: replyTo ? { id: replyTo.id, text: replyTo.preview, sender: replyTo.sender } : undefined,
+			}));
+			return;
 		}
-	}, [meta, onRestoreReply, resolvedKey]);
-
-	// Persist replyTo changes into the thread's outbox entry metadata.
-	const prevReplyIdRef = useRef<string | undefined>(replyTo?.id);
-	useEffect(() => {
-		if (prevReplyIdRef.current === replyTo?.id) return;
-		prevReplyIdRef.current = replyTo?.id;
-		setMeta(buildMeta({ reply: replyTo }));
-		// eslint-disable-next-line react-hooks/exhaustive-deps
-	}, [replyTo]);
+		onClearReply();
+		if (kept) onRestoreReply?.({ id: kept.id, sender: kept.sender ?? "", preview: kept.text ?? "" });
+	}, [changeMeta, meta, onClearReply, onRestoreReply, replyTo, resolvedKey]);
 
 	// Inline @mention detection at the cursor inside rooms
 	const activeMentionMatch = useMemo(() => {
@@ -167,22 +168,6 @@ export function useComposer({
 		});
 	};
 
-	const toggleMention = (token: string) => {
-		const next = new Set(selectedMentions);
-		if (token === "all") {
-			if (next.has("all")) next.delete("all");
-			else {
-				next.clear();
-				next.add("all");
-			}
-		} else {
-			next.delete("all");
-			if (!next.delete(token)) next.add(token);
-		}
-		setSelectedMentions(next);
-		setMeta(buildMeta({ mentions: next }));
-	};
-
 	const appendMentionToken = (token: string) => {
 		if (composingRef.current) return;
 		const clean = token.trim().replace(/^@/, "");
@@ -201,9 +186,25 @@ export function useComposer({
 		});
 	};
 
-	const bytes = utf8Length(text);
+	const attachDocument = (id: string) => {
+		if (documents.includes(id)) return;
+		onWrite();
+		changeMeta((now) => ({ ...now, documents: [...new Set([...(now?.documents ?? []), id])] }));
+	};
+
+	const message = draftMessage(text, meta);
+	const bytes = utf8Length(message.text);
 	const tooLong = bytes > MAX_TEXT_BYTES;
-	const canSend = Boolean(resolvedSelection && (activeRoom || activeDm)) && text.trim() !== "" && !tooLong && !sending;
+	const empty = message.text.trim() === "";
+	const canSend = Boolean(resolvedSelection && (activeRoom || activeDm)) && !empty && !tooLong && !sending;
+
+	const forecast = useMemo(
+		() => (activeRoom && (!empty || selectedMentions.size > 0) ? forecastWake(text, selectedMentions, activeRoom, bots) : null),
+		[activeRoom, empty, text, selectedMentions, bots],
+	);
+	const hasDocuments = documents.length > 0 || (documentsServer !== undefined && documentIds(text, documentsServer).length > 0);
+	const receivers = activeRoom ? forecast?.notifies.map((member) => member.sessionId) : activeDm && [activeDm.sessionId];
+	const documentReaders = (hasDocuments && receivers) || NO_DOCUMENTS;
 
 	const handleSend = async () => {
 		if (!canSend || !resolvedSelection || composingRef.current) return;
@@ -211,76 +212,47 @@ export function useComposer({
 		setSending(true);
 		setSendFeedback(null);
 		setBotRoutingFeedback(null);
-		const sendMeta = buildMeta();
-		const message = send(sendMeta);
+		const entry = send();
 		setCursorPos(0);
 		try {
 			if (resolvedSelection.kind === "dm") {
 				const sent = await sendRelayIdempotent(
 					api,
-					{
-						to: resolvedSelection.sessionId,
-						text,
-						urgent,
-						...(replyTo ? { replyTo: replyTo.id } : {}),
-					},
-					{ ...(message ? { id: message.id, sentAt: message.sentAt } : {}) },
+					{ to: resolvedSelection.sessionId, ...message },
+					{ ...(entry ? { id: entry.id, sentAt: entry.sentAt } : {}) },
 				);
-				message?.taken();
+				entry?.taken();
 				if (resolvedKeyRef.current === targetKey) {
 					onMessageSent();
-					setUrgent(false);
-					onReplySent(replyTo);
-					setSendFeedback({
-						tone: sent.status === "delivered" ? "ok" : "queued",
-						message: sent.status === "delivered" ? "Delivered" : "Queued: delivered when the session takes it, or dropped after 5 minutes",
-					});
+					if (sent.status !== "delivered") {
+						setSendFeedback({ tone: "queued", message: "Queued: delivered when the session takes it, or dropped after 5 minutes" });
+					}
 				}
 				await queryClient.invalidateQueries({ queryKey: RELAY_EVENTS_KEY });
 			} else {
-				const mentions = [...selectedMentions];
 				const sent = await sendRelayIdempotent(
 					api,
-					{
-						room: resolvedSelection.room,
-						text,
-						...(mentions.length > 0 ? { mentions } : {}),
-						urgent,
-						...(replyTo ? { replyTo: replyTo.id } : {}),
-					},
-					{ ...(message ? { id: message.id, sentAt: message.sentAt } : {}) },
+					{ room: resolvedSelection.room, ...message },
+					{ ...(entry ? { id: entry.id, sentAt: entry.sentAt } : {}) },
 				);
-				message?.taken();
+				entry?.taken();
 				if (resolvedKeyRef.current === targetKey) {
 					onMessageSent();
-					setUrgent(false);
-					onReplySent(replyTo);
-					setSelectedMentions((current) => (current === selectedMentions ? new Set() : current));
-					const wokenBots = sent.wokenBots ?? [];
-					const suppressedBots = sent.suppressedBots ?? [];
-					const notifiedAgents = (sent.notified ?? []).filter((target) => !isBotTarget(target)).length;
-					const hasBotRouting = wokenBots.length > 0 || suppressedBots.length > 0;
-					setBotRoutingFeedback(hasBotRouting ? { wokenBots, suppressedBots } : null);
+					const suppressed = sent.suppressedBots ?? [];
+					const notWoken = suppressed.map(({ botId, slug, reason }) => ({
+						name: bots.find((bot) => (bot.botId ?? bot.id) === botId)?.name?.trim() || `@${slug.replace(/^@/, "")}`,
+						why: suppressedBotReasonLabel(reason),
+					}));
+					setBotRoutingFeedback(notWoken.length > 0 ? { notWoken } : null);
 					const ambiguous = sent.ambiguous ?? [];
 					// The server lists an ambiguous token among the unmatched too, for older clients.
 					const unmatched = (sent.unmatched ?? []).filter((token) => !ambiguous.some((item) => item.token === token));
-					const summaryLead = hasBotRouting
-						? (() => {
-								const parts: string[] = [];
-								if (notifiedAgents > 0) parts.push(`notified ${plural(notifiedAgents, "agent")}`);
-								if (wokenBots.length > 0) parts.push(`woke ${plural(wokenBots.length, "bot")}`);
-								return parts.length > 0 ? `Posted and ${parts.join(", ")}` : "Posted to the room's history";
-							})()
-						: notifiedAgents > 0
-							? `Posted and notified ${plural(notifiedAgents, "agent")}`
-							: "Posted to the room's history";
-					setSendFeedback({
-						tone: "ok",
-						message:
-							summaryLead +
-							(unmatched.length > 0 ? `. Not members: ${unmatched.map((token) => `@${token.replace(/^@/, "")}`).join(", ")}` : "") +
-							ambiguous.map((item) => `. @${item.token.replace(/^@/, "")} could be ${names(item.members)}`).join(""),
-					});
+					const at = (token: string) => `@${token.replace(/^@/, "")}`;
+					const reachedNobody = [
+						...(unmatched.length > 0 ? [`Not members: ${unmatched.map(at).join(", ")}`] : []),
+						...ambiguous.map((item) => `${at(item.token)} could be ${names(item.members)}`),
+					];
+					setSendFeedback(reachedNobody.length > 0 ? { tone: "ok", message: reachedNobody.join(". ") } : null);
 				}
 				await Promise.all([
 					queryClient.invalidateQueries({ queryKey: RELAY_ROOMS_KEY }),
@@ -289,11 +261,12 @@ export function useComposer({
 				]);
 			}
 		} catch (cause) {
-			message?.failed();
+			entry?.failed();
 			if (resolvedKeyRef.current === targetKey) {
 				setSendFeedback({
 					tone: "error",
 					message: formatError(cause),
+					refused: entry?.id,
 				});
 			}
 		} finally {
@@ -361,16 +334,27 @@ export function useComposer({
 		},
 		onCursorChange: setCursorPos,
 		onToggleUrgent: () => {
-			const next = !urgent;
-			setUrgent(next);
-			setMeta(buildMeta({ urgent: next }));
+			changeMeta((now) => ({ ...now, urgent: !now?.urgent }));
 		},
-		onToggleMention: toggleMention,
+		onToggleMention: (token) => changeMeta((now) => toggleMention(now, token)),
 		onInsertMention: insertMentionCandidate,
 		appendMentionToken,
 		dismissBotRoutingFeedback: () => setBotRoutingFeedback(null),
 		onKeyDown: onComposerKeyDown,
 		onSend: handleSend,
 		focusInput: () => inputRef.current?.focus(),
+		forecast,
+		documents,
+		detachDocument: (id) => changeMeta((now) => ({ ...now, documents: now?.documents?.filter((other) => other !== id) })),
+		documentReaders,
+		...(documentsServer !== undefined && {
+			attachDocument,
+			onPaste: (e: ReactClipboardEvent<HTMLTextAreaElement>) => {
+				const id = standaloneDocument(e.clipboardData.getData("text/plain"), documentsServer);
+				if (!id || composingRef.current) return;
+				e.preventDefault();
+				attachDocument(id);
+			},
+		}),
 	};
 }

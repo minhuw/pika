@@ -324,6 +324,14 @@ describe("FilePanel Explorer virtualization", () => {
 });
 
 describe("MessageList virtualization", () => {
+	it("goes to the end of a stream that fitted by its estimate and is taller once its rows are measured", async () => {
+		restoreLayout = mockLayout({ viewport: 800, rowHeight: 100 });
+		const { container } = render(<MessageListHarness messages={Array.from({ length: 3 }, (_, i) => makeChatMessage(i))} />);
+		const stream = container.querySelector<HTMLElement>("[data-imessage-stream]")!;
+		await waitFor(() => expect(stream.scrollHeight).toBe(900));
+		expect(stream.scrollTop).toBe(100);
+	});
+
 	it("windows 600 messages to a bounded DOM slice under mockLayout, preserves scroll state, and supports reply jump to unmounted messages", async () => {
 		restoreLayout = mockLayout({ viewport: 800, rowHeight: 100 });
 		const messages: ChatMessage[] = Array.from({ length: 600 }, (_, i) => makeChatMessage(i, i === 599 ? { replyTo: "m-5" } : {}));

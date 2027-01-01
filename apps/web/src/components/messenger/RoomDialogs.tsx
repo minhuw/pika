@@ -1,6 +1,6 @@
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { type UseQueryResult, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Search } from "lucide-react";
-import { useEffect, useId, useMemo, useRef, useState } from "react";
+import { type ReactNode, type Ref, useEffect, useId, useMemo, useRef, useState } from "react";
 import { useApi } from "../../lib/api";
 import { deviceLabel } from "../../lib/devices";
 import { RELAY_ROOMS_KEY, relayName, relayRoomKey, relayTitle, sessionLabel } from "../../lib/relay";
@@ -26,6 +26,205 @@ import { formatError, projectDisplayName, ROOM_NAME_RE, STATE_WORD } from "./hel
 import { SessionName, StateDot } from "./primitives";
 import type { PeerState } from "./types";
 
+interface AgentChoice {
+	id: string;
+	label: string;
+	title?: string;
+	named: boolean;
+	project: string;
+	device: string;
+	state: PeerState;
+}
+
+/** Agents that can be chosen, the online ones first, then the recent ones; `taken` are those already there. */
+function useAgentChoices(sessions: readonly OnlineSession[], filter: string, taken?: ReadonlySet<string>) {
+	const api = useApi();
+	const { signingOut } = useSigningOut();
+	const recentQuery = useQuery({
+		queryKey: ["sessions", "relay-picker"],
+		queryFn: () => api.sessions({}, undefined, 30),
+		enabled: !signingOut,
+	});
+	const recent = recentQuery.data?.items;
+
+	const candidates = useMemo(() => {
+		const list: AgentChoice[] = [];
+		const seen = new Set<string>(taken);
+		for (const s of sessions) {
+			if (seen.has(s.id)) continue;
+			seen.add(s.id);
+			list.push({
+				id: s.id,
+				label: relayName(s),
+				title: relayTitle(s),
+				named: Boolean(s.handle || s.name || s.title),
+				project: s.project || "—",
+				device: deviceLabel(s),
+				state: s.state,
+			});
+		}
+		for (const rec of recent ?? []) {
+			if (seen.has(rec.id)) continue;
+			seen.add(rec.id);
+			list.push({
+				id: rec.id,
+				label: sessionLabel(rec),
+				named: Boolean(rec.title),
+				project: rec.project || "—",
+				device: deviceLabel(rec),
+				state: "offline",
+			});
+		}
+		const q = filter.trim().toLowerCase();
+		if (!q) return list;
+		return list.filter((item) =>
+			[item.label, item.title, item.id, item.project, item.device].some((value) => value?.toLowerCase().includes(q)),
+		);
+	}, [sessions, recent, filter, taken]);
+
+	return { recentQuery, candidates };
+}
+
+function RecentError({ query }: { query: UseQueryResult<unknown> }) {
+	if (!query.isError) return null;
+	return (
+		<div
+			role="alert"
+			data-imessage-recent-sessions-error=""
+			className="mt-1.5 flex items-center justify-between gap-2 rounded-sm bg-red-soft px-2.5 py-1.5 text-meta text-red"
+		>
+			<span className="min-w-0 flex-1">Couldn’t load recent agents: {formatError(query.error)}</span>
+			<Button
+				type="button"
+				variant="ghost"
+				size="xs"
+				onClick={() => void query.refetch()}
+				className="font-medium underline hover:no-underline"
+			>
+				Retry
+			</Button>
+		</div>
+	);
+}
+
+/**
+ * One search over the online and the recent agents. A session ID that none of them has can be pasted into it: what
+ * matches nothing and has no space is offered as one.
+ */
+function AgentPicker({
+	inputRef,
+	sessions,
+	taken,
+	takenText,
+	searchLabel,
+	disabled = false,
+	onPick,
+	pickAttr,
+	children,
+}: {
+	inputRef: Ref<HTMLInputElement>;
+	sessions: readonly OnlineSession[];
+	taken?: ReadonlySet<string>;
+	/** What to say about the ID of one that is there already. */
+	takenText?: string;
+	searchLabel: string;
+	disabled?: boolean;
+	onPick: (sessionId: string) => void;
+	pickAttr: `data-${string}`;
+	children?: ReactNode;
+}) {
+	const [filter, setFilter] = useState("");
+	const { recentQuery, candidates } = useAgentChoices(sessions, filter, taken);
+	const typed = filter.trim();
+	const isTaken = taken?.has(typed) ?? false;
+	const pastedId = candidates.length === 0 && !isTaken && /^\S+$/.test(typed) ? typed : undefined;
+	const online = candidates.filter((c) => c.state !== "offline");
+	const recent = candidates.filter((c) => c.state === "offline");
+
+	const renderRow = (c: AgentChoice) => {
+		const meta = [c.project !== "—" ? c.project : "", c.device].filter(Boolean).join(" · ");
+		return (
+			<li key={c.id}>
+				<Pressable
+					variant="row"
+					disabled={disabled}
+					onClick={() => onPick(c.id)}
+					{...{ [pickAttr]: c.id }}
+					className="flex gap-2 rounded-sm px-2 py-1.5 hover:bg-hover max-sm:min-h-11"
+				>
+					<StateDot state={c.state} />
+					<span className="min-w-0 flex-1">
+						<span className={cn("block truncate text-ui font-medium text-ink", !c.named && "mono")}>
+							<SessionName label={c.label} title={c.title} />
+						</span>
+						{meta && <span className="block truncate text-meta text-subtle">{meta}</span>}
+					</span>
+					{c.state !== "offline" && <span className="shrink-0 text-meta text-subtle">{STATE_WORD[c.state]}</span>}
+				</Pressable>
+			</li>
+		);
+	};
+
+	const renderGroup = (title: string, items: readonly AgentChoice[]) =>
+		items.length > 0 && (
+			<section aria-label={title}>
+				<h3 className="px-2 py-1 text-meta font-medium text-subtle">{title}</h3>
+				<ul className="space-y-0.5">{items.map(renderRow)}</ul>
+			</section>
+		);
+
+	return (
+		<form
+			className="mt-3"
+			onSubmit={(event) => {
+				event.preventDefault();
+				const only = pastedId ?? (typed && candidates.length === 1 ? candidates[0]?.id : undefined);
+				if (only && !disabled) onPick(only);
+			}}
+		>
+			<div className="relative flex items-center">
+				<Search {...uiIcon(14)} className="pointer-events-none absolute left-2.5 text-subtle" />
+				<Input
+					ref={inputRef}
+					type="search"
+					value={filter}
+					spellCheck={false}
+					onChange={(e) => setFilter(e.target.value)}
+					placeholder="Search agents or paste a session ID"
+					aria-label={searchLabel}
+					className="pl-7"
+				/>
+			</div>
+			<RecentError query={recentQuery} />
+			{children}
+			<div className="mt-2 max-h-72 space-y-2 overflow-y-auto">
+				{renderGroup("Online", online)}
+				{renderGroup("Recent", recent)}
+				{pastedId ? (
+					<Pressable
+						variant="row"
+						disabled={disabled}
+						onClick={() => onPick(pastedId)}
+						{...{ [pickAttr]: pastedId }}
+						data-imessage-pasted-session=""
+						className="flex h-7 gap-1.5 rounded-sm px-2 text-ui text-ink hover:bg-hover max-sm:h-11"
+					>
+						<span className="shrink-0">Use session ID</span>
+						<span className="mono min-w-0 truncate text-muted">{pastedId}</span>
+					</Pressable>
+				) : (
+					candidates.length === 0 &&
+					!recentQuery.isPending && (
+						<p className="px-2 py-1.5 text-meta text-subtle">
+							{isTaken ? takenText : typed ? `No agents match “${typed}”.` : "No online or recent agents."}
+						</p>
+					)
+				)}
+			</div>
+		</form>
+	);
+}
+
 export function NewRoomDialog({
 	initialName,
 	sessions,
@@ -41,7 +240,6 @@ export function NewRoomDialog({
 }) {
 	const api = useApi();
 	const queryClient = useQueryClient();
-	const { signingOut } = useSigningOut();
 	const roomNameId = useId();
 	const roomTopicId = useId();
 	const roomProjectId = useId();
@@ -63,45 +261,11 @@ export function NewRoomDialog({
 		return map;
 	}, [projects]);
 
-	const recentQuery = useQuery({
-		queryKey: ["sessions", "relay-picker"],
-		queryFn: () => api.sessions({}, undefined, 30),
-		enabled: !signingOut,
-	});
+	const { recentQuery, candidates } = useAgentChoices(sessions, filter);
 
 	useEffect(() => {
 		nameRef.current?.focus();
 	}, []);
-
-	const candidates = useMemo(() => {
-		const list: { id: string; label: string; title?: string; named: boolean; project: string; state: PeerState }[] = [];
-		const seen = new Set<string>();
-		for (const s of sessions) {
-			seen.add(s.id);
-			list.push({
-				id: s.id,
-				label: relayName(s),
-				title: relayTitle(s),
-				named: Boolean(s.handle || s.name || s.title),
-				project: s.project || "—",
-				state: s.state,
-			});
-		}
-		for (const rec of recentQuery.data?.items ?? []) {
-			if (seen.has(rec.id)) continue;
-			seen.add(rec.id);
-			list.push({ id: rec.id, label: sessionLabel(rec), named: Boolean(rec.title), project: rec.project || "—", state: "offline" });
-		}
-		const q = filter.trim().toLowerCase();
-		if (!q) return list;
-		return list.filter(
-			(item) =>
-				item.label.toLowerCase().includes(q) ||
-				(item.title?.toLowerCase().includes(q) ?? false) ||
-				item.id.toLowerCase().includes(q) ||
-				item.project.toLowerCase().includes(q),
-		);
-	}, [sessions, recentQuery.data, filter]);
 
 	const handleSubmit = async () => {
 		if (saving) return;
@@ -136,7 +300,7 @@ export function NewRoomDialog({
 			<DialogContent initialFocus={nameRef} className="max-w-[460px]" data-dialog="new-room">
 				<DialogTitle>New room</DialogTitle>
 				<DialogDescription className="mt-1">
-					Coordinate sessions across repositories. Agents can also join with <code className="code-chip">/relay join</code>.
+					Agents can also join with <code className="code-chip">/relay join</code>.
 				</DialogDescription>
 				<form
 					data-imessage-room-form=""
@@ -205,32 +369,16 @@ export function NewRoomDialog({
 									type="search"
 									value={filter}
 									onChange={(e) => setFilter(e.target.value)}
-									placeholder="Filter sessions"
-									aria-label="Filter sessions for room"
+									placeholder="Filter agents"
+									aria-label="Filter agents for room"
 									className="pl-7 text-meta"
 								/>
 							</div>
 						)}
-						{recentQuery.isError && (
-							<div
-								role="alert"
-								className="mt-1.5 flex items-center justify-between gap-2 rounded-sm bg-red-soft px-2.5 py-1.5 text-meta text-red"
-							>
-								<span className="min-w-0 flex-1">Couldn’t load recent sessions: {formatError(recentQuery.error)}</span>
-								<Button
-									type="button"
-									variant="ghost"
-									size="xs"
-									onClick={() => void recentQuery.refetch()}
-									className="font-medium underline hover:no-underline"
-								>
-									Retry
-								</Button>
-							</div>
-						)}
+						<RecentError query={recentQuery} />
 						{candidates.length === 0 ? (
 							<p className="mt-2 text-meta text-subtle">
-								{filter.trim() ? `No sessions matching “${filter.trim()}”.` : "No online or recent sessions available yet."}
+								{filter.trim() ? `No agents match “${filter.trim()}”.` : "No online or recent agents yet."}
 							</p>
 						) : (
 							<ul className="mt-2 max-h-44 space-y-0.5 overflow-y-auto rounded-sm border border-line bg-soft/45 p-1">
@@ -280,7 +428,7 @@ export function NewRoomDialog({
 	);
 }
 
-export function MessageSessionDialog({
+export function MessageAgentDialog({
 	sessions,
 	onCancel,
 	onSelectSession,
@@ -289,156 +437,75 @@ export function MessageSessionDialog({
 	onCancel: () => void;
 	onSelectSession: (sessionId: string) => void;
 }) {
-	const api = useApi();
-	const { signingOut } = useSigningOut();
-	const filterRef = useRef<HTMLInputElement>(null);
-	const [filter, setFilter] = useState("");
-	const [customSessionId, setCustomSessionId] = useState("");
+	const searchRef = useRef<HTMLInputElement>(null);
+	return (
+		<Dialog open onOpenChange={(open) => !open && onCancel()}>
+			<DialogContent initialFocus={searchRef} className="max-w-[460px]" data-imessage-dm-dialog="">
+				<DialogTitle>Message an agent</DialogTitle>
+				<AgentPicker
+					inputRef={searchRef}
+					sessions={sessions}
+					searchLabel="Agent to message"
+					onPick={onSelectSession}
+					pickAttr="data-imessage-pick-session"
+				/>
+			</DialogContent>
+		</Dialog>
+	);
+}
 
-	const recentQuery = useQuery({
-		queryKey: ["sessions", "relay-picker"],
-		queryFn: () => api.sessions({}, undefined, 30),
-		enabled: !signingOut,
-	});
+export function AddAgentDialog({
+	room,
+	onlineSessions,
+	memberBusyId,
+	onAdd,
+	onCancel,
+}: {
+	room: RelayRoom;
+	onlineSessions: readonly OnlineSession[];
+	memberBusyId: string | null;
+	onAdd: (sessionId: string) => Promise<void>;
+	/** Also called once an agent was added. */
+	onCancel: () => void;
+}) {
+	const searchRef = useRef<HTMLInputElement>(null);
+	const [adding, setAdding] = useState(false);
+	const [error, setError] = useState<string | null>(null);
+	const memberIds = useMemo(() => new Set(room.members.map((m) => m.sessionId)), [room.members]);
 
-	const candidates = useMemo(() => {
-		const list: { id: string; label: string; title?: string; named: boolean; project: string; device: string; state: PeerState }[] = [];
-		const seen = new Set<string>();
-		for (const s of sessions) {
-			seen.add(s.id);
-			list.push({
-				id: s.id,
-				label: relayName(s),
-				title: relayTitle(s),
-				named: Boolean(s.handle || s.name || s.title),
-				project: s.project || "—",
-				device: deviceLabel(s),
-				state: s.state,
-			});
+	const add = async (sessionId: string) => {
+		setAdding(true);
+		setError(null);
+		try {
+			await onAdd(sessionId);
+			onCancel();
+		} catch (cause) {
+			setError(formatError(cause));
+		} finally {
+			setAdding(false);
 		}
-		for (const rec of recentQuery.data?.items ?? []) {
-			if (seen.has(rec.id)) continue;
-			seen.add(rec.id);
-			list.push({
-				id: rec.id,
-				label: sessionLabel(rec),
-				named: Boolean(rec.title),
-				project: rec.project || "—",
-				device: deviceLabel(rec),
-				state: "offline",
-			});
-		}
-		const q = filter.trim().toLowerCase();
-		if (!q) return list;
-		return list.filter(
-			(item) =>
-				item.label.toLowerCase().includes(q) ||
-				(item.title?.toLowerCase().includes(q) ?? false) ||
-				item.id.toLowerCase().includes(q) ||
-				item.project.toLowerCase().includes(q) ||
-				item.device.toLowerCase().includes(q),
-		);
-	}, [sessions, recentQuery.data, filter]);
-
-	const onlineCandidates = useMemo(() => candidates.filter((c) => c.state !== "offline"), [candidates]);
-	const offlineCandidates = useMemo(() => candidates.filter((c) => c.state === "offline"), [candidates]);
-
-	const renderRow = (c: (typeof candidates)[number]) => {
-		const meta = [c.project !== "—" ? c.project : "", c.device].filter(Boolean).join(" · ");
-		return (
-			<li key={c.id}>
-				<Pressable
-					variant="row"
-					onClick={() => onSelectSession(c.id)}
-					data-imessage-pick-session={c.id}
-					className="gap-2 rounded-sm px-2 py-1.5 hover:bg-hover max-sm:min-h-11"
-				>
-					<StateDot state={c.state} />
-					<span className="min-w-0 flex-1">
-						<span className={cn("block truncate text-ui font-medium text-ink", !c.named && "mono")}>
-							<SessionName label={c.label} title={c.title} />
-						</span>
-						{meta && (
-							<span className="block truncate text-meta text-subtle">
-								<span className="sr-only">{STATE_WORD[c.state]} · </span>
-								{meta}
-							</span>
-						)}
-					</span>
-					<span className="shrink-0 text-meta text-subtle">{STATE_WORD[c.state]}</span>
-				</Pressable>
-			</li>
-		);
 	};
 
 	return (
-		<Dialog open onOpenChange={(open) => !open && onCancel()}>
-			<DialogContent initialFocus={filterRef} className="max-w-[460px]" data-imessage-dm-dialog="">
-				<DialogTitle>Message session</DialogTitle>
-				<DialogDescription className="mt-1">
-					Send a direct relay message to an online or CLI session. Coordinate Cloud Bots via <code className="code-chip">@slug</code> in a{" "}
-					<code className="code-chip">#room</code> instead.
-				</DialogDescription>
-
-				<div className="mt-4 space-y-3">
-					<div className="relative flex items-center">
-						<Search {...uiIcon(14)} className="pointer-events-none absolute left-2.5 text-subtle" />
-						<Input
-							ref={filterRef}
-							type="search"
-							value={filter}
-							onChange={(e) => setFilter(e.target.value)}
-							placeholder="Filter online or recent sessions…"
-							aria-label="Filter sessions to message"
-							className="pl-7"
-						/>
-					</div>
-
-					<div className="max-h-60 space-y-2 overflow-y-auto rounded-sm border border-line bg-soft/45 p-1.5">
-						{candidates.length === 0 ? (
-							<p className="px-2 py-4 text-center text-meta text-subtle">
-								{filter.trim() ? `No sessions matching “${filter.trim()}”.` : "No online or recent sessions yet."}
-							</p>
-						) : (
-							<>
-								{onlineCandidates.length > 0 && (
-									<div>
-										<div className="px-2 py-1 text-meta font-medium text-subtle">Online</div>
-										<ul className="space-y-0.5">{onlineCandidates.map(renderRow)}</ul>
-									</div>
-								)}
-								{offlineCandidates.length > 0 && (
-									<div>
-										<div className="px-2 py-1 text-meta font-medium text-subtle">Recent</div>
-										<ul className="space-y-0.5">{offlineCandidates.map(renderRow)}</ul>
-									</div>
-								)}
-							</>
-						)}
-					</div>
-
-					<form
-						className="flex items-center gap-1.5 border-t border-line pt-3"
-						onSubmit={(event) => {
-							event.preventDefault();
-							const clean = customSessionId.trim();
-							if (clean) onSelectSession(clean);
-						}}
-					>
-						<Input
-							type="text"
-							mono
-							value={customSessionId}
-							onChange={(e) => setCustomSessionId(e.target.value)}
-							placeholder="Or paste a session ID…"
-							aria-label="Session ID to message"
-							className="flex-1 text-meta placeholder:font-sans"
-						/>
-						<Button type="submit" variant="outline" disabled={!customSessionId.trim()}>
-							Open
-						</Button>
-					</form>
-				</div>
+		<Dialog open onOpenChange={(open) => !open && !adding && onCancel()}>
+			<DialogContent initialFocus={searchRef} className="max-w-[460px]" data-imessage-add-members="">
+				<DialogTitle>Add agent to #{room.name}</DialogTitle>
+				<AgentPicker
+					inputRef={searchRef}
+					sessions={onlineSessions}
+					taken={memberIds}
+					takenText="This agent is in the room already."
+					searchLabel="Agent to add"
+					disabled={adding || memberBusyId !== null}
+					onPick={(sessionId) => void add(sessionId)}
+					pickAttr="data-imessage-toggle-member"
+				>
+					{error && (
+						<p role="alert" data-imessage-add-error="" className="mt-2 text-meta text-red">
+							{error}
+						</p>
+					)}
+				</AgentPicker>
 			</DialogContent>
 		</Dialog>
 	);
