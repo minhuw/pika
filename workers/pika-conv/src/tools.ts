@@ -1323,8 +1323,10 @@ export function createRecallSearchTool(host: CloudToolHost): ToolRegistration<an
 				query, scope, sort, limit,
 				...(project ? { project } : {}),
 			};
+			// The approval counts what it does not show, so it gets no defaults that the model never asked for.
+			const asked = Object.fromEntries(Object.entries(normalized).filter(([name]) => args[name] !== undefined || name === "project"));
 			const gate = await resolveBotConcreteToolPolicy({
-				host, toolName: "recall_search", replaySafety: "safe", args, normalizedArgs: normalized,
+				host, toolName: "recall_search", replaySafety: "safe", args, normalizedArgs: asked,
 				...(project ? { target: { projectId: project } } : {}),
 				targetSummary: "Search past sessions", api, context,
 			});
