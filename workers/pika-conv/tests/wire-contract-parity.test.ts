@@ -436,12 +436,10 @@ describe("RFC-010 Cross-Layer Wire Contract Parity (Web <-> Edge <-> Conv)", () 
 		await initConv(uid, convId);
 
 		const stub = typedEnv.CONVERSATION_DO.getByName(await deriveDoName(uid, convId));
-		await runInDurableObject(stub, async (instance: ConversationDO) => {
-			instance._configureForTest({ sseIdleCloseMs: 600 });
-		});
 
 		let seenCompactionPrompt = "";
 		let turnCount = 0;
+		let turnOneReleased = false;
 
 		setTestProviderStreamFactory((model, ctx) => {
 			const s = createAssistantMessageEventStream();
@@ -460,35 +458,36 @@ describe("RFC-010 Cross-Layer Wire Contract Parity (Web <-> Edge <-> Conv)", () 
 			}
 			turnCount++;
 			if (turnCount === 1) {
-				// Emit thinking_delta and text_delta spaced past pi-durable's 100ms partialIntervalMs,
-				// keeping ALL timer callbacks strictly inside ConversationDO's own I/O context!
-				setTimeout(() => {
-					const p1 = makeAssistant(
-						model,
-						[{ type: "thinking", thinking: "Step 1 reasoning..." }],
-						"pending" as never,
-					);
-					s.push({ type: "thinking_delta", contentIndex: 0, delta: "Step 1 reasoning...", partial: p1 });
-					setTimeout(() => {
-						const p2 = makeAssistant(
-							model,
-							[
-								{ type: "thinking", thinking: "Step 1 reasoning..." },
-								{ type: "text", text: "Final answer " },
-							],
-							"pending" as never,
-						);
-						s.push({ type: "text_delta", contentIndex: 1, delta: "Final answer ", partial: p2 });
-						setTimeout(() => {
-							const finalMsg = makeAssistant(model, [
-								{ type: "thinking", thinking: "Step 1 reasoning..." },
-								{ type: "text", text: `Final answer #1 ${"a".repeat(36_000)}` },
-							]);
-							s.push({ type: "done", reason: "stop", message: finalMsg });
-							s.end(finalMsg);
-						}, 320);
-					}, 130);
-				}, 20);
+				// Emit the streaming partial, then keep Turn 1 running until the test has read it.
+				const thinking = makeAssistant(
+					model,
+					[{ type: "thinking", thinking: "Step 1 reasoning..." }],
+					"pending" as never,
+				);
+				s.push({ type: "thinking_delta", contentIndex: 0, delta: "Step 1 reasoning...", partial: thinking });
+				const partial = makeAssistant(
+					model,
+					[
+						{ type: "thinking", thinking: "Step 1 reasoning..." },
+						{ type: "text", text: "Final answer " },
+					],
+					"pending" as never,
+				);
+				s.push({ type: "text_delta", contentIndex: 1, delta: "Final answer ", partial });
+				// Poll from a timer created inside ConversationDO's own I/O context; the test releases it later.
+				const finish = () => {
+					if (!turnOneReleased) {
+						setTimeout(finish, 5);
+						return;
+					}
+					const finalMsg = makeAssistant(model, [
+						{ type: "thinking", thinking: "Step 1 reasoning..." },
+						{ type: "text", text: `Final answer #1 ${"a".repeat(36_000)}` },
+					]);
+					s.push({ type: "done", reason: "stop", message: finalMsg });
+					s.end(finalMsg);
+				};
+				setTimeout(finish, 5);
 				return s;
 			}
 			setTimeout(() => {
@@ -499,50 +498,116 @@ describe("RFC-010 Cross-Layer Wire Contract Parity (Web <-> Edge <-> Conv)", () 
 			return s;
 		});
 
-		// Connect SSE subscriber #1 and actively drain chunks concurrently (like a real EventSource client!)
+		// Subscriber #1 drains continuously with a reader, so every frame can be awaited and none piles up.
 		const sseResp = await signedFetch(uid, convId, "GET", "/events");
 		expect(sseResp.status).toBe(200);
-		const sseTextPromise = sseResp.text();
+		const reader = sseResp.body!.getReader();
+		const decoder = new TextDecoder();
+		const frames: Array<{ event: string; data: Record<string, unknown> }> = [];
+		const waiters: Array<() => void> = [];
+		let buffered = "";
+		let streamEnded = false;
+		let streamError: unknown;
+		const notify = () => {
+			for (const wake of waiters.splice(0)) wake();
+		};
+		const pump = (async () => {
+			try {
+				for (;;) {
+					const { done, value } = await reader.read();
+					if (value) buffered += decoder.decode(value, { stream: true });
+					if (done) buffered += decoder.decode();
+					for (;;) {
+						const cut = buffered.indexOf("\n\n");
+						if (cut < 0) break;
+						const block = buffered.slice(0, cut);
+						buffered = buffered.slice(cut + 2);
+						frames.push(...parseSseFrames(`${block}\n\n`));
+						notify();
+					}
+					if (done) break;
+				}
+			} catch (error) {
+				streamError = error;
+			} finally {
+				streamEnded = true;
+				notify();
+			}
+		})();
+		const waitForFrame = async (
+			what: string,
+			match: (frame: { event: string; data: Record<string, unknown> }) => boolean,
+		) => {
+			for (;;) {
+				const found = frames.find(match);
+				if (found) return found;
+				if (streamEnded) {
+					throw new Error(
+						`subscriber 1 stream ended before ${what}${streamError ? `: ${String(streamError)}` : ""} (frames: ${frames.map((f) => f.event).join(", ")})`,
+					);
+				}
+				await new Promise<void>((resolve) => waiters.push(resolve));
+			}
+		};
+		const releaseTurnOne = () => {
+			turnOneReleased = true;
+		};
 
-		// Turn 1 (> 20K tokens combined with Turn 2 so compaction cuts cleanly!)
-		expect(
-			(await signedFetch(uid, convId, "POST", "/messages", {
-				body: { requestId: "sse-p1", message: `Turn 1 prompt ${"u".repeat(36_000)}` },
-			})).status,
-		).toBe(202);
+		try {
+			// Turn 1 (> 20K tokens combined with Turn 2 so compaction cuts cleanly!)
+			expect(
+				(await signedFetch(uid, convId, "POST", "/messages", {
+					body: { requestId: "sse-p1", message: `Turn 1 prompt ${"u".repeat(36_000)}` },
+				})).status,
+			).toBe(202);
 
-		// Wait until both thinking_delta and text_delta have been committed to pi.live (~280ms), then open
-		// a mid-stream SSE subscriber #2 to verify `snapshot.streamingText` & `snapshot.streamingThinking`!
-		await new Promise((r) => setTimeout(r, 300));
-		const midAbort = new AbortController();
-		const midSseHeaders = await signCloudConvHeaders(typedEnv, {
-			dir: "e2c",
-			uid,
-			convId,
-			method: "GET",
-			relPath: "/events",
-		});
-		const midSseResp = await SELF.fetch(
-			`https://pika-conv.internal/u/${encodeURIComponent(uid)}/conversations/${convId}/events`,
-			{ method: "GET", headers: midSseHeaders, signal: midAbort.signal },
-		);
-		expect(midSseResp.status).toBe(200);
-		const midReader = midSseResp.body!.getReader();
-		const midDec = new TextDecoder();
-		let midSnapshotText = "";
-		while (!midSnapshotText.includes("\n\n")) {
-			const chunk = await midReader.read();
-			if (chunk.done) break;
-			if (chunk.value) midSnapshotText += midDec.decode(chunk.value, { stream: true });
+			// Wait until the text_delta frame has really arrived on subscriber #1; the provider holds Turn 1 open
+			// until released, so the partial is still live when subscriber #2 connects.
+			const liveText = await waitForFrame(
+				"text_delta",
+				(f) => f.event === "message_update" && f.data.kind === "text_delta",
+			);
+			expect(liveText.data.assistantMessageEvent).toMatchObject({ type: "text_delta", delta: expect.any(String) });
+			expect(
+				frames.some((f) => f.event === "message_update" && f.data.kind === "thinking_delta"),
+			).toBe(true);
+
+			// Open a mid-stream SSE subscriber #2 to verify `snapshot.streamingText` & `snapshot.streamingThinking`.
+			const midAbort = new AbortController();
+			const midSseHeaders = await signCloudConvHeaders(typedEnv, {
+				dir: "e2c",
+				uid,
+				convId,
+				method: "GET",
+				relPath: "/events",
+			});
+			const midSseResp = await SELF.fetch(
+				`https://pika-conv.internal/u/${encodeURIComponent(uid)}/conversations/${convId}/events`,
+				{ method: "GET", headers: midSseHeaders, signal: midAbort.signal },
+			);
+			expect(midSseResp.status).toBe(200);
+			const midReader = midSseResp.body!.getReader();
+			const midDec = new TextDecoder();
+			try {
+				let midSnapshotText = "";
+				while (!midSnapshotText.includes("\n\n")) {
+					const chunk = await midReader.read();
+					if (chunk.done) break;
+					if (chunk.value) midSnapshotText += midDec.decode(chunk.value, { stream: true });
+				}
+				midSnapshotText += midDec.decode();
+				const midFrames = parseSseFrames(midSnapshotText);
+				const midSnapshot = midFrames.find((f) => f.event === "snapshot");
+				expect(midSnapshot).toBeDefined();
+				expect(midSnapshot!.data.streamingThinking).toBe("Step 1 reasoning...");
+				expect(midSnapshot!.data.streamingText).toBe("Final answer ");
+			} finally {
+				midAbort.abort();
+				await midReader.cancel().catch(() => {});
+			}
+		} finally {
+			releaseTurnOne();
 		}
-		midSnapshotText += midDec.decode();
-		midAbort.abort();
-		await midReader.cancel().catch(() => {});
-		const midFrames = parseSseFrames(midSnapshotText);
-		const midSnapshot = midFrames.find((f) => f.event === "snapshot");
-		expect(midSnapshot).toBeDefined();
-		expect(midSnapshot!.data.streamingThinking).toBe("Step 1 reasoning...");
-		expect(midSnapshot!.data.streamingText).toBe("Final answer ");
 
 		// Wait for Turn 1 to finish and add Turn 2 (> 20_000 tokens total)
 		await waitForStatus(uid, convId, "idle");
@@ -554,6 +619,11 @@ describe("RFC-010 Cross-Layer Wire Contract Parity (Web <-> Edge <-> Conv)", () 
 		).toBe(202);
 		await waitForStatus(uid, convId, "idle");
 
+		// Only the end of this stream needs a short idle close; arm it right before the compaction part.
+		await runInDurableObject(stub, async (instance: ConversationDO) => {
+			instance._configureForTest({ sseIdleCloseMs: 250 });
+		});
+
 		// Trigger manual compact with `customInstructions` (P0 #8) while SSE subscriber #1 is still open!
 		const compactResp = await signedFetch(uid, convId, "POST", "/commands", {
 			body: {
@@ -563,8 +633,9 @@ describe("RFC-010 Cross-Layer Wire Contract Parity (Web <-> Edge <-> Conv)", () 
 		});
 		expect(compactResp.status).toBe(202);
 
-		const rawSse = await sseTextPromise;
-		const frames = parseSseFrames(rawSse);
+		await pump;
+		if (streamError) throw streamError;
+		expect(frames.at(-1)?.event).toBe("idle_close");
 
 		const snapshot = frames.find((f) => f.event === "snapshot");
 		expect(snapshot).toBeDefined();
