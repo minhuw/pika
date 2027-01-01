@@ -1,6 +1,6 @@
 {
 	"name": "@pika/docs-diagram",
-	"version": "0.11.0",
+	"version": "0.12.0",
 	"private": true,
 	"description": "Diagram document type: model, connector routing, automatic layout, SVG renderer, agent interface, and draw.io files. No DOM required.",
 	"type": "module",

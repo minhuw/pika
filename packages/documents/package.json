@@ -1,6 +1,6 @@
 {
 	"name": "@pika/documents",
-	"version": "0.11.0",
+	"version": "0.12.0",
 	"private": true,
 	"description": "Runtime-neutral contract, authority, client session, and in-memory implementation of Pika cloud documents.",
 	"type": "module",

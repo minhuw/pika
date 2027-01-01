@@ -1,6 +1,6 @@
 {
 	"name": "@pika/docs-table",
-	"version": "0.11.0",
+	"version": "0.12.0",
 	"private": true,
 	"description": "Table document type: what the values of each column type mean. No DOM required.",
 	"type": "module",

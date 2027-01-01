@@ -1,6 +1,6 @@
 {
 	"name": "@pika/docs-canvas",
-	"version": "0.11.0",
+	"version": "0.12.0",
 	"private": true,
 	"description": "What slides and diagrams share: rich text and its layout, order keys, geometry, snapping, the text field behind a canvas, and the PNG engine. No DOM at import time.",
 	"type": "module",

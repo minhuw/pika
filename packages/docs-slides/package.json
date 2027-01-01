@@ -1,6 +1,6 @@
 {
 	"name": "@pika/docs-slides",
-	"version": "0.11.0",
+	"version": "0.12.0",
 	"private": true,
 	"description": "Slide document type: model, text layout, SVG renderer, agent interface, and PPTX export. No DOM required.",
 	"type": "module",

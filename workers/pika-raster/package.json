@@ -1,6 +1,6 @@
 {
 	"name": "@pika/raster-worker",
-	"version": "0.11.0",
+	"version": "0.12.0",
 	"private": true,
 	"description": "Cloudflare Worker that draws slides and diagrams as PNG. It holds nothing and has no public address.",
 	"type": "module",
