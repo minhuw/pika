@@ -1001,6 +1001,13 @@ where
             attention_routes::handle_get_attention_route(env, qp),
             effects,
         ),
+        RouteId::OwnerAttentionItem => {
+            let item_id = passed.route.param_decoded("id");
+            (
+                attention_routes::handle_get_attention_item_route(env, &item_id),
+                effects,
+            )
+        }
         RouteId::OwnerAttentionResolve => {
             let item_id = passed.route.param_decoded("id");
             (

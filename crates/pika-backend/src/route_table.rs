@@ -236,6 +236,7 @@ pub enum RouteId {
     OwnerBotNeeds,
     OwnerBotNeedResolve,
     OwnerAttention,
+    OwnerAttentionItem,
     OwnerAttentionResolve,
     OwnerAttentionAck,
     OwnerRelaySessions,
@@ -614,6 +615,7 @@ pub fn route_entries() -> &'static [(&'static str, RouteId)] {
         ),
         ("/api/v1/attention", RouteId::OwnerAttention),
         ("/api/v1/attention/ack", RouteId::OwnerAttentionAck),
+        ("/api/v1/attention/:id", RouteId::OwnerAttentionItem),
         (
             "/api/v1/attention/:id/resolve",
             RouteId::OwnerAttentionResolve,
@@ -863,6 +865,7 @@ impl RouteId {
             | Self::OwnerBotRuns
             | Self::OwnerBotNeeds
             | Self::OwnerAttention
+            | Self::OwnerAttentionItem
             | Self::OwnerRelaySessions
             | Self::OwnerRelayRemembered
             | Self::OwnerRelayEvents
@@ -1106,6 +1109,7 @@ impl RouteId {
             | Self::OwnerBotNeeds
             | Self::OwnerBotNeedResolve
             | Self::OwnerAttention
+            | Self::OwnerAttentionItem
             | Self::OwnerAttentionResolve
             | Self::OwnerAttentionAck
             | Self::OwnerRelaySessions
@@ -1310,6 +1314,7 @@ impl RouteId {
             | Self::OwnerBotNeeds
             | Self::OwnerBotNeedResolve
             | Self::OwnerAttention
+            | Self::OwnerAttentionItem
             | Self::OwnerAttentionResolve
             | Self::OwnerAttentionAck
             | Self::OwnerAgentReads

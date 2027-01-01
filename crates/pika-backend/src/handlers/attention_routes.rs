@@ -2,12 +2,13 @@
 //! (`GET /api/v1/attention`, `POST /api/v1/attention/:id/resolve`, `POST /api/v1/attention/ack`).
 
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 
 use pika_core::catalog::{
     self, AttentionClosedRow, AttentionItemRow, AttentionListFilter, LocalAttentionResolveError,
 };
 use pika_core::memory_search::{BOT_SCOPE_KIND, MemoryScope};
-use pika_core::traits::{Clock, IdGen, Meta, Objects, ZstdCodec};
+use pika_core::traits::{Clock, IdGen, Meta, MetaRead, Objects, ZstdCodec};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -62,6 +63,8 @@ pub struct AttentionItemView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bot_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bot_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub node_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub doc_id: Option<String>,
@@ -101,6 +104,7 @@ impl From<&AttentionItemRow> for AttentionItemView {
             proj_rev: row.proj_rev,
             conv_id: row.conv_id.clone(),
             bot_id: row.bot_id.clone(),
+            bot_name: None,
             node_id: row.node_id.clone(),
             doc_id: row.doc_id.clone(),
             tool_name: row.tool_name.clone(),
@@ -159,6 +163,21 @@ pub struct AttentionListResponse {
     pub items: Vec<AttentionItemView>,
     pub closed: Vec<AttentionClosedView>,
     pub has_more: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PhoneApproveView {
+    pub allowed: bool,
+    pub code: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AttentionItemDetailResponse {
+    pub item: AttentionItemView,
+    pub call: Option<Value>,
+    pub phone_approve: PhoneApproveView,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -332,6 +351,22 @@ fn clean_opt_text(raw: Option<&str>, field: &str, max_bytes: usize) -> Result<Op
     Ok((!trimmed.is_empty()).then(|| trimmed.to_owned()))
 }
 
+fn resolve_bot_name(
+    r: &dyn MetaRead,
+    cache: &mut BTreeMap<String, Option<String>>,
+    bot_id: Option<&str>,
+) -> anyhow::Result<Option<String>> {
+    let Some(bot_id) = bot_id.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    if let Some(name) = cache.get(bot_id) {
+        return Ok(name.clone());
+    }
+    let name = catalog::get_bot_by_id(r, bot_id)?.map(|b| b.name);
+    cache.insert(bot_id.to_owned(), name.clone());
+    Ok(name)
+}
+
 pub fn list_attention<M: Meta>(
     meta: &M,
     query: &AttentionListQuery,
@@ -372,14 +407,49 @@ pub fn list_attention<M: Meta>(
             Vec::new()
         };
 
+        let mut bot_names = BTreeMap::new();
+        let mut items = Vec::with_capacity(rows.len());
+        for row in &rows {
+            let mut view = AttentionItemView::from(row);
+            view.bot_name = resolve_bot_name(r, &mut bot_names, row.bot_id.as_deref())?;
+            items.push(view);
+        }
+
         Ok(AttentionListResponse {
             attention_seq: head_seq,
-            items: rows.iter().map(AttentionItemView::from).collect(),
+            items,
             closed,
             has_more,
         })
     })
     .map_err(|e| ApiError::new(500, "internal_error").with_message(e.to_string()))
+}
+
+/// One item by id for every kind. The Edge adds `call` for an approval later; `PikaDO` answers
+/// `call: null` and `approval_check_unavailable`.
+pub fn get_attention_item<M: Meta>(
+    meta: &M,
+    item_id: &str,
+) -> Result<AttentionItemDetailResponse, ApiError> {
+    let result = meta
+        .read(|r| {
+            let Some(row) = catalog::get_attention_item(r, item_id)? else {
+                return Ok(None);
+            };
+            let mut view = AttentionItemView::from(&row);
+            let mut bot_names = BTreeMap::new();
+            view.bot_name = resolve_bot_name(r, &mut bot_names, row.bot_id.as_deref())?;
+            Ok(Some(AttentionItemDetailResponse {
+                item: view,
+                call: None,
+                phone_approve: PhoneApproveView {
+                    allowed: false,
+                    code: Some("approval_check_unavailable".to_owned()),
+                },
+            }))
+        })
+        .map_err(|e| ApiError::new(500, "internal_error").with_message(e.to_string()))?;
+    result.ok_or_else(ApiError::not_found)
 }
 
 #[derive(Debug)]
@@ -639,6 +709,22 @@ fn finish_local_resolve(
 pub fn ack_attention<M: Meta>(meta: &M, attention_seq: u64) -> Result<u64, ApiError> {
     meta.tx(|tx| catalog::set_attention_acked_seq(tx, attention_seq))
         .map_err(|e| ApiError::new(500, "internal_error").with_message(e.to_string()))
+}
+
+pub(super) fn handle_get_attention_item_route<M, O, Z, T>(
+    env: &DispatchEnv<'_, '_, M, O, Z, T>,
+    item_id: &str,
+) -> HttpResponse
+where
+    M: Meta,
+    O: Objects,
+    Z: ZstdCodec,
+    T: TurnHttpClient,
+{
+    match get_attention_item(env.meta, item_id) {
+        Ok(resp) => HttpResponse::json(200, &resp).with_no_store(),
+        Err(api) => api.with_no_store().into_http_response(),
+    }
 }
 
 pub(super) fn handle_get_attention_route<M, O, Z, T>(

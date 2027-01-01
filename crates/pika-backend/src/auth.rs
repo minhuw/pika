@@ -953,7 +953,9 @@ pub fn check_token_scope(scope: TokenScope, op: &OwnerOperation<'_>) -> ScopeDec
         TokenScope::Full => ScopeDecision::Allow,
         TokenScope::Phone => {
             match (op.method, op.route) {
-                ("GET", Some(RouteId::OwnerAttention)) => ScopeDecision::Allow,
+                ("GET", Some(RouteId::OwnerAttention | RouteId::OwnerAttentionItem)) => {
+                    ScopeDecision::Allow
+                }
                 ("DELETE", Some(RouteId::OwnerAuthClientsSelf)) => ScopeDecision::Allow,
                 _ => ScopeDecision::Deny,
             }
@@ -2283,7 +2285,8 @@ mod tests {
                     ScopeDecision::Allow,
                     "full token {method} {pattern}"
                 );
-                let allowed = (method == "GET" && id == RouteId::OwnerAttention)
+                let allowed = (method == "GET"
+                    && matches!(id, RouteId::OwnerAttention | RouteId::OwnerAttentionItem))
                     || (method == "DELETE" && id == RouteId::OwnerAuthClientsSelf);
                 let expected = if allowed {
                     ScopeDecision::Allow

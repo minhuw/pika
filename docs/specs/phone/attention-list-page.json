@@ -1,0 +1,39 @@
+{
+  "attentionSeq": 20,
+  "items": [
+    {
+      "id": "apr_2",
+      "itemId": "apr_2",
+      "kind": "host_approval",
+      "source": "conv",
+      "state": "open",
+      "priority": "high",
+      "attentionSeq": 18,
+      "projRev": 1,
+      "convId": "cc_1",
+      "botId": "bot_1",
+      "botName": "Mail Bot",
+      "toolName": "document_edit",
+      "title": "Approve document_edit",
+      "targetSummary": "Edit Notes.md",
+      "frozenPolicyTarget": {
+        "toolName": "document_edit",
+        "documentId": "doc_1"
+      },
+      "expiresAt": 1767003600000,
+      "createdAt": 1767000018000,
+      "updatedAt": 1767000018000
+    }
+  ],
+  "closed": [
+    {
+      "itemId": "bot_item_ask:q_0",
+      "kind": "bot_question",
+      "botId": "bot_1",
+      "closedState": "resolved",
+      "attentionSeq": 17,
+      "closedAt": 1767000017000
+    }
+  ],
+  "hasMore": true
+}

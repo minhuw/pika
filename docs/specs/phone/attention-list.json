@@ -1,0 +1,52 @@
+{
+  "attentionSeq": 12,
+  "items": [
+    {
+      "id": "bot_item_ask:q_1",
+      "itemId": "bot_item_ask:q_1",
+      "kind": "bot_question",
+      "source": "pika",
+      "state": "open",
+      "priority": "normal",
+      "attentionSeq": 10,
+      "projRev": 0,
+      "botId": "bot_1",
+      "botName": "Mail Bot",
+      "title": "Which inbox should I clean?",
+      "body": "Two inboxes match your rule.",
+      "metadata": {
+        "options": ["Work", "Personal"]
+      },
+      "expiresAt": 1767003600000,
+      "createdAt": 1767000000000,
+      "updatedAt": 1767000000000
+    },
+    {
+      "id": "apr_1",
+      "itemId": "apr_1",
+      "kind": "host_approval",
+      "source": "conv",
+      "state": "open",
+      "priority": "high",
+      "attentionSeq": 12,
+      "projRev": 1,
+      "convId": "cc_1",
+      "botId": "bot_1",
+      "botName": "Mail Bot",
+      "toolName": "cloud_mcp_call",
+      "title": "Call remote MCP github/create_issue",
+      "body": "Create an issue in acme/web.",
+      "targetSummary": "Call remote MCP github/create_issue",
+      "frozenPolicyTarget": {
+        "toolName": "cloud_mcp_call",
+        "serverId": "github",
+        "remoteToolName": "create_issue"
+      },
+      "expiresAt": 1767003600000,
+      "createdAt": 1767000001000,
+      "updatedAt": 1767000001000
+    }
+  ],
+  "closed": [],
+  "hasMore": false
+}

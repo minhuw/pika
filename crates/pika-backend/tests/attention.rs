@@ -41,7 +41,7 @@ use pika_backend::ws_hub::{
 use pika_core::EngineConfig;
 use pika_core::catalog::{
     self, CloudAgentTurnBindingRow, CloudConversationStatus, CloudOwnerKind, CloudTrustClass,
-    RegisterWaitParams, WaitKind, init_schema,
+    OwnerTokenRow, RegisterWaitParams, WaitKind, init_schema, insert_owner_token,
 };
 use pika_core::memory_search::{BOT_SCOPE_KIND, MemoryScope};
 use pika_core::mem_cap::IsolateRole;
@@ -51,6 +51,7 @@ use pika_core::traits::{
     Clock, IdGen, MaybeSend, Meta, MetaReadExt, MultipartUploadedPart, ObjResult, ObjectListPage,
     Objects, ObjectsError, ZstdCodec, ZstdStreamDecoder, ZstdStreamEncoder,
 };
+use pika_core::util::sha256_hex;
 use serde_json::{Value, json};
 
 struct TestClock(AtomicU64);
@@ -2427,4 +2428,395 @@ fn stored_search_query_reaches_approve_but_no_public_view() {
     let spawn = needs["needs"].as_array().unwrap().iter().find(|i| i["itemId"] == "apr_spawn").unwrap();
     assert_eq!(spawn["targetSummary"], "Spawn agent on node n1");
     assert_eq!(spawn["frozenPolicyTarget"]["nodeId"], "n1");
+}
+
+fn detail_request(item_id: &str, headers: Vec<(String, String)>) -> HttpRequest {
+    HttpRequest {
+        method: "GET".into(),
+        rel_path: format!("/api/v1/attention/{item_id}"),
+        query: String::new(),
+        headers,
+        body: Vec::new(),
+        url_scheme: "https".into(),
+        explicit_user_mount: false,
+        peer_ip: None,
+    }
+}
+
+fn detail_item_row(item_id: &str, kind: &str, bot_id: Option<&str>, at: i64) -> catalog::AttentionItemRow {
+    catalog::AttentionItemRow {
+        item_id: item_id.into(),
+        kind: kind.into(),
+        conv_id: Some("cc_detail".into()),
+        bot_id: bot_id.map(str::to_owned),
+        state: "open".into(),
+        tool_name: Some("tool_x".into()),
+        frozen_policy_target_json: Some(json!({ "toolName": "tool_x" }).to_string()),
+        target_summary: Some("Do a thing".into()),
+        expires_at: Some(at + 60_000),
+        proj_rev: 1,
+        created_at: at,
+        updated_at: at,
+        source: "conv".into(),
+        title: Some(format!("Title {kind}")),
+        body: Some(format!("Body {kind}")),
+        metadata_json: Some(json!({ "kind": kind }).to_string()),
+        resolution: None,
+        resolved_at: None,
+        node_id: None,
+        doc_id: None,
+        priority: "normal".into(),
+        attention_seq: 0,
+    }
+}
+
+#[tokio::test]
+async fn one_item_by_id_for_every_kind() {
+    let meta = new_meta();
+    let clock = TestClock::new(700_000);
+    let ids = SeqIds::new();
+    let cfg = test_cfg();
+    let transport = RecordingTransport::default();
+    setup_magpie(&meta, &cfg, &clock);
+    let bot_val = create_bot(
+        &meta,
+        &clock,
+        &ids,
+        &transport,
+        CreateBotRequest {
+            name: "Detail Bot".into(),
+            slug: Some("detailbot".into()),
+            description: None,
+            avatar: None,
+            soul_md: None,
+            preset: Some("operator".into()),
+            default_model: None,
+            default_thinking: None,
+            budget_cap_usd_micros: None,
+            budget_cap_tokens: None,
+            budget_period: None,
+            block_unpriced_models: None,
+            enabled: Some(true),
+            project_ids: None,
+        },
+    )
+    .unwrap();
+    let bot_id = bot_val["bot"]["id"].as_str().unwrap().to_owned();
+    let mut expected = Vec::new();
+    for (i, kind) in catalog::ATTENTION_ITEM_KINDS.iter().enumerate() {
+        let item_id = format!("item_{i}_{kind}");
+        meta.tx(|tx| {
+            catalog::upsert_attention_item_monotone_tx(
+                tx,
+                &detail_item_row(&item_id, kind, Some(&bot_id), clock.now_ms() + i as i64),
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        expected.push(item_id);
+    }
+
+    let caps = IsolateCaps::for_role(IsolateRole::PikaDo);
+    let prices = PriceTable::default();
+    let engine_cfg = EngineConfig::edge_default();
+    for (kind, item_id) in catalog::ATTENTION_ITEM_KINDS.iter().zip(expected.iter()) {
+        let req = detail_request(item_id, Vec::new());
+        let (resp, _) = handle_http_request_with_ctx(
+            &cfg,
+            &engine_cfg,
+            &meta,
+            &NoObjects,
+            &NoopZstd,
+            &clock,
+            &ids,
+            &caps,
+            &prices,
+            &transport,
+            None,
+            &HandlerContext::default(),
+            "default",
+            &req,
+        )
+        .await;
+        assert_eq!(resp.status, 200, "{kind}");
+        assert!(
+            resp.headers
+                .iter()
+                .any(|(k, v)| k.eq_ignore_ascii_case("cache-control") && v == "no-store"),
+            "{kind}: detail must be no-store"
+        );
+        let body: Value = serde_json::from_slice(&resp.body).unwrap();
+        assert_eq!(body["item"]["itemId"], item_id.as_str());
+        assert_eq!(body["item"]["kind"], *kind);
+        assert_eq!(body["item"]["botName"], "Detail Bot");
+        assert_eq!(body["item"]["title"], format!("Title {kind}"));
+        assert_eq!(body["item"]["metadata"]["kind"], *kind);
+        assert_eq!(body["call"], Value::Null);
+        assert_eq!(body["phoneApprove"]["allowed"], false);
+        assert_eq!(body["phoneApprove"]["code"], "approval_check_unavailable");
+    }
+
+    // Unknown id -> 404 not_found, still no-store.
+    let req = detail_request("no_such_item", Vec::new());
+    let (resp, _) = handle_http_request_with_ctx(
+        &cfg,
+        &engine_cfg,
+        &meta,
+        &NoObjects,
+        &NoopZstd,
+        &clock,
+        &ids,
+        &caps,
+        &prices,
+        &transport,
+        None,
+        &HandlerContext::default(),
+        "default",
+        &req,
+    )
+    .await;
+    assert_eq!(resp.status, 404);
+    let body: Value = serde_json::from_slice(&resp.body).unwrap();
+    assert_eq!(body["error"], "not_found");
+    assert!(
+        resp.headers
+            .iter()
+            .any(|(k, v)| k.eq_ignore_ascii_case("cache-control") && v == "no-store")
+    );
+
+    // A phone token is an owner credential for this route too.
+    let phone = format!("pkp_{}", "Z".repeat(43));
+    let token_hash = sha256_hex(phone.as_bytes());
+    meta.tx(|tx| {
+        insert_owner_token(
+            tx,
+            &OwnerTokenRow {
+                id: "tok_phone_detail".into(),
+                name: "Pika for iPhone".into(),
+                token_hash,
+                created_at: 1,
+                last_seen_at: None,
+                last_ip: None,
+                scope: Some("phone".into()),
+            },
+        )
+    })
+    .unwrap();
+    let req = detail_request(
+        &expected[1],
+        vec![("authorization".into(), format!("Bearer {phone}"))],
+    );
+    let (resp, _) = handle_http_request_with_ctx(
+        &cfg,
+        &engine_cfg,
+        &meta,
+        &NoObjects,
+        &NoopZstd,
+        &clock,
+        &ids,
+        &caps,
+        &prices,
+        &transport,
+        None,
+        &HandlerContext::default(),
+        "default",
+        &req,
+    )
+    .await;
+    assert_eq!(resp.status, 200, "phone token detail: {}", String::from_utf8_lossy(&resp.body));
+}
+
+#[test]
+fn list_names_the_bot() {
+    let meta = new_meta();
+    let clock = TestClock::new(800_000);
+    let ids = SeqIds::new();
+    let cfg = test_cfg();
+    let transport = RecordingTransport::default();
+    setup_magpie(&meta, &cfg, &clock);
+    let make_bot = |name: &str, slug: &str| {
+        create_bot(
+            &meta,
+            &clock,
+            &ids,
+            &transport,
+            CreateBotRequest {
+                name: name.into(),
+                slug: Some(slug.into()),
+                description: None,
+                avatar: None,
+                soul_md: None,
+                preset: Some("operator".into()),
+                default_model: None,
+                default_thinking: None,
+                budget_cap_usd_micros: None,
+                budget_cap_tokens: None,
+                budget_period: None,
+                block_unpriced_models: None,
+                enabled: Some(true),
+                project_ids: None,
+            },
+        )
+        .unwrap()["bot"]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let bot_a = make_bot("Alpha Bot", "alphabot");
+    let bot_b = make_bot("Beta Bot", "betabot");
+    for (item_id, bot_id, kind) in [
+        ("a1", Some(bot_a.as_str()), "bot_question"),
+        ("a2", Some(bot_a.as_str()), "bot_need"),
+        ("b1", Some(bot_b.as_str()), "bot_failure"),
+        ("n1", None, "node_offline"),
+    ] {
+        meta.tx(|tx| {
+            catalog::upsert_attention_item_monotone_tx(
+                tx,
+                &detail_item_row(item_id, kind, bot_id, clock.now_ms()),
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    }
+    let list = list_attention(
+        &meta,
+        &AttentionListQuery {
+            limit: 50,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let names: BTreeMap<&str, Option<&str>> = list
+        .items
+        .iter()
+        .map(|item| (item.item_id.as_str(), item.bot_name.as_deref()))
+        .collect();
+    assert_eq!(names["a1"], Some("Alpha Bot"));
+    assert_eq!(names["a2"], Some("Alpha Bot"));
+    assert_eq!(names["b1"], Some("Beta Bot"));
+    assert_eq!(names["n1"], None);
+
+    let value = serde_json::to_value(&list).unwrap();
+    let items = value["items"].as_array().unwrap();
+    let by_id = |id: &str| items.iter().find(|item| item["itemId"] == id).unwrap();
+    assert_eq!(by_id("a1")["botName"], "Alpha Bot");
+    assert!(by_id("n1").get("botName").is_none());
+
+    // Replies to resolve do not carry botName; the app keeps the name it knows.
+    let resolved = resolve_attention_item(
+        &meta,
+        &clock,
+        &ids,
+        &transport,
+        "a1",
+        &AttentionResolveRequest {
+            action: "answer".into(),
+            reason: None,
+            answer: Some("Work".into()),
+            resolution: None,
+        },
+    )
+    .unwrap();
+    let resolved_value = serde_json::to_value(&resolved).unwrap();
+    assert!(resolved_value["item"].get("botName").is_none());
+}
+
+#[tokio::test]
+async fn ack_is_not_taken_for_an_item_id() {
+    assert!(matches!(
+        match_route("/api/v1/attention/ack"),
+        RouteMatch::Matched(m) if m.id == RouteId::OwnerAttentionAck
+    ));
+    assert!(matches!(
+        match_route("/api/v1/attention/item_42"),
+        RouteMatch::Matched(m)
+            if m.id == RouteId::OwnerAttentionItem && m.param_raw("id") == Some("item_42")
+    ));
+
+    let meta = new_meta();
+    let clock = TestClock::new(900_000);
+    let ids = SeqIds::new();
+    let cfg = test_cfg();
+    let transport = RecordingTransport::default();
+    setup_magpie(&meta, &cfg, &clock);
+    meta.tx(|tx| {
+        catalog::upsert_attention_item_monotone_tx(
+            tx,
+            &detail_item_row("ack", "bot_question", None, clock.now_ms()),
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    let caps = IsolateCaps::for_role(IsolateRole::PikaDo);
+    let prices = PriceTable::default();
+    let engine_cfg = EngineConfig::edge_default();
+
+    // GET /api/v1/attention/ack is the ack route with the wrong method (405), not item id "ack".
+    let req = HttpRequest {
+        method: "GET".into(),
+        rel_path: "/api/v1/attention/ack".into(),
+        query: String::new(),
+        headers: Vec::new(),
+        body: Vec::new(),
+        url_scheme: "https".into(),
+        explicit_user_mount: false,
+        peer_ip: None,
+    };
+    let (resp, _) = handle_http_request_with_ctx(
+        &cfg,
+        &engine_cfg,
+        &meta,
+        &NoObjects,
+        &NoopZstd,
+        &clock,
+        &ids,
+        &caps,
+        &prices,
+        &transport,
+        None,
+        &HandlerContext::default(),
+        "default",
+        &req,
+    )
+    .await;
+    assert_eq!(resp.status, 405);
+    assert!(
+        resp.headers
+            .iter()
+            .any(|(k, v)| k.eq_ignore_ascii_case("allow") && v.contains("POST")),
+        "ack route keeps its Allow header"
+    );
+
+    // POST /api/v1/attention/ack still acknowledges the sequence.
+    let req = HttpRequest {
+        method: "POST".into(),
+        rel_path: "/api/v1/attention/ack".into(),
+        query: String::new(),
+        headers: vec![("content-type".into(), "application/json".into())],
+        body: br#"{"attentionSeq":3}"#.to_vec(),
+        url_scheme: "https".into(),
+        explicit_user_mount: false,
+        peer_ip: None,
+    };
+    let (resp, _) = handle_http_request_with_ctx(
+        &cfg,
+        &engine_cfg,
+        &meta,
+        &NoObjects,
+        &NoopZstd,
+        &clock,
+        &ids,
+        &caps,
+        &prices,
+        &transport,
+        None,
+        &HandlerContext::default(),
+        "default",
+        &req,
+    )
+    .await;
+    assert_eq!(resp.status, 200);
+    let body: Value = serde_json::from_slice(&resp.body).unwrap();
+    assert_eq!(body["ackedSeq"], 3);
 }

@@ -1,0 +1,27 @@
+{
+  "item": {
+    "id": "bot_item_ask:q_1",
+    "itemId": "bot_item_ask:q_1",
+    "kind": "bot_question",
+    "source": "pika",
+    "state": "open",
+    "priority": "normal",
+    "attentionSeq": 10,
+    "projRev": 0,
+    "botId": "bot_1",
+    "botName": "Mail Bot",
+    "title": "Which inbox should I clean?",
+    "body": "Two inboxes match your rule.",
+    "metadata": {
+      "options": ["Work", "Personal"]
+    },
+    "expiresAt": 1767003600000,
+    "createdAt": 1767000000000,
+    "updatedAt": 1767000000000
+  },
+  "call": null,
+  "phoneApprove": {
+    "allowed": false,
+    "code": "approval_check_unavailable"
+  }
+}
