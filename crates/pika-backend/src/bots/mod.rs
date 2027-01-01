@@ -9,6 +9,7 @@
 //! - Clean retirement of legacy `< 0.11.0` node-hosted Bot v1 sync endpoints
 
 mod crud;
+mod items;
 #[cfg(test)]
 mod tests;
 mod webhooks;
@@ -34,6 +35,10 @@ pub use crud::{
     list_bot_projects, list_bot_runs, list_bots, move_bot, patch_bot, patch_bot_automation,
     project_schedule_failure_tx, record_bot_usage, resolve_bot_need, resume_bot, resume_bot_with_transport,
     revoke_bot_project_access, settle_schedule_claim, stop_bot, undo_bot_memory,
+};
+pub use items::{
+    CreateBotItemRequest, UpdateBotItemRequest, create_bot_item, delete_bot_item,
+    get_bot_item_detail, list_bot_items, update_bot_item,
 };
 pub use webhooks::{
     CreateWebhookRequest, PatchWebhookRequest, WebhookContext, WebhookIngestInput,

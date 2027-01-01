@@ -235,6 +235,8 @@ pub enum RouteId {
     OwnerBotRuns,
     OwnerBotNeeds,
     OwnerBotNeedResolve,
+    OwnerBotItems,
+    OwnerBotItem,
     OwnerAttention,
     OwnerAttentionItem,
     OwnerAttentionResolve,
@@ -613,6 +615,8 @@ pub fn route_entries() -> &'static [(&'static str, RouteId)] {
             "/api/v1/bots/:id/needs/:needId/resolve",
             RouteId::OwnerBotNeedResolve,
         ),
+        ("/api/v1/bots/:id/items", RouteId::OwnerBotItems),
+        ("/api/v1/bots/:id/items/:no", RouteId::OwnerBotItem),
         ("/api/v1/attention", RouteId::OwnerAttention),
         ("/api/v1/attention/ack", RouteId::OwnerAttentionAck),
         ("/api/v1/attention/:id", RouteId::OwnerAttentionItem),
@@ -887,6 +891,7 @@ impl RouteId {
             | Self::OwnerNodes
             | Self::OwnerMemoryNotes
             | Self::OwnerBots
+            | Self::OwnerBotItems
             | Self::OwnerBotAutomations
             | Self::OwnerBotWebhooks
             | Self::OwnerRelayRooms
@@ -916,7 +921,9 @@ impl RouteId {
             | Self::OwnerBotWebhook
             | Self::OwnerWorkspace
             | Self::OwnerDeckProject => "PATCH, DELETE",
-            Self::OwnerSession | Self::OwnerBot | Self::OwnerProject => "GET, PATCH, DELETE",
+            Self::OwnerSession | Self::OwnerBot | Self::OwnerBotItem | Self::OwnerProject => {
+                "GET, PATCH, DELETE"
+            }
             Self::OwnerProjects | Self::OwnerProjectRepos | Self::OwnerBotProjects => {
                 "GET, POST, DELETE"
             }
@@ -1108,6 +1115,8 @@ impl RouteId {
             | Self::OwnerBotRuns
             | Self::OwnerBotNeeds
             | Self::OwnerBotNeedResolve
+            | Self::OwnerBotItems
+            | Self::OwnerBotItem
             | Self::OwnerAttention
             | Self::OwnerAttentionItem
             | Self::OwnerAttentionResolve
@@ -1313,6 +1322,8 @@ impl RouteId {
             | Self::OwnerBotRuns
             | Self::OwnerBotNeeds
             | Self::OwnerBotNeedResolve
+            | Self::OwnerBotItems
+            | Self::OwnerBotItem
             | Self::OwnerAttention
             | Self::OwnerAttentionItem
             | Self::OwnerAttentionResolve

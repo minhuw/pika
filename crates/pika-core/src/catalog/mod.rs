@@ -12,6 +12,7 @@ use crate::traits::{MAX_BIND_PARAMS, MetaTx, RowCursor, SqlVal, assert_bind_limi
 mod macros;
 
 mod agent_reads;
+mod bot_items;
 mod bots;
 mod cloud;
 mod ddl;
@@ -34,6 +35,15 @@ pub struct BoundedSweepResult {
 }
 
 pub use agent_reads::{AgentRead, advance_agent_read, agent_reads_since};
+pub use bot_items::{
+    BOT_ITEM_STATUSES, BotItemActor, BotItemChange, BotItemError, BotItemNote, BotItemRow,
+    MAX_BOT_ITEM_BODY_BYTES, MAX_BOT_ITEM_LINKS, MAX_BOT_ITEM_LINK_CHARS, MAX_BOT_ITEM_NOTES,
+    MAX_BOT_ITEM_NOTE_CHARS, MAX_BOT_ITEM_TITLE_CHARS, MAX_LISTED_CLOSED_BOT_ITEMS,
+    MAX_OPEN_BOT_ITEMS, bot_item_latest_note, bot_item_links, bot_item_no_setting_key,
+    bot_item_notes, count_closed_bot_items, create_bot_item_tx, delete_bot_item_tx, get_bot_item,
+    is_closed_bot_item_status, is_valid_bot_item_link, is_valid_bot_item_status,
+    list_closed_bot_items, list_open_bot_items, update_bot_item_tx,
+};
 pub use bots::{
     ATTENTION_CLOSED_MAX_ROWS, ATTENTION_CLOSED_PRUNE_BATCH_LIMIT, ATTENTION_CLOSED_RETENTION_MS,
     ATTENTION_ITEM_KINDS,

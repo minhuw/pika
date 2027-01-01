@@ -47,6 +47,7 @@ pub const NON_DERIVED_TABLES: &[&str] = &[
     "bot_usage_sources",
     "cloud_abort_outbox",
     "bot_node_epoch_acks",
+    "bot_items",
     "waits",
     "revoked_node_tokens",
     "attention_items",
@@ -1057,6 +1058,21 @@ CREATE TABLE IF NOT EXISTS bot_node_epoch_acks (
     PRIMARY KEY (node_id, bot_id)
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS idx_bot_node_epoch_acks_bot ON bot_node_epoch_acks(bot_id, acked_epoch);
+
+CREATE TABLE IF NOT EXISTS bot_items (
+    bot_id TEXT NOT NULL,
+    item_no INTEGER NOT NULL,
+    title TEXT NOT NULL,
+    status TEXT NOT NULL,
+    origin_key TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    closed_at INTEGER,
+    links_json TEXT NOT NULL DEFAULT '[]',
+    notes_json TEXT NOT NULL DEFAULT '[]',
+    body TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (bot_id, item_no)
+) WITHOUT ROWID;
 
 CREATE TABLE IF NOT EXISTS waits (
     wait_id TEXT PRIMARY KEY,

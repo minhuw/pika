@@ -43,6 +43,7 @@ All Bot control-plane state lives in per-tenant `PikaDO` SQLite alongside `setti
 11. **`revoked_node_tokens`** — `(token_hash, node_id, tenant_id, revoked_at)` tombstone written on node revocation so offline revoked nodes reliably receive `401 node_revoked`.
 12. **`attention_items`** / **`attention_closed`** — the unified Needs-you projection and closed-item log (see §7).
 13. **`cloud_agent_turn_bindings`**, **`cloud_agent_session_watermarks`**, **`cloud_agent_inbox`**, **`relay_cloud_deliveries`** — RFC-015 turn attribution, 3-sink callback inbox, and durable `#room` Bot delivery queue.
+14. **`bot_items`** — `(bot_id, item_no)` PK with `title`, `status` (`planned | in_progress | waiting | done | cancelled`, checked in Rust), `origin_key` (`<convId>:<taskId>` from the Bot, `owner:<requestId>` from the owner), `created_at`, `updated_at`, `closed_at`, `links_json` (`agent:<nodeId>/<agentId>`, `doc:cloud:<id>`, `https://…`), `notes_json` (last 20, oldest first: `{ at, by, convId?, taskId?, status, text }`, where `status` is the item's status after that change), and `body`. `item_no` comes from the `bot_item_no:<botId>` counter so numbers are never used twice; a Bot keeps at most 200 open items (`400 too_many_items`), and deleting the Bot deletes its items and counter.
 
 ---
 
@@ -213,6 +214,11 @@ Owner authentication is required (owner session cookie or `Bearer pko_`; `Bearer
 | `GET /api/v1/bots/:id/runs` | Recent Cloud Conversations of the Bot (`{ conversations, runs }`, limit `1..200`, default `50`). |
 | `GET /api/v1/bots/:id/needs` | AttentionItems for the Bot (`{ needs }`, optional `?status=`). |
 | `POST /api/v1/bots/:id/needs/:needId/resolve` | `409 approval_owned_by_conversation_do`. |
+| `GET /api/v1/bots/:id/items` | `{ items, closed, closedCount }`: all open items last changed first, the newest 200 closed items last closed first, and the count of all closed items. |
+| `POST /api/v1/bots/:id/items` | `{ requestId, title, body?, status?, note?, links? }` → `201 { item }`; replay by `owner:<requestId>` → `200 { item }`. |
+| `GET /api/v1/bots/:id/items/:no` | `{ item, questions }`; `questions` is the newest 20 `AttentionItemView`s. |
+| `PATCH /api/v1/bots/:id/items/:no` | Any of `title`, `body`, `status`, `note`, `links` → `200 { item }`; only named fields change. |
+| `DELETE /api/v1/bots/:id/items/:no` | `200 { ok: true, deleted: true }`. |
 
 ### 7.2 Unified `AttentionItem` (`Needs you`)
 

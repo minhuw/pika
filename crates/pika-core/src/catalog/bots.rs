@@ -307,6 +307,7 @@ pub fn delete_bot_cascade(tx: &mut dyn MetaTx, bot_id: &str, now_ms: i64) -> Res
         "DELETE FROM bot_usage_sources WHERE bot_id = ?1",
         "DELETE FROM cloud_abort_outbox WHERE bot_id = ?1",
         "DELETE FROM bot_node_epoch_acks WHERE bot_id = ?1",
+        "DELETE FROM bot_items WHERE bot_id = ?1",
         "DELETE FROM attention_items WHERE bot_id = ?1",
         "DELETE FROM relay_cloud_deliveries WHERE bot_id = ?1",
     ] {
@@ -317,6 +318,7 @@ pub fn delete_bot_cascade(tx: &mut dyn MetaTx, bot_id: &str, now_ms: i64) -> Res
          WHERE bot_id = ?1 AND wake_status IN ('pending', 'wake_in_flight')",
         sql_params!(bot_id, now_ms),
     )?;
+    super::schema::delete_setting(tx, &super::bot_items::bot_item_no_setting_key(bot_id))?;
     Ok(tx.execute("DELETE FROM bots WHERE bot_id = ?1", p)? > 0)
 }
 

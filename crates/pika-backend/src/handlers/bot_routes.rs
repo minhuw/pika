@@ -7,15 +7,17 @@ use serde::Serialize;
 use crate::api_error::ApiError;
 use crate::auth::TurnHttpClient;
 use crate::bots::{
-    BotError, BotProjectGrantRequest, CreateAutomationRequest, CreateBotRequest,
-    CreateWebhookRequest, MoveBotRequest, PatchAutomationRequest, PatchBotRequest,
-    PatchWebhookRequest, ResolveNeedRequest, WebhookContext, WebhookIngestInput, create_bot,
-    create_bot_automation, create_bot_webhook, delete_bot, delete_bot_automation,
-    delete_bot_webhook, get_bot_detail, get_bot_pause_status, grant_bot_project_access,
-    ingest_signed_webhook, list_bot_automations, list_bot_needs, list_bot_projects, list_bot_runs,
-    list_bot_webhook_deliveries_at, list_bot_webhooks, list_bots, move_bot, patch_bot,
-    patch_bot_automation, patch_bot_webhook, resolve_bot_need, resume_bot_with_transport,
-    revoke_bot_project_access, rotate_bot_webhook_secret, stop_bot, undo_bot_memory,
+    BotError, BotProjectGrantRequest, CreateAutomationRequest, CreateBotItemRequest,
+    CreateBotRequest, CreateWebhookRequest, MoveBotRequest, PatchAutomationRequest,
+    PatchBotRequest, PatchWebhookRequest, ResolveNeedRequest, UpdateBotItemRequest,
+    WebhookContext, WebhookIngestInput, create_bot, create_bot_automation, create_bot_item,
+    create_bot_webhook, delete_bot, delete_bot_automation, delete_bot_item, delete_bot_webhook,
+    get_bot_detail, get_bot_item_detail, get_bot_pause_status, grant_bot_project_access,
+    ingest_signed_webhook, list_bot_automations, list_bot_items, list_bot_needs,
+    list_bot_projects, list_bot_runs, list_bot_webhook_deliveries_at, list_bot_webhooks,
+    list_bots, move_bot, patch_bot, patch_bot_automation, patch_bot_webhook, resolve_bot_need,
+    resume_bot_with_transport, revoke_bot_project_access, rotate_bot_webhook_secret, stop_bot,
+    undo_bot_memory, update_bot_item,
 };
 use crate::query::{QueryParams, parse_bot_runs_limit};
 use crate::route_table::parse_empty_or_empty_json_object_body;
@@ -33,6 +35,11 @@ fn map_bot_err(err: BotError) -> HttpResponse {
 
 fn resp_bot<T: Serialize>(status: u16, res: Result<T, BotError>) -> HttpResponse {
     res.map_or_else(map_bot_err, |v| HttpResponse::json(status, &v).with_no_store())
+}
+
+fn parse_bot_item_no(raw: &str) -> Option<i64> {
+    let no: i64 = raw.parse().ok()?;
+    (no >= 1).then_some(no)
 }
 
 fn build_ingest_base<M, O, Z, T>(
@@ -391,6 +398,49 @@ where
             Some(resp_bot(
                 200,
                 resolve_bot_need(env.meta, env.clock, env.ws_transport, &id, &need_id, body),
+            ))
+        }
+        ("GET", [id_raw, "items"]) => {
+            let id = pct_decode(id_raw);
+            Some(resp_bot(200, list_bot_items(env.meta, &id)))
+        }
+        ("POST", [id_raw, "items"]) => {
+            let id = pct_decode(id_raw);
+            let body: CreateBotItemRequest = or_ret_some!(parse_json_body_no_store(req));
+            Some(match create_bot_item(env.meta, env.clock, env.ws_transport, &id, body) {
+                Ok((status, value)) => HttpResponse::json(status, &value).with_no_store(),
+                Err(err) => map_bot_err(err),
+            })
+        }
+        ("GET", [id_raw, "items", no_raw]) => {
+            let id = pct_decode(id_raw);
+            let Some(item_no) = parse_bot_item_no(no_raw) else {
+                return Some(HttpResponse::err(404, "item_not_found").with_no_store());
+            };
+            Some(resp_bot(
+                200,
+                get_bot_item_detail(env.meta, &id, item_no),
+            ))
+        }
+        ("PATCH", [id_raw, "items", no_raw]) => {
+            let id = pct_decode(id_raw);
+            let Some(item_no) = parse_bot_item_no(no_raw) else {
+                return Some(HttpResponse::err(404, "item_not_found").with_no_store());
+            };
+            let body: UpdateBotItemRequest = or_ret_some!(parse_json_body_no_store(req));
+            Some(resp_bot(
+                200,
+                update_bot_item(env.meta, env.clock, env.ws_transport, &id, item_no, body),
+            ))
+        }
+        ("DELETE", [id_raw, "items", no_raw]) => {
+            let id = pct_decode(id_raw);
+            let Some(item_no) = parse_bot_item_no(no_raw) else {
+                return Some(HttpResponse::err(404, "item_not_found").with_no_store());
+            };
+            Some(resp_bot(
+                200,
+                delete_bot_item(env.meta, env.ws_transport, &id, item_no),
             ))
         }
         _ => Some(HttpResponse::err(404, "not_found").with_no_store()),

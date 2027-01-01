@@ -79,6 +79,7 @@ fn catalog_schema_initializes_all_tables_and_indexes() {
         "bot_usage_sources",
         "cloud_abort_outbox",
         "bot_node_epoch_acks",
+        "bot_items",
         "waits",
         "revoked_node_tokens",
         "attention_items",
@@ -122,8 +123,8 @@ fn catalog_schema_initializes_all_tables_and_indexes() {
         "object_intents",
         "retired_objects",
     ];
-    assert_eq!(expected.len(), 87);
-    assert_eq!(NON_DERIVED_TABLES.len(), 60);
+    assert_eq!(expected.len(), 88);
+    assert_eq!(NON_DERIVED_TABLES.len(), 61);
     for name in expected {
         assert!(tables.contains(name), "missing table {name}");
     }
@@ -149,7 +150,7 @@ fn catalog_schema_initializes_all_tables_and_indexes() {
     ] {
         assert!(!tables.contains(removed), "legacy table {removed} must be removed");
     }
-    assert_eq!(tables.len(), 87);
+    assert_eq!(tables.len(), 88);
     // Non-derived and reindex-clear manifests must be strictly disjoint.
     let non_derived_set: BTreeSet<&str> = NON_DERIVED_TABLES.iter().copied().collect();
     for derived in REINDEX_CLEAR_TABLES {
@@ -180,6 +181,7 @@ fn catalog_schema_initializes_all_tables_and_indexes() {
         "bot_usage_sources",
         "cloud_abort_outbox",
         "bot_node_epoch_acks",
+        "bot_items",
         "waits",
         "revoked_node_tokens",
         "attention_items",

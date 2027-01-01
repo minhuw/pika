@@ -2,6 +2,7 @@ import { CLOUD_NODE_ID } from "../lib/devices";
 import {
 	type AttentionUpdated,
 	type Body,
+	type BotItemsUpdated,
 	CLOUD_AGENT_CAPABILITY,
 	type ClientToServer,
 	type CloudConvStatus,
@@ -132,6 +133,7 @@ export class NodeSocket {
 	#cloudStatusListeners = new Set<(event: CloudConvStatus) => void>();
 	#attentionUpdatedListeners = new Set<(event: AttentionUpdated) => void>();
 	#roomUpdatedListeners = new Set<(event: RoomUpdated) => void>();
+	#botItemsUpdatedListeners = new Set<(event: BotItemsUpdated) => void>();
 	#attentionSeq: number | undefined;
 	#opening = new Map<string, { resolve: (route: ChannelRoute) => void; reject: (error: Error) => void }>();
 	#routes = new Map<string, ChannelRoute>();
@@ -223,6 +225,12 @@ export class NodeSocket {
 	onRoomUpdated(listener: (event: RoomUpdated) => void): () => void {
 		this.#roomUpdatedListeners.add(listener);
 		return () => this.#roomUpdatedListeners.delete(listener);
+	}
+
+	/** Subscribes to `bot_items_updated` WS notifications (works in both `NodeBrowser` and zero-node `CloudBrowser` mode). */
+	onBotItemsUpdated(listener: (event: BotItemsUpdated) => void): () => void {
+		this.#botItemsUpdatedListeners.add(listener);
+		return () => this.#botItemsUpdatedListeners.delete(listener);
 	}
 
 	/** Asks the server for a channel to `node`; rejects with `OpenRefused`. */
@@ -400,6 +408,9 @@ export class NodeSocket {
 				return;
 			case "room_updated":
 				for (const listener of this.#roomUpdatedListeners) listener(frame);
+				return;
+			case "bot_items_updated":
+				for (const listener of this.#botItemsUpdatedListeners) listener(frame);
 				return;
 			case "pong":
 				return;

@@ -175,7 +175,8 @@ pub use lifecycle::{
 };
 pub use nodes::{
     authenticate_node, broadcast_attention_item, broadcast_attention_updated,
-    broadcast_cloud_conv_status, broadcast_room_updated, broadcast_nodes_to_browsers, broadcast_providers_sync_to_nodes,
+    broadcast_bot_items_updated, broadcast_cloud_conv_status, broadcast_room_updated,
+    broadcast_nodes_to_browsers, broadcast_providers_sync_to_nodes,
     build_cloud_browser_initial_frames, build_node_browser_initial_frames, http_node_create,
     http_node_delete_at, http_node_delete_for_tenant_at_with_updates,
     http_nodes_list, is_node_connected_online,

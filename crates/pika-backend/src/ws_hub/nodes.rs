@@ -171,6 +171,25 @@ pub fn broadcast_attention_updated(
     }
 }
 
+/// Broadcasts a `bot_items_updated` wakeup frame to BOTH `NodeBrowser` and `CloudBrowser` sockets.
+pub fn broadcast_bot_items_updated(transport: &dyn WsTransport, bot_id: &str) {
+    if bot_id.trim().is_empty() {
+        return;
+    }
+    let frame = json!({
+        "type": "bot_items_updated",
+        "botId": bot_id,
+    })
+    .to_string();
+    for tag in [WsKind::NodeBrowser.kind_tag(), WsKind::CloudBrowser.kind_tag()] {
+        for (cid, att) in transport.list_conns_with_tag(tag) {
+            if matches!(att.kind, WsKind::NodeBrowser | WsKind::CloudBrowser) {
+                transport.send_text(&cid, &frame);
+            }
+        }
+    }
+}
+
 /// Convenience helper broadcasting an `attention_updated` frame for an [`AttentionItemRow`].
 pub fn broadcast_attention_item(transport: &dyn WsTransport, item: &AttentionItemRow) {
     broadcast_attention_updated(

@@ -27,7 +27,7 @@ import {
 	type AgentOrchestrationCommand, type AgentOrchestrationStateEvent, type AgentPrewarmStatus,
 	type AgentSlashCommand, type AgentSpawnProfile, type AgentStopTaskResult, type AgentTelemetrySnapshot, type AgentToolHotspot,
 	type AgentToolStatEntry, type AgentTurnTelemetry, type AttentionClosedEntry, type AttentionItem,
-	type AttentionListResponse, type AttentionResolveRequest, type AttentionUpdated, type ClientKey, type ConversationTools,
+	type AttentionListResponse, type AttentionResolveRequest, type AttentionUpdated, type BotItemsUpdated, type ClientKey, type ConversationTools,
 	type GcCandidate, type GcCandidateGit, type GcCandidateOwner, type GcKind, type GcReason, type GcRunStatus, type GcState, type GcSummary,
 	type NodeEvent, type NodeGcRunItemResult, type NodeGcRunResult, type NodeGcScanResult, type OrchestrationControlCommand, type OrchestrationStateSnapshot, type Parsed,
 	type Request, type Results, type ServiceTier, type StopTaskTarget,
@@ -2835,6 +2835,19 @@ describe("unified AttentionItem projection & attention_updated frames", () => {
 			{ type: "attention_updated", attentionSeq: 1, itemId: "apr_1", kind: "host_approval", state: "", updatedAt: now },
 			{ type: "attention_updated", attentionSeq: 1, itemId: "apr_1", kind: "host_approval", state: "open", updatedAt: -5 },
 			{ type: "attention_updated", attentionSeq: 1, itemId: "apr_1", kind: "host_approval", state: "open" },
+		]);
+	});
+
+	it("round-trips bot_items_updated WS frames", () => {
+		const frame: BotItemsUpdated = { type: "bot_items_updated", botId: "bot_1" };
+		expect(parseServerToClient(roundTrip({ ...frame, extraFuture: true }))).toEqual({
+			ok: true,
+			message: frame,
+		});
+		expectParsed(parseServerToClient, [frame], [
+			{ type: "bot_items_updated" },
+			{ type: "bot_items_updated", botId: "" },
+			{ type: "bot_items_updated", botId: 7 },
 		]);
 	});
 

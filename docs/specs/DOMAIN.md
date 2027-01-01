@@ -88,6 +88,8 @@ Infrastructure primitives below the 7 user-facing nouns (never top-level domain 
 5. **Orchestration:**
    - Core standardizes on two orthogonal primitives — **`Worker`** (async child execution with optional isolated worktree and one uniform completion event) and **`Board`** (shared task checklist) — plus one managed worktree namespace (`<git-common-dir>/pika/worktrees/<purpose>/<id>`).
    - `Herder` and `Foreman Arena` are decoupled opt-in extensions strictly on top of `Worker`: they never own separate worktree managers or leak into core tables, sandboxes, or permission policies.
+6. **Bot items (`bot_items`):**
+   - A **`BotItem`** is one entry of a Bot's lasting list of work across all its conversations (status `planned | in_progress | waiting | done | cancelled`, notes, links). It belongs to exactly one `Bot` (`Bot 1 : N BotItem`) and is **not** a core noun: it never replaces `Conversation`, `Agent`, `Document`, `Project`, `Room`, or `Wait`.
 
 ## 5. Forbidden Terms & Aliases
 
@@ -97,6 +99,7 @@ Infrastructure primitives below the 7 user-facing nouns (never top-level domain 
 - **Never** use `"Workspace"`, `"Deck"`, or `"Place"` as a competing domain container alongside `Project`.
 - **Never** create a `"MetaBot"`, `"Team"`, or `"Squad"` layer above `Bot` (top level is `Account/Tenant`; coordination is another `Bot` or `#room`).
 - **Never** duplicate live mutable state across two Durable Objects or two SQLite databases.
+- **Never** call a `BotItem` a task, card, or ticket, and never call it the `Board` of an orchestration (that `Board` is the shared task checklist of a `Worker` run).
 
 ## 6. Where Each Fact Lives, and Nowhere Else
 
@@ -118,6 +121,7 @@ Infrastructure primitives below the 7 user-facing nouns (never top-level domain 
 | Curated memory (`user`, `project:<id>`, `bot:<botId>`, `room:<room>`) | `PikaDO` `memory_notes` + `memory_revisions` | Session-start prompt injection; never mirrored to local `MEMORY.md` |
 | Unified tenant Model Provider Catalog & Credential Snapshot (`vault:providers`) | `PikaDO` tenant Vault (AES-256-GCM under `PIKA_VAULT_KEY`, single `(tenantId, pairingGen, snapshotRev)`-versioned full Provider Catalog + Credential Snapshot; zero per-node provider overrides) | Synced read-only catalog & credentials in paired `pika-node` `$PIKA_NODE_HOME/agent/` & ephemeral in-memory `ConversationDO` config |
 | Internal cross-worker authentication | Private `Edge → Docs`, `Edge → Conv`, and `Conv → Docs` Service Bindings trust reconstructed outbound identity headers (`Edge` builds fresh allowlisted `X-Pika-*` headers after route-specific auth — never global ingress stripping — `Conv → Docs` obtains concrete Rust decisions from `PikaDO` for argument-dependent Bot doc mutations, and CI/deploy gates enforce `workers_dev = false` and `preview_urls = false` on Docs/Conv); public-target `Conv → Edge` and `Docs → Edge` share `main`'s existing HMAC (`pika-tail` uses a shared-secret header) | None |
+| Bot items (`bot_items`: title, status, body, links, last 20 notes) & per-Bot `bot_item_no:<botId>` counter | `PikaDO` (`bot_items`, `settings`) | Bot Home and Board read models in clients |
 | Owner attention (`"Needs you"`) & tenant attention sequence | `PikaDO` (`attention_seq` cursor, closed-item log, & Needs-you projection; underlying truth in `ConversationDO` Approvals, `DocumentDO`, and local interactive Human `pika-node` prompts) | Canonical `AttentionItem` projection + single multi-tab notification deduplicator |
 
 ## 7. Target vs. Current Transition & Doc-Rot Enforcement
