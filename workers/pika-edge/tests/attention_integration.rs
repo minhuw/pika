@@ -11,24 +11,26 @@
 mod common;
 
 use common::{WorkerHarness, body_str};
+use pika_backend::auth::{TokenScope, mint_owner_token};
 use pika_backend::cloud_auth::{
     CloudConvSecrets, HEADER_CONV_ID, HmacDirection, sign_cloud_conv_headers,
 };
 use pika_backend::handlers::attention_routes::resolve_attention_item;
 use pika_backend::handlers::HttpResponse;
 use pika_backend::split_rpc::{
-    AttentionLookupRpcReq, CloudConvActivateRpcReq, CloudConvApprovalProjectionRpcReq,
-    CloudConvApprovalSnapshotRpcReq, CloudConvCreateRpcReq, CloudConvCreateRpcResp,
-    CloudConvDeleteRpcReq, do_attention_lookup, do_cloud_conv_activate,
-    do_cloud_conv_approval_projection, do_cloud_conv_approval_snapshot, do_cloud_conv_create,
-    do_cloud_conv_delete_with_ws,
+    AttentionLookupRpcReq, AuthOperation, AuthOwnerReq, CloudConvActivateRpcReq,
+    CloudConvApprovalProjectionRpcReq, CloudConvApprovalSnapshotRpcReq, CloudConvCreateRpcReq,
+    CloudConvCreateRpcResp, CloudConvDeleteRpcReq, do_attention_lookup, do_auth_owner,
+    do_cloud_conv_activate, do_cloud_conv_approval_projection, do_cloud_conv_approval_snapshot,
+    do_cloud_conv_create, do_cloud_conv_delete_with_ws,
 };
 use pika_backend::vault::{PutMagpieSettingsRequest, put_magpie_settings};
 use pika_backend::ws_hub::{WsAttachment, WsKind, build_node_browser_initial_frames};
 use pika_core::catalog::{
     self, BotAutomationV2Row, BotWebhookOutboxRow, ClaimScheduleSlotOutcome,
     ClaimScheduleSlotParams, CloudOwnerKind, CloudTrustClass, DispatchRelayCloudDeliveryOutcome,
-    DispatchScheduleClaimOutcome, DispatchWebhookOutboxOutcome, RelayCloudDeliveryRow,
+    DispatchScheduleClaimOutcome, DispatchWebhookOutboxOutcome, OwnerTokenRow,
+    RelayCloudDeliveryRow, insert_owner_token,
 };
 use pika_core::policy::PolicyEffect;
 use pika_core::traits::{Clock, Meta};
@@ -36,9 +38,10 @@ use pika_core::util::sha256_hex;
 use pika_edge::cloud_edge::{
     DOCS_TO_EDGE_SCOPE_PREFIX, EdgeCloudInternalRoute, InternalAdmitSendOutcome,
     build_approval_approve_command, build_approval_deny_command, build_attention_answer_admit_body,
-    match_edge_cloud_internal_route, parse_attention_answer_admit_response,
+    host_approval_forward_command, match_edge_cloud_internal_route,
+    parse_attention_answer_admit_response,
     parse_attention_resolve_request, parse_docs_attention_projection_body,
-    verify_docs_to_edge_hmac,
+    phone_resolve_refusal, verify_docs_to_edge_hmac,
 };
 use pika_edge::durable_object::{
     settle_room_delivery_after_admit_tx_with_ws, settle_schedule_after_admit_tx_with_ws,
@@ -70,6 +73,170 @@ fn setup_edge_harness() -> WorkerHarness {
     )
     .unwrap();
     h
+}
+
+#[tokio::test]
+async fn phone_final_check_runs_after_the_lookup() {
+    let h = setup_edge_harness();
+    let phone = format!("pkp_{}", "P".repeat(43));
+    let token_hash = sha256_hex(phone.as_bytes());
+    h.meta
+        .tx(|tx| {
+            insert_owner_token(
+                tx,
+                &OwnerTokenRow {
+                    id: "tok_phone_resolve".into(),
+                    name: "Pika for iPhone".into(),
+                    token_hash,
+                    created_at: 1,
+                    last_seen_at: None,
+                    last_ip: None,
+                    scope: Some("phone".into()),
+                },
+            )
+        })
+        .unwrap();
+    let full = mint_owner_token(&h.meta, &h.clock, &h.id_gen, "cli").unwrap();
+
+    for (item_id, kind) in [("appr_phone_1", "host_approval"), ("q_phone_1", "bot_question")] {
+        do_cloud_conv_approval_projection(
+            &h.meta,
+            &h.clock,
+            None,
+            &CloudConvApprovalProjectionRpcReq {
+                item_id: item_id.into(),
+                kind: kind.into(),
+                state: "open".into(),
+                title: Some(format!("Phone {item_id}")),
+                proj_rev: 1,
+                ..Default::default()
+            },
+        )
+        .into_result()
+        .unwrap();
+    }
+
+    let phone_auth = format!("Bearer {phone}");
+    let full_auth = format!("Bearer {}", full.token);
+    let auth_op = AuthOperation {
+        method: "POST".into(),
+        path: "/api/v1/attention/appr_phone_1/resolve".into(),
+    };
+    // The auth RPC cannot read the action or the item kind yet: `NeedsBody` passes it for a phone.
+    for auth in [&phone_auth, &full_auth] {
+        let resp = do_auth_owner(
+            &h.meta,
+            &h.worker_cfg,
+            &h.clock,
+            &AuthOwnerReq {
+                authorization: Some(auth.clone()),
+                cookie: None,
+                operation: Some(auth_op.clone()),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            resp.scope.as_deref(),
+            (auth == &phone_auth).then_some("phone")
+        );
+    }
+
+    // The Edge runs the final check after the lookup, with the action and the looked-up kind.
+    for (item_id, action, phone_allowed) in [
+        ("appr_phone_1", "deny", true),
+        ("appr_phone_1", "approve", false),
+        ("appr_phone_1", "answer", false),
+        ("appr_phone_1", "dismiss", false),
+        ("q_phone_1", "answer", true),
+        ("q_phone_1", "dismiss", true),
+        ("q_phone_1", "deny", false),
+        ("q_phone_1", "approve", false),
+    ] {
+        let lookup = do_attention_lookup(
+            &h.meta,
+            &AttentionLookupRpcReq {
+                item_id: item_id.into(),
+            },
+        )
+        .into_result()
+        .unwrap();
+        let expected_kind = if item_id.starts_with("appr") { "host_approval" } else { "bot_question" };
+        assert_eq!(lookup.kind, expected_kind);
+        let refusal = phone_resolve_refusal(TokenScope::Phone, action, &lookup.kind);
+        if phone_allowed {
+            assert!(refusal.is_none(), "phone {action} {}", lookup.kind);
+        } else {
+            let api = refusal.unwrap_or_else(|| panic!("phone {action} {}", lookup.kind));
+            assert_eq!((api.status, api.code.as_str()), (403, "forbidden"));
+        }
+        assert!(
+            phone_resolve_refusal(TokenScope::Full, action, &lookup.kind).is_none(),
+            "full token {action} {}",
+            lookup.kind
+        );
+    }
+    // An action that is not listed stays refused for a phone, also after the lookup.
+    for action in ["resolve", "explode"] {
+        let api = phone_resolve_refusal(TokenScope::Phone, action, "host_approval").unwrap();
+        assert_eq!((api.status, api.code.as_str()), (403, "forbidden"));
+    }
+    // A refusal never builds the command body that would be sent to `/commands`.
+    let built = std::sync::atomic::AtomicBool::new(false);
+    let err = host_approval_forward_command(
+        TokenScope::Phone,
+        "approve",
+        "appr_phone_1",
+        None,
+        || async {
+            built.store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok(json!({ "type": "approval_approve" }))
+        },
+    )
+    .await
+    .unwrap_err();
+    assert_eq!((err.status, err.code.as_str()), (403, "forbidden"));
+    assert!(!built.load(std::sync::atomic::Ordering::SeqCst));
+
+    // The same decision lets a full token build the approve command.
+    let built = std::sync::atomic::AtomicBool::new(false);
+    let body = host_approval_forward_command(
+        TokenScope::Full,
+        "approve",
+        "appr_phone_1",
+        None,
+        || async {
+            built.store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok(json!({ "type": "approval_approve" }))
+        },
+    )
+    .await
+    .unwrap();
+    assert!(built.load(std::sync::atomic::Ordering::SeqCst));
+    assert_eq!(body["type"], "approval_approve");
+
+    // A phone deny builds the deny command and never reads a snapshot.
+    let body = host_approval_forward_command(
+        TokenScope::Phone,
+        "deny",
+        "appr_phone_1",
+        Some("not now"),
+        || async { panic!("deny must not call approve") },
+    )
+    .await
+    .unwrap();
+    assert_eq!(body["type"], "approval_deny");
+    assert_eq!(body["reason"], "not now");
+
+    // An unknown item is not found by the lookup, before any final check runs.
+    let missing = do_attention_lookup(
+        &h.meta,
+        &AttentionLookupRpcReq {
+            item_id: "no_such_phone_item".into(),
+        },
+    )
+    .into_result()
+    .unwrap_err();
+    assert_eq!((missing.status, missing.code.as_str()), (404, "not_found"));
 }
 
 fn body_json(resp: &HttpResponse) -> Value {

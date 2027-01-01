@@ -1,0 +1,23 @@
+{
+  "ok": true,
+  "attentionSeq": 15,
+  "item": {
+    "id": "q_1",
+    "itemId": "q_1",
+    "kind": "bot_question",
+    "source": "pika",
+    "state": "resolved",
+    "priority": "normal",
+    "attentionSeq": 10,
+    "projRev": 2,
+    "convId": "cc_1",
+    "botId": "bot_1",
+    "title": "Which inbox should I clean?",
+    "body": "Two inboxes match your rule.",
+    "resolution": "Work",
+    "expiresAt": 1767003600000,
+    "createdAt": 1767000000000,
+    "updatedAt": 1767000001000,
+    "resolvedAt": 1767000001000
+  }
+}

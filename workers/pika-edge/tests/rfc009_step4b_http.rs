@@ -28,7 +28,7 @@ use pika_backend::split_rpc::{
     owner_scope_from_reply, worker_execute_search,
 };
 use pika_backend::{ApiError, DoRpcError};
-use pika_core::catalog::{OwnerTokenRow, insert_owner_token};
+use pika_core::catalog::{ATTENTION_ITEM_KINDS, OwnerTokenRow, insert_owner_token};
 use pika_core::mem_cap::IsolateRole;
 use pika_core::read_pin::ReadScope;
 use pika_core::search_index::ReadScope as SearchScope;
@@ -40,6 +40,7 @@ use pika_core::tokenizer::ParsedQuery;
 use pika_core::traits::Meta;
 use pika_core::util::sha256_hex;
 use pika_core::{CoreError, CoreResult, EngineConfig};
+use pika_edge::cloud_edge::phone_resolve_refusal;
 use serde_json::{Value, json};
 
 // =========================================================================
@@ -1103,6 +1104,11 @@ async fn walk_every_route_through_the_real_preflight() {
         "GET /api/v1/attention/x1".to_owned(),
     ];
     expected_phone.sort();
+    // The auth RPC passes `POST resolve` as `NeedsBody`; the Edge runs the final check after the
+    // lookup (section C step 4), while `PikaDO`'s preflight cannot read the body and refuses it.
+    let mut expected_phone_rpc = expected_phone.clone();
+    expected_phone_rpc.push("POST /api/v1/attention/x1/resolve".to_owned());
+    expected_phone_rpc.sort();
     for required in [
         RouteId::NodeRelaySessions,
         RouteId::NodeRelayRooms,
@@ -1216,8 +1222,8 @@ async fn walk_every_route_through_the_real_preflight() {
             "{mode:?}: exact list of what a phone token may do"
         );
         assert_eq!(
-            rpc_allowed, expected_phone,
-            "{mode:?}: the auth RPC allows exactly the same list"
+            rpc_allowed, expected_phone_rpc,
+            "{mode:?}: the auth RPC allows the list plus resolve as NeedsBody"
         );
 
         // The Edge-only release path is in no route table, so it is always refused.
@@ -1244,6 +1250,29 @@ async fn walk_every_route_through_the_real_preflight() {
                 (err.status, err.error),
                 (403, "forbidden"),
                 "{mode:?}: release {method}"
+            );
+        }
+    }
+
+    // The resolve final check, action by action against every item kind (section C step 4).
+    for &action in &["approve", "deny", "answer", "resolve", "dismiss"] {
+        for &kind in ATTENTION_ITEM_KINDS {
+            let allowed = matches!(
+                (action, kind),
+                ("deny", "host_approval") | ("answer" | "dismiss", "bot_question")
+            );
+            let refusal = phone_resolve_refusal(TokenScope::Phone, action, kind);
+            assert_eq!(
+                refusal.is_none(),
+                allowed,
+                "phone resolve {action} of {kind}"
+            );
+            if let Some(api) = refusal {
+                assert_eq!((api.status, api.code.as_str()), (403, "forbidden"));
+            }
+            assert!(
+                phone_resolve_refusal(TokenScope::Full, action, kind).is_none(),
+                "full token resolve {action} of {kind}"
             );
         }
     }

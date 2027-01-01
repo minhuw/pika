@@ -38,6 +38,16 @@ final class FixtureTests: XCTestCase {
                 XCTAssertFalse(decoded.item.itemId.isEmpty, "\(name)")
                 XCTAssertFalse(decoded.item.kind.isEmpty, "\(name)")
                 seen.insert(name)
+            } else if name == "deny" {
+                let decoded = try JSONDecoder().decode(DenyReply.self, from: data)
+                XCTAssertTrue(decoded.ok, "\(name)")
+                XCTAssertEqual(decoded.command, "approval_deny")
+                seen.insert(name)
+            } else if name == "answer" {
+                let decoded = try JSONDecoder().decode(AnswerReply.self, from: data)
+                XCTAssertTrue(decoded.ok, "\(name)")
+                XCTAssertEqual(decoded.item.kind, "bot_question")
+                seen.insert(name)
             } else {
                 XCTFail("No type registered for fixture \(name)")
             }
@@ -47,6 +57,8 @@ final class FixtureTests: XCTestCase {
             "attention-list-page",
             "item-question",
             "item-approval-open",
+            "deny",
+            "answer",
         ] {
             XCTAssertTrue(seen.contains(expected), "missing fixture \(expected)")
         }
@@ -84,6 +96,19 @@ final class FixtureTests: XCTestCase {
                     from: Data(contentsOf: url)
                 )
                 XCTAssertEqual(decoded.item, plain.item, "\(name)")
+            } else if name == "deny" {
+                rewritten = try JSONSerialization.data(withJSONObject: root)
+                let decoded = try JSONDecoder().decode(DenyReply.self, from: rewritten)
+                let plain = try JSONDecoder().decode(DenyReply.self, from: Data(contentsOf: url))
+                XCTAssertEqual(decoded, plain, "\(name)")
+            } else if name == "answer" {
+                var item = try XCTUnwrap(root["item"] as? [String: Any])
+                item["futureItemField"] = "ignored"
+                root["item"] = item
+                rewritten = try JSONSerialization.data(withJSONObject: root)
+                let decoded = try JSONDecoder().decode(AnswerReply.self, from: rewritten)
+                let plain = try JSONDecoder().decode(AnswerReply.self, from: Data(contentsOf: url))
+                XCTAssertEqual(decoded, plain, "\(name)")
             } else {
                 XCTFail("No type registered for fixture \(name)")
             }
@@ -174,6 +199,21 @@ final class FixtureTests: XCTestCase {
 }
 
 private struct ItemDetailEnvelope: Decodable {
+    let item: AttentionItem
+}
+
+private struct DenyReply: Decodable, Equatable {
+    let ok: Bool
+    let command: String
+    let approvalId: String
+    let state: String
+    let projRev: Int
+    let transitioned: Bool
+}
+
+private struct AnswerReply: Decodable, Equatable {
+    let ok: Bool
+    let attentionSeq: Int64
     let item: AttentionItem
 }
 

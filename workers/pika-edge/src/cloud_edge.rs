@@ -10,6 +10,7 @@
 use std::collections::BTreeMap;
 
 use pika_backend::ApiError;
+use pika_backend::auth::{OwnerOperation, ScopeDecision, TokenScope, check_token_scope};
 use pika_backend::cloud_auth::{
     CloudConvSecrets, HEADER_CONV_ID, HmacDirection, VerifiedCloudHmac, validate_conversation_id,
     verify_cloud_conv_headers,
@@ -520,6 +521,21 @@ pub fn parse_docs_attention_projection_body(
     Ok(req)
 }
 
+/// The final phone check for `POST /api/v1/attention/:id/resolve` (section C step 4): the Edge
+/// runs it after the lookup gave the item kind and before any effect. A full token is always
+/// allowed; a phone token only the listed action and kind pairs.
+pub fn phone_resolve_refusal(scope: TokenScope, action: &str, kind: &str) -> Option<ApiError> {
+    let op = OwnerOperation {
+        method: "POST",
+        route: Some(pika_backend::route_table::RouteId::OwnerAttentionResolve),
+        resolve: Some((action, kind)),
+    };
+    match check_token_scope(scope, &op) {
+        ScopeDecision::Allow => None,
+        ScopeDecision::NeedsBody | ScopeDecision::Deny => Some(ApiError::new(403, "forbidden")),
+    }
+}
+
 /// Builds the `ConversationDO POST /commands` body for `approval_deny`.
 pub fn build_approval_deny_command(approval_id: &str, reason: Option<&str>) -> Value {
     let mut body = json!({
@@ -530,6 +546,30 @@ pub fn build_approval_deny_command(approval_id: &str, reason: Option<&str>) -> V
         body["reason"] = Value::String(r.to_owned());
     }
     body
+}
+
+/// The plain decision for one `host_approval` resolve: the phone check runs before the approve
+/// closure (snapshot read + command body) is called, so a refusal never builds or sends a
+/// `POST /commands` request.
+pub async fn host_approval_forward_command<F, Fut>(
+    scope: TokenScope,
+    action: &str,
+    item_id: &str,
+    reason: Option<&str>,
+    approve: F,
+) -> Result<Value, ApiError>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<Value, ApiError>>,
+{
+    if let Some(api) = phone_resolve_refusal(scope, action, "host_approval") {
+        return Err(api);
+    }
+    match action {
+        "approve" => approve().await,
+        "deny" => Ok(build_approval_deny_command(item_id, reason)),
+        _ => Err(ApiError::bad_request("host_approval only supports approve or deny")),
+    }
 }
 
 /// Inserts `pinnedMemory` into an admit body only when non-empty (RFC-014 drift closure).
@@ -1418,7 +1458,7 @@ pub(crate) mod wasm {
 
     use futures_util::future::{Either, select};
     use futures_util::{StreamExt, stream};
-    use pika_backend::auth::WorkerConfig;
+    use pika_backend::auth::{TokenScope, WorkerConfig};
     use pika_backend::cloud_auth::{
         HEADER_CONV_ID, HEADER_SCOPE, HmacDirection, sign_cloud_conv_headers,
         validate_cloud_https_origin, validate_cloud_provider_base_url, validate_cloud_uid,
@@ -1491,8 +1531,8 @@ pub(crate) mod wasm {
         format_latch_error_body, merge_bot_config_into_init_body, parse_approval_snapshot_rpc_req,
         parse_attention_answer_admit_response, parse_attention_resolve_request,
         parse_cloud_conv_latch_body, parse_doc_batch_admit_request,
-        parse_doc_batch_conv_admit_response, parse_docs_attention_projection_body,
-        verify_docs_to_edge_hmac,
+        host_approval_forward_command, parse_doc_batch_conv_admit_response,
+        parse_docs_attention_projection_body, phone_resolve_refusal, verify_docs_to_edge_hmac,
     };
     use crate::platform::{WasmClock, read_request_bounded, read_response_bounded, streamed_response};
     use crate::{HEADER_INTERNAL_JOB, HEADER_PIKA_UID, HEADER_REQ_ID, INTERNAL_JOB_HEADER_VALUE};
@@ -3219,6 +3259,7 @@ pub(crate) mod wasm {
         cfg: &WorkerConfig,
         uid: &str,
         item_id: &str,
+        scope: TokenScope,
         req_id: &str,
     ) -> Result<Response> {
         let body_bytes = match read_request_bounded(&mut req, MAX_CLOUD_CONTROL_BODY_BYTES).await {
@@ -3248,6 +3289,10 @@ pub(crate) mod wasm {
             Err(api) => return api_err_resp(api, req_id),
         };
 
+        if let Some(api) = phone_resolve_refusal(scope, action, &lookup.kind) {
+            return api_err_resp(api, req_id);
+        }
+
         if lookup.kind == "host_approval" {
             let Some(ref conv_id) = lookup.conv_id else {
                 return api_err_resp(
@@ -3268,16 +3313,17 @@ pub(crate) mod wasm {
             {
                 return api_err_resp(api, req_id);
             }
-            let forward_body = match action {
-                "approve" => {
+            let forward_body = match host_approval_forward_command(
+                scope,
+                action,
+                &lookup.item_id,
+                resolve_req.reason.as_deref(),
+                || async {
                     if cfg.cloud_emergency_drain {
-                        return api_err_resp(
-                            ApiError::new(409, "cloud_conv_drain_mode")
-                                .with_message("approval_approve is blocked in drain mode"),
-                            req_id,
-                        );
+                        return Err(ApiError::new(409, "cloud_conv_drain_mode")
+                            .with_message("approval_approve is blocked in drain mode"));
                     }
-                    let snap: CloudConvApprovalSnapshotRpcResp = match call_do_cloud_rpc(
+                    let snap: CloudConvApprovalSnapshotRpcResp = call_do_cloud_rpc(
                         stub,
                         uid,
                         req_id,
@@ -3292,20 +3338,14 @@ pub(crate) mod wasm {
                         },
                         64 * 1024,
                     )
-                    .await
-                    {
-                        Ok(s) => s,
-                        Err(api) => return api_err_resp(api, req_id),
-                    };
-                    build_approval_approve_command(&snap)
-                }
-                "deny" => build_approval_deny_command(&lookup.item_id, resolve_req.reason.as_deref()),
-                _ => {
-                    return api_err_resp(
-                        ApiError::bad_request("host_approval only supports approve or deny"),
-                        req_id,
-                    );
-                }
+                    .await?;
+                    Ok(build_approval_approve_command(&snap))
+                },
+            )
+            .await
+            {
+                Ok(body) => body,
+                Err(api) => return api_err_resp(api, req_id),
             };
             let (st, bytes) = match call_pika_conv_json(
                 env,

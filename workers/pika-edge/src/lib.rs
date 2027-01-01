@@ -3169,7 +3169,7 @@ mod entrypoints {
         // (two-await approval snapshot/command for `host_approval`, `ConversationDO /__internal/admit`
         // for `bot_question` answer, and `PikaDO /__internal/attention-resolve` for PikaDO-owned kinds).
         if matched.id == RouteId::OwnerAttentionResolve {
-            let _scope = match authenticate_edge_owner_and_csrf(
+            let scope = match authenticate_edge_owner_and_csrf(
                 &req,
                 &env,
                 Some(&stub),
@@ -3204,6 +3204,7 @@ mod entrypoints {
                 &cfg,
                 &resolved.uid,
                 &item_id,
+                scope,
                 &req_id,
             )
             .await;

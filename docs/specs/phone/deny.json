@@ -1,0 +1,8 @@
+{
+  "ok": true,
+  "command": "approval_deny",
+  "approvalId": "apr_1",
+  "state": "denied",
+  "projRev": 2,
+  "transitioned": true
+}

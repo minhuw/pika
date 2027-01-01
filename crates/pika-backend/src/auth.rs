@@ -957,6 +957,12 @@ pub fn check_token_scope(scope: TokenScope, op: &OwnerOperation<'_>) -> ScopeDec
                     ScopeDecision::Allow
                 }
                 ("DELETE", Some(RouteId::OwnerAuthClientsSelf)) => ScopeDecision::Allow,
+                ("POST", Some(RouteId::OwnerAttentionResolve)) => match op.resolve {
+                    None => ScopeDecision::NeedsBody,
+                    Some(("deny", "host_approval"))
+                    | Some(("answer" | "dismiss", "bot_question")) => ScopeDecision::Allow,
+                    _ => ScopeDecision::Deny,
+                },
                 _ => ScopeDecision::Deny,
             }
         }
@@ -2290,6 +2296,8 @@ mod tests {
                     || (method == "DELETE" && id == RouteId::OwnerAuthClientsSelf);
                 let expected = if allowed {
                     ScopeDecision::Allow
+                } else if method == "POST" && id == RouteId::OwnerAttentionResolve {
+                    ScopeDecision::NeedsBody
                 } else {
                     ScopeDecision::Deny
                 };
@@ -2324,12 +2332,86 @@ mod tests {
                 route: Some(RouteId::OwnerAttentionResolve),
                 resolve: Some((action, kind)),
             };
+            let expected = if matches!(
+                (action, kind),
+                ("deny", "host_approval") | ("answer" | "dismiss", "bot_question")
+            ) {
+                ScopeDecision::Allow
+            } else {
+                ScopeDecision::Deny
+            };
             assert_eq!(
                 check_token_scope(TokenScope::Phone, &op),
-                ScopeDecision::Deny,
+                expected,
                 "resolve {action} {kind}"
             );
         }
+    }
+
+    #[test]
+    fn phone_resolve_table() {
+        const ACTIONS: &[&str] = &["approve", "deny", "answer", "resolve", "dismiss"];
+        for &action in ACTIONS {
+            for &kind in pika_core::catalog::ATTENTION_ITEM_KINDS {
+                let op = OwnerOperation {
+                    method: "POST",
+                    route: Some(RouteId::OwnerAttentionResolve),
+                    resolve: Some((action, kind)),
+                };
+                assert_eq!(
+                    check_token_scope(TokenScope::Full, &op),
+                    ScopeDecision::Allow,
+                    "full token resolve {action} {kind}"
+                );
+                let expected = if matches!(
+                    (action, kind),
+                    ("deny", "host_approval") | ("answer" | "dismiss", "bot_question")
+                ) {
+                    ScopeDecision::Allow
+                } else {
+                    ScopeDecision::Deny
+                };
+                assert_eq!(
+                    check_token_scope(TokenScope::Phone, &op),
+                    expected,
+                    "phone token resolve {action} {kind}"
+                );
+            }
+        }
+        for &(action, kind) in &[("deny", "unknown_kind"), ("answer", "host_approval")] {
+            let op = OwnerOperation {
+                method: "POST",
+                route: Some(RouteId::OwnerAttentionResolve),
+                resolve: Some((action, kind)),
+            };
+            assert_eq!(
+                check_token_scope(TokenScope::Phone, &op),
+                ScopeDecision::Deny,
+                "phone token resolve {action} {kind}"
+            );
+        }
+        for &method in &["GET", "PUT", "PATCH", "DELETE"] {
+            let op = OwnerOperation {
+                method,
+                route: Some(RouteId::OwnerAttentionResolve),
+                resolve: Some(("deny", "host_approval")),
+            };
+            assert_eq!(
+                check_token_scope(TokenScope::Phone, &op),
+                ScopeDecision::Deny,
+                "phone token {method} resolve"
+            );
+        }
+        let pending = OwnerOperation {
+            method: "POST",
+            route: Some(RouteId::OwnerAttentionResolve),
+            resolve: None,
+        };
+        assert_eq!(
+            check_token_scope(TokenScope::Phone, &pending),
+            ScopeDecision::NeedsBody,
+            "the resolve body is read before the final check"
+        );
     }
 
     #[test]
