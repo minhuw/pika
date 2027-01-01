@@ -266,7 +266,7 @@ async fn the_native_tick_cancels_a_stuck_claim_and_leaves_a_dispatched_one() {
     let (_, automation, slot) = stuck_schedule(&mut h).await;
     h.exec(
         "INSERT INTO bot_schedule_claims SELECT automation_id, schedule_rev, 1, bot_id, conv_id, occurrence_id, admission_id, \
-         frozen_envelope_json, content_digest, bot_epoch, retry_until_ms, 'dispatched', created_at, updated_at FROM bot_schedule_claims",
+         frozen_envelope_json, content_digest, bot_epoch, retry_until_ms, 'dispatched', created_at, updated_at, last_attempt_at FROM bot_schedule_claims",
         &[],
     );
     h.clock.advance(MINUTE_MS);
@@ -280,7 +280,7 @@ fn add_overdue_claims(h: &WorkerHarness, count: i64) {
     h.exec(
         "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?1) \
          INSERT INTO bot_schedule_claims SELECT automation_id, schedule_rev, i, bot_id, conv_id, occurrence_id, admission_id, \
-         frozen_envelope_json, content_digest, bot_epoch, retry_until_ms, 'claimed', created_at, updated_at FROM bot_schedule_claims, n",
+         frozen_envelope_json, content_digest, bot_epoch, retry_until_ms, 'claimed', created_at, updated_at, last_attempt_at FROM bot_schedule_claims, n",
         sql_params!(count),
     );
 }
