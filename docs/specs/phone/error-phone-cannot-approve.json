@@ -1,0 +1,6 @@
+{
+  "error": "phone_cannot_approve",
+  "details": {
+    "reason": "tool_not_allowed"
+  }
+}

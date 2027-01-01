@@ -144,7 +144,7 @@ async fn phone_final_check_runs_after_the_lookup() {
     // The Edge runs the final check after the lookup, with the action and the looked-up kind.
     for (item_id, action, phone_allowed) in [
         ("appr_phone_1", "deny", true),
-        ("appr_phone_1", "approve", false),
+        ("appr_phone_1", "approve", true),
         ("appr_phone_1", "answer", false),
         ("appr_phone_1", "dismiss", false),
         ("q_phone_1", "answer", true),
@@ -162,7 +162,7 @@ async fn phone_final_check_runs_after_the_lookup() {
         .unwrap();
         let expected_kind = if item_id.starts_with("appr") { "host_approval" } else { "bot_question" };
         assert_eq!(lookup.kind, expected_kind);
-        let refusal = phone_resolve_refusal(TokenScope::Phone, action, &lookup.kind);
+        let refusal = phone_resolve_refusal(TokenScope::Phone, action, &lookup.kind, None);
         if phone_allowed {
             assert!(refusal.is_none(), "phone {action} {}", lookup.kind);
         } else {
@@ -170,23 +170,40 @@ async fn phone_final_check_runs_after_the_lookup() {
             assert_eq!((api.status, api.code.as_str()), (403, "forbidden"));
         }
         assert!(
-            phone_resolve_refusal(TokenScope::Full, action, &lookup.kind).is_none(),
+            phone_resolve_refusal(TokenScope::Full, action, &lookup.kind, None).is_none(),
             "full token {action} {}",
             lookup.kind
         );
     }
     // An action that is not listed stays refused for a phone, also after the lookup.
     for action in ["resolve", "explode"] {
-        let api = phone_resolve_refusal(TokenScope::Phone, action, "host_approval").unwrap();
+        let api = phone_resolve_refusal(TokenScope::Phone, action, "host_approval", None).unwrap();
         assert_eq!((api.status, api.code.as_str()), (403, "forbidden"));
     }
     // A refusal never builds the command body that would be sent to `/commands`.
+    let remote = pika_backend::phone::ApprovalCall {
+        approval_id: "apr_1".into(),
+        conversation_id: "cc_1".into(),
+        bot_id: Some("bot_1".into()),
+        tool_name: "cloud_mcp_call".into(),
+        state: "open".into(),
+        created_at: 1,
+        updated_at: 1,
+        expires_at: 2,
+        complete: true,
+        args_bytes: 2,
+        args: Some(json!({})),
+        target: Some(json!({})),
+        destination: None,
+        outcome: None,
+    };
     let built = std::sync::atomic::AtomicBool::new(false);
     let err = host_approval_forward_command(
         TokenScope::Phone,
         "approve",
         "appr_phone_1",
         None,
+        Some(&remote),
         || async {
             built.store(true, std::sync::atomic::Ordering::SeqCst);
             Ok(json!({ "type": "approval_approve" }))
@@ -194,7 +211,14 @@ async fn phone_final_check_runs_after_the_lookup() {
     )
     .await
     .unwrap_err();
-    assert_eq!((err.status, err.code.as_str()), (403, "forbidden"));
+    assert_eq!((err.status, err.code.as_str()), (409, "phone_cannot_approve"));
+    assert_eq!(
+        err.details
+            .as_deref()
+            .and_then(|d| d.get("reason"))
+            .and_then(Value::as_str),
+        Some("tool_not_allowed")
+    );
     assert!(!built.load(std::sync::atomic::Ordering::SeqCst));
 
     // The same decision lets a full token build the approve command.
@@ -203,6 +227,7 @@ async fn phone_final_check_runs_after_the_lookup() {
         TokenScope::Full,
         "approve",
         "appr_phone_1",
+        None,
         None,
         || async {
             built.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -220,6 +245,7 @@ async fn phone_final_check_runs_after_the_lookup() {
         "deny",
         "appr_phone_1",
         Some("not now"),
+        None,
         || async { panic!("deny must not call approve") },
     )
     .await

@@ -11,6 +11,7 @@ pub use pika_backend::{
 #[global_allocator]
 static ALLOC: pika_core::mem_cap::CapAlloc = pika_core::mem_cap::CapAlloc::new();
 
+pub mod attention_item;
 pub mod cloud_edge;
 pub mod do_meta;
 #[cfg(target_arch = "wasm32")]
@@ -3320,6 +3321,33 @@ mod entrypoints {
                 scope,
                 &matched,
                 &qp,
+                &req_id,
+            )
+            .await;
+        }
+
+        // Pre-dispatched route: `GET /api/v1/attention/:id` is forwarded to PikaDO like any GET
+        // (its preflight does authentication and policy), then the Edge adds the approval call and
+        // its phone check.
+        if matched.id == RouteId::OwnerAttentionItem && method_str == "GET" {
+            let (forward_headers, _) = build_sanitized_forward_headers(
+                &req,
+                &url,
+                &resolved.uid,
+                &req_id,
+                resolved.explicit_user_mount,
+            )?;
+            let mut init = RequestInit::new();
+            init.with_method(req.method())
+                .with_headers(forward_headers)
+                .with_redirect(worker::RequestRedirect::Manual);
+            let fwd_req = Request::new_with_init(url.as_str(), &init)?;
+            let response = stub.fetch_with_request(fwd_req).await?;
+            return crate::attention_item::wasm::handle_edge_owner_attention_item_response(
+                response,
+                &env,
+                &cfg,
+                &resolved.uid,
                 &req_id,
             )
             .await;

@@ -1,0 +1,57 @@
+{
+  "item": {
+    "id": "apr_2",
+    "itemId": "apr_2",
+    "kind": "host_approval",
+    "source": "conv",
+    "state": "open",
+    "priority": "high",
+    "attentionSeq": 13,
+    "projRev": 1,
+    "convId": "cc_2",
+    "botId": "bot_1",
+    "botName": "Mail Bot",
+    "toolName": "cloud_mcp_call",
+    "title": "Call remote MCP github/create_issue",
+    "body": "Create an issue in acme/web.",
+    "targetSummary": "Call remote MCP github/create_issue",
+    "frozenPolicyTarget": {
+      "toolName": "cloud_mcp_call",
+      "serverId": "github",
+      "remoteToolName": "create_issue"
+    },
+    "expiresAt": 1767003600000,
+    "createdAt": 1767000002000,
+    "updatedAt": 1767000002000
+  },
+  "call": {
+    "approvalId": "apr_2",
+    "conversationId": "cc_2",
+    "botId": "bot_1",
+    "toolName": "cloud_mcp_call",
+    "state": "open",
+    "createdAt": 1767000002000,
+    "updatedAt": 1767000002000,
+    "expiresAt": 1767003600000,
+    "complete": true,
+    "argsBytes": 75,
+    "args": {
+      "serverId": "github",
+      "toolName": "create_issue",
+      "arguments": {
+        "title": "Bug"
+      }
+    },
+    "target": {
+      "toolName": "cloud_mcp_call",
+      "serverId": "github",
+      "remoteToolName": "create_issue"
+    },
+    "destination": null,
+    "outcome": null
+  },
+  "phoneApprove": {
+    "allowed": false,
+    "code": "tool_not_allowed"
+  }
+}

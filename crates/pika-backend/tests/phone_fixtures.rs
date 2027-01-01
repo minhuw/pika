@@ -5,11 +5,13 @@
 use std::collections::BTreeSet;
 use std::path::Path;
 
+use pika_backend::ApiError;
 use pika_backend::handlers::attention_routes::{
     AttentionItemDetailResponse, AttentionListResponse, AttentionResolveResponse,
 };
-use serde::{Deserialize, Serialize};
+use pika_backend::phone::{ApprovalCall, ApprovalDestination, phone_refusal};
 use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
@@ -21,6 +23,15 @@ struct DenyReply {
     state: String,
     proj_rev: i64,
     transitioned: bool,
+}
+
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ApproveReply {
+    ok: bool,
+    approval_id: String,
+    state: String,
+    outcome: Option<String>,
 }
 
 fn round_trip<T>(name: &str, value: &Value)
@@ -54,6 +65,30 @@ fn phone_fixtures_round_trip() {
         let value: Value =
             serde_json::from_str(&raw).unwrap_or_else(|e| panic!("{name}: parse: {e}"));
         if value.get("phoneApprove").is_some() {
+            let detail: AttentionItemDetailResponse = serde_json::from_value(value.clone())
+                .unwrap_or_else(|e| panic!("{name}: decode: {e}"));
+            if let Some(raw_call) = &detail.call {
+                let call: ApprovalCall = serde_json::from_value(raw_call.clone())
+                    .unwrap_or_else(|e| panic!("{name}: call decode: {e}"));
+                let refusal = phone_refusal(&call);
+                assert_eq!(
+                    detail.phone_approve.allowed,
+                    refusal.is_none(),
+                    "{name}: allowed must follow phone_refusal"
+                );
+                assert_eq!(
+                    detail.phone_approve.code.as_deref(),
+                    refusal,
+                    "{name}: code must follow phone_refusal"
+                );
+            } else {
+                assert!(!detail.phone_approve.allowed, "{name}: null call is not allowed");
+                assert_eq!(
+                    detail.phone_approve.code.as_deref(),
+                    Some("approval_check_unavailable"),
+                    "{name}: null call code"
+                );
+            }
             round_trip::<AttentionItemDetailResponse>(&name, &value);
             seen.insert(name);
         } else if value.get("command").is_some() {
@@ -61,6 +96,12 @@ fn phone_fixtures_round_trip() {
             seen.insert(name);
         } else if value.get("ok").is_some() && value.get("attentionSeq").is_some() {
             round_trip::<AttentionResolveResponse>(&name, &value);
+            seen.insert(name);
+        } else if value.get("ok").is_some() && value.get("approvalId").is_some() {
+            round_trip::<ApproveReply>(&name, &value);
+            seen.insert(name);
+        } else if value.get("error").is_some() {
+            round_trip::<ApiError>(&name, &value);
             seen.insert(name);
         } else if value.get("attentionSeq").is_some() {
             round_trip::<AttentionListResponse>(&name, &value);
@@ -72,9 +113,103 @@ fn phone_fixtures_round_trip() {
         "attention-list-page.json",
         "item-question.json",
         "item-approval-open.json",
+        "item-approval-remote.json",
+        "item-approval-too-large.json",
+        "approve-completed.json",
+        "approve-executing.json",
         "deny.json",
         "answer.json",
+        "error-phone-cannot-approve.json",
     ] {
         assert!(seen.contains(expected), "missing fixture {expected}");
+    }
+}
+
+fn call(tool_name: &str, state: &str) -> ApprovalCall {
+    ApprovalCall {
+        approval_id: "apr_test".into(),
+        conversation_id: "cc_test".into(),
+        bot_id: Some("bot_test".into()),
+        tool_name: tool_name.into(),
+        state: state.into(),
+        created_at: 1,
+        updated_at: 2,
+        expires_at: 3,
+        complete: true,
+        args_bytes: 2,
+        args: Some(serde_json::json!({})),
+        target: Some(serde_json::json!({})),
+        destination: None,
+        outcome: None,
+    }
+}
+
+fn destination() -> Option<ApprovalDestination> {
+    Some(ApprovalDestination {
+        server_id: Some("github".into()),
+        url: "https://host/path".into(),
+        query: false,
+    })
+}
+
+#[test]
+fn phone_refusal_checks_each_condition_in_order() {
+    // A local tool with an object of arguments and no destination is allowed.
+    assert_eq!(phone_refusal(&call("document_edit", "open")), None);
+    assert_eq!(phone_refusal(&call("recall_search", "open")), None);
+
+    // Only the allowed tools pass; remote tools wait for R1, even with a recorded destination.
+    let mut remote = call("cloud_mcp_call", "open");
+    remote.destination = destination();
+    assert_eq!(phone_refusal(&remote), Some("tool_not_allowed"));
+    for tool in [
+        "cloud_mcp_call",
+        "mcp__github__create_issue",
+        "mcp__magpie_web_search__web_search",
+        "cloud_mcp_list_tools",
+        "new_remote_tool",
+    ] {
+        assert_eq!(
+            phone_refusal(&call(tool, "open")),
+            Some("tool_not_allowed"),
+            "{tool}"
+        );
+    }
+
+    // State is checked first: anything not open is already answered, expired or running.
+    for state in ["executing", "completed", "denied", "expired", "cancelled", "unknown"] {
+        let mut c = call("document_edit", state);
+        c.complete = false;
+        c.args = None;
+        assert_eq!(phone_refusal(&c), Some("approval_not_open"), "{state}");
+    }
+
+    // Too large is checked before the arguments and the tool.
+    let mut too_large = call("cloud_mcp_call", "open");
+    too_large.complete = false;
+    too_large.args = None;
+    too_large.target = None;
+    assert_eq!(phone_refusal(&too_large), Some("call_too_large"));
+    // A missing `complete` counts as false.
+    let missing_complete: ApprovalCall = serde_json::from_value(serde_json::json!({
+        "approvalId": "apr_test",
+        "conversationId": "cc_test",
+        "toolName": "document_edit",
+        "state": "open",
+        "createdAt": 1,
+        "updatedAt": 2,
+        "expiresAt": 3,
+        "argsBytes": 2,
+        "args": {}
+    }))
+    .unwrap();
+    assert!(!missing_complete.complete);
+    assert_eq!(phone_refusal(&missing_complete), Some("call_too_large"));
+
+    // Arguments that are not an object cannot be read, before the tool check.
+    for args in [None, Some(serde_json::json!([1, 2])), Some(serde_json::json!("text"))] {
+        let mut c = call("cloud_mcp_call", "open");
+        c.args = args;
+        assert_eq!(phone_refusal(&c), Some("call_not_readable"));
     }
 }

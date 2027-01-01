@@ -1,0 +1,45 @@
+{
+  "item": {
+    "id": "apr_3",
+    "itemId": "apr_3",
+    "kind": "host_approval",
+    "source": "conv",
+    "state": "open",
+    "priority": "high",
+    "attentionSeq": 14,
+    "projRev": 1,
+    "convId": "cc_3",
+    "botId": "bot_1",
+    "botName": "Mail Bot",
+    "toolName": "document_edit",
+    "title": "Approve document_edit",
+    "targetSummary": "Edit Notes.md",
+    "frozenPolicyTarget": {
+      "toolName": "document_edit",
+      "documentId": "doc_1"
+    },
+    "expiresAt": 1767003600000,
+    "createdAt": 1767000003000,
+    "updatedAt": 1767000003000
+  },
+  "call": {
+    "approvalId": "apr_3",
+    "conversationId": "cc_3",
+    "botId": "bot_1",
+    "toolName": "document_edit",
+    "state": "open",
+    "createdAt": 1767000003000,
+    "updatedAt": 1767000003000,
+    "expiresAt": 1767003600000,
+    "complete": false,
+    "argsBytes": 262145,
+    "args": null,
+    "target": null,
+    "destination": null,
+    "outcome": null
+  },
+  "phoneApprove": {
+    "allowed": false,
+    "code": "call_too_large"
+  }
+}

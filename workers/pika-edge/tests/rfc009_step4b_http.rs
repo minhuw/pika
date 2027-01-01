@@ -1259,9 +1259,9 @@ async fn walk_every_route_through_the_real_preflight() {
         for &kind in ATTENTION_ITEM_KINDS {
             let allowed = matches!(
                 (action, kind),
-                ("deny", "host_approval") | ("answer" | "dismiss", "bot_question")
+                ("approve" | "deny", "host_approval") | ("answer" | "dismiss", "bot_question")
             );
-            let refusal = phone_resolve_refusal(TokenScope::Phone, action, kind);
+            let refusal = phone_resolve_refusal(TokenScope::Phone, action, kind, None);
             assert_eq!(
                 refusal.is_none(),
                 allowed,
@@ -1271,7 +1271,7 @@ async fn walk_every_route_through_the_real_preflight() {
                 assert_eq!((api.status, api.code.as_str()), (403, "forbidden"));
             }
             assert!(
-                phone_resolve_refusal(TokenScope::Full, action, kind).is_none(),
+                phone_resolve_refusal(TokenScope::Full, action, kind, None).is_none(),
                 "full token resolve {action} of {kind}"
             );
         }

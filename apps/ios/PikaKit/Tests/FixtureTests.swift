@@ -48,6 +48,15 @@ final class FixtureTests: XCTestCase {
                 XCTAssertTrue(decoded.ok, "\(name)")
                 XCTAssertEqual(decoded.item.kind, "bot_question")
                 seen.insert(name)
+            } else if name.hasPrefix("approve-") {
+                let decoded = try JSONDecoder().decode(ApproveReply.self, from: data)
+                XCTAssertTrue(decoded.ok, "\(name)")
+                XCTAssertEqual(decoded.approvalId, "apr_1")
+                seen.insert(name)
+            } else if name == "error-phone-cannot-approve" {
+                let decoded = try JSONDecoder().decode(PhoneErrorReply.self, from: data)
+                XCTAssertEqual(decoded.error, "phone_cannot_approve")
+                seen.insert(name)
             } else {
                 XCTFail("No type registered for fixture \(name)")
             }
@@ -59,6 +68,9 @@ final class FixtureTests: XCTestCase {
             "item-approval-open",
             "deny",
             "answer",
+            "approve-completed",
+            "approve-executing",
+            "error-phone-cannot-approve",
         ] {
             XCTAssertTrue(seen.contains(expected), "missing fixture \(expected)")
         }
@@ -108,6 +120,16 @@ final class FixtureTests: XCTestCase {
                 rewritten = try JSONSerialization.data(withJSONObject: root)
                 let decoded = try JSONDecoder().decode(AnswerReply.self, from: rewritten)
                 let plain = try JSONDecoder().decode(AnswerReply.self, from: Data(contentsOf: url))
+                XCTAssertEqual(decoded, plain, "\(name)")
+            } else if name.hasPrefix("approve-") {
+                rewritten = try JSONSerialization.data(withJSONObject: root)
+                let decoded = try JSONDecoder().decode(ApproveReply.self, from: rewritten)
+                let plain = try JSONDecoder().decode(ApproveReply.self, from: Data(contentsOf: url))
+                XCTAssertEqual(decoded, plain, "\(name)")
+            } else if name == "error-phone-cannot-approve" {
+                rewritten = try JSONSerialization.data(withJSONObject: root)
+                let decoded = try JSONDecoder().decode(PhoneErrorReply.self, from: rewritten)
+                let plain = try JSONDecoder().decode(PhoneErrorReply.self, from: Data(contentsOf: url))
                 XCTAssertEqual(decoded, plain, "\(name)")
             } else {
                 XCTFail("No type registered for fixture \(name)")
@@ -215,6 +237,22 @@ private struct AnswerReply: Decodable, Equatable {
     let ok: Bool
     let attentionSeq: Int64
     let item: AttentionItem
+}
+
+private struct ApproveReply: Decodable, Equatable {
+    let ok: Bool
+    let approvalId: String
+    let state: String
+    let outcome: String?
+}
+
+private struct PhoneErrorReply: Decodable, Equatable {
+    let error: String
+    let details: PhoneErrorDetails?
+}
+
+private struct PhoneErrorDetails: Decodable, Equatable {
+    let reason: String?
 }
 
 private enum JSONDecoderFixtures {

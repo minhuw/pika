@@ -16,6 +16,7 @@ use pika_backend::cloud_auth::{
     verify_cloud_conv_headers,
 };
 use pika_backend::handlers::attention_routes::AttentionResolveRequest;
+use pika_backend::phone::{ApprovalCall, phone_refusal};
 use pika_backend::route_table::{MatchedRoute, RouteMatch, match_route};
 use pika_backend::routing::normalize_path;
 use pika_backend::split_rpc::{
@@ -521,19 +522,41 @@ pub fn parse_docs_attention_projection_body(
     Ok(req)
 }
 
-/// The final phone check for `POST /api/v1/attention/:id/resolve` (section C step 4): the Edge
-/// runs it after the lookup gave the item kind and before any effect. A full token is always
-/// allowed; a phone token only the listed action and kind pairs.
-pub fn phone_resolve_refusal(scope: TokenScope, action: &str, kind: &str) -> Option<ApiError> {
+/// The final phone check for `POST /api/v1/attention/:id/resolve` (section C steps 4 and 6):
+/// the Edge runs it after the lookup gave the item kind and, for an approve, after reading the
+/// call, before any effect. A full token is always allowed; a phone token only the listed action
+/// and kind pairs, and its approve only a tool and call that `phone_refusal` allows.
+pub fn phone_resolve_refusal(
+    scope: TokenScope,
+    action: &str,
+    kind: &str,
+    call: Option<&ApprovalCall>,
+) -> Option<ApiError> {
     let op = OwnerOperation {
         method: "POST",
         route: Some(pika_backend::route_table::RouteId::OwnerAttentionResolve),
         resolve: Some((action, kind)),
     };
     match check_token_scope(scope, &op) {
-        ScopeDecision::Allow => None,
-        ScopeDecision::NeedsBody | ScopeDecision::Deny => Some(ApiError::new(403, "forbidden")),
+        ScopeDecision::Allow => {}
+        ScopeDecision::NeedsBody | ScopeDecision::Deny => {
+            return Some(ApiError::new(403, "forbidden"));
+        }
     }
+    if scope == TokenScope::Phone
+        && action == "approve"
+        && kind == "host_approval"
+        && let Some(call) = call
+        && let Some(reason) = phone_refusal(call)
+    {
+        return Some(if reason == "approval_not_open" {
+            ApiError::new(409, "approval_not_open").with_details(json!({ "state": call.state }))
+        } else {
+            ApiError::new(409, "phone_cannot_approve")
+                .with_details(json!({ "reason": reason }))
+        });
+    }
+    None
 }
 
 /// Builds the `ConversationDO POST /commands` body for `approval_deny`.
@@ -556,13 +579,14 @@ pub async fn host_approval_forward_command<F, Fut>(
     action: &str,
     item_id: &str,
     reason: Option<&str>,
+    call: Option<&ApprovalCall>,
     approve: F,
 ) -> Result<Value, ApiError>
 where
     F: FnOnce() -> Fut,
     Fut: std::future::Future<Output = Result<Value, ApiError>>,
 {
-    if let Some(api) = phone_resolve_refusal(scope, action, "host_approval") {
+    if let Some(api) = phone_resolve_refusal(scope, action, "host_approval", call) {
         return Err(api);
     }
     match action {
@@ -1468,6 +1492,7 @@ pub(crate) mod wasm {
     use pika_backend::handlers::attention_routes::{
         AttentionResolveResponse, AttentionResolveRpcReq,
     };
+    use pika_backend::phone::ApprovalCall;
     use pika_backend::query::{
         QueryParams, parse_cloud_conversations_list_query, parse_cloud_delete_query,
         parse_cloud_internal_conv_id_query, parse_cloud_internal_memory_query,
@@ -1534,6 +1559,7 @@ pub(crate) mod wasm {
         host_approval_forward_command, parse_doc_batch_conv_admit_response,
         parse_docs_attention_projection_body, phone_resolve_refusal, verify_docs_to_edge_hmac,
     };
+    use crate::attention_item::{PhoneApproveReply, check_call_binding, phone_approve_reply};
     use crate::platform::{WasmClock, read_request_bounded, read_response_bounded, streamed_response};
     use crate::{HEADER_INTERNAL_JOB, HEADER_PIKA_UID, HEADER_REQ_ID, INTERNAL_JOB_HEADER_VALUE};
 
@@ -1552,7 +1578,7 @@ pub(crate) mod wasm {
     /// Best-effort synchronous purge timeout on `DELETE /conversations/:id` (`3 s`).
     pub const CLOUD_SYNC_PURGE_TIMEOUT: Duration = Duration::from_secs(3);
 
-    fn json_resp(
+    pub(crate) fn json_resp(
         status: u16,
         req_id: &str,
         extra: Vec<(String, String)>,
@@ -3242,6 +3268,37 @@ pub(crate) mod wasm {
         }
     }
 
+    async fn read_phone_approval_call(
+        env: &Env,
+        cfg: &WorkerConfig,
+        uid: &str,
+        conv_id: &str,
+        approval_id: &str,
+        req_id: &str,
+    ) -> std::result::Result<ApprovalCall, ApiError> {
+        let body = json!({ "approvalId": approval_id });
+        let (status, bytes) = call_pika_conv_json(
+            env,
+            cfg,
+            uid,
+            conv_id,
+            "POST",
+            "/__internal/approval-call",
+            "",
+            req_id,
+            Some(&body),
+            Some(Duration::from_secs(10)),
+            512 * 1024,
+        )
+        .await
+        .map_err(|_| ApiError::new(503, "approval_check_unavailable"))?;
+        if status != 200 {
+            return Err(ApiError::new(503, "approval_check_unavailable"));
+        }
+        serde_json::from_slice::<ApprovalCall>(&bytes)
+            .map_err(|_| ApiError::new(503, "approval_check_unavailable"))
+    }
+
     /// Owner `POST /api/v1/attention/:id/resolve` orchestrated by `EdgeWorker` (`RFC-016` Phase C):
     /// 1. Looks up the item & owning Conversation/Bot context via `PikaDO /__internal/attention-lookup`.
     /// 2. `host_approval` + `"approve"` -> two-await snapshot (`/__internal/cloud-conv-approval-snapshot`)
@@ -3289,7 +3346,7 @@ pub(crate) mod wasm {
             Err(api) => return api_err_resp(api, req_id),
         };
 
-        if let Some(api) = phone_resolve_refusal(scope, action, &lookup.kind) {
+        if let Some(api) = phone_resolve_refusal(scope, action, &lookup.kind, None) {
             return api_err_resp(api, req_id);
         }
 
@@ -3313,11 +3370,33 @@ pub(crate) mod wasm {
             {
                 return api_err_resp(api, req_id);
             }
+            let phone_call = if scope == TokenScope::Phone && action == "approve" {
+                let call = match read_phone_approval_call(
+                    env,
+                    cfg,
+                    uid,
+                    conv_id,
+                    &lookup.item_id,
+                    req_id,
+                )
+                .await
+                {
+                    Ok(call) => call,
+                    Err(api) => return api_err_resp(api, req_id),
+                };
+                if let Err(api) = check_call_binding(conv_id, lookup.bot_id.as_deref(), &call) {
+                    return api_err_resp(api, req_id);
+                }
+                Some(call)
+            } else {
+                None
+            };
             let forward_body = match host_approval_forward_command(
                 scope,
                 action,
                 &lookup.item_id,
                 resolve_req.reason.as_deref(),
+                phone_call.as_ref(),
                 || async {
                     if cfg.cloud_emergency_drain {
                         return Err(ApiError::new(409, "cloud_conv_drain_mode")
@@ -3347,7 +3426,7 @@ pub(crate) mod wasm {
                 Ok(body) => body,
                 Err(api) => return api_err_resp(api, req_id),
             };
-            let (st, bytes) = match call_pika_conv_json(
+            let command_result = call_pika_conv_json(
                 env,
                 cfg,
                 uid,
@@ -3360,20 +3439,63 @@ pub(crate) mod wasm {
                 Some(Duration::from_secs(20)),
                 64 * 1024,
             )
-            .await
-            {
-                Ok(v) => v,
-                Err(api) => return api_err_resp(api, req_id),
-            };
-            return streamed_response(
-                st,
+            .await;
+            let json_headers = || {
                 vec![
                     ("content-type".to_owned(), "application/json".to_owned()),
                     ("cache-control".to_owned(), "no-store".to_owned()),
                     (HEADER_REQ_ID.to_owned(), req_id.to_owned()),
-                ],
-                bytes,
-            );
+                ]
+            };
+            if scope == TokenScope::Phone && action == "approve" {
+                let needs_second_read = !matches!(
+                    &command_result,
+                    Ok((status, _)) if (400..500).contains(status)
+                );
+                let second_read = if needs_second_read {
+                    match read_phone_approval_call(
+                        env,
+                        cfg,
+                        uid,
+                        conv_id,
+                        &lookup.item_id,
+                        req_id,
+                    )
+                    .await
+                    {
+                        Ok(call)
+                            if check_call_binding(
+                                conv_id,
+                                lookup.bot_id.as_deref(),
+                                &call,
+                            )
+                            .is_ok() =>
+                        {
+                            Some(call)
+                        }
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                return match phone_approve_reply(command_result, second_read) {
+                    PhoneApproveReply::Raw { status, body } => {
+                        streamed_response(status, json_headers(), body)
+                    }
+                    PhoneApproveReply::Json { status, body } => {
+                        let bytes = serde_json::to_vec(&body).map_err(|e| {
+                            worker::Error::RustError(format!("serialize approve reply: {e}"))
+                        })?;
+                        streamed_response(status, json_headers(), bytes)
+                    }
+                    PhoneApproveReply::Error(api) => api_err_resp(api, req_id),
+                };
+            }
+            let (st, bytes) = match command_result {
+                Ok(v) => v,
+                Err(api) => return api_err_resp(api, req_id),
+            };
+            return streamed_response(st, json_headers(), bytes);
         }
 
         if lookup.kind == "bot_question"

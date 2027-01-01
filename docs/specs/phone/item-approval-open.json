@@ -24,9 +24,38 @@
     "createdAt": 1767000001000,
     "updatedAt": 1767000001000
   },
-  "call": null,
+  "call": {
+    "approvalId": "apr_1",
+    "conversationId": "cc_1",
+    "botId": "bot_1",
+    "toolName": "cloud_mcp_call",
+    "state": "open",
+    "createdAt": 1767000001000,
+    "updatedAt": 1767000001000,
+    "expiresAt": 1767003600000,
+    "complete": true,
+    "argsBytes": 75,
+    "args": {
+      "serverId": "github",
+      "toolName": "create_issue",
+      "arguments": {
+        "title": "Bug"
+      }
+    },
+    "target": {
+      "toolName": "cloud_mcp_call",
+      "serverId": "github",
+      "remoteToolName": "create_issue"
+    },
+    "destination": {
+      "serverId": "github",
+      "url": "https://mcp.example.com/github",
+      "query": false
+    },
+    "outcome": null
+  },
   "phoneApprove": {
     "allowed": false,
-    "code": "approval_check_unavailable"
+    "code": "tool_not_allowed"
   }
 }
