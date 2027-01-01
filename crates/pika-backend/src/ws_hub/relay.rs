@@ -2,7 +2,7 @@ use std::collections::{BTreeSet, HashSet};
 
 use pika_core::catalog::{
     CloudTrustClass, get_cloud_agent_turn_binding_by_admission, get_latest_cloud_agent_turn_binding,
-    upsert_relay_presence,
+    get_relay_presence, upsert_relay_presence,
 };
 use pika_core::sql_params;
 use pika_core::traits::{IdGen, MAX_SQL_INT, Meta, MetaReadExt};
@@ -168,21 +168,51 @@ pub(super) fn handle_relay_ws_frame<M: Meta>(
                             continue;
                         }
 
+                        let old_row =
+                            get_relay_presence(tx, sid)?.filter(|row| row.node_id == nid);
                         let name = val_str_cap(item, &["name"], 200);
-                        let title = val_str_cap(item, &["title"], 200);
+                        let title = val_str_cap(item, &["title"], 200)
+                            .or_else(|| old_row.as_ref().and_then(|row| row.title.clone()));
                         let cwd = val_str_cap(item, &["cwd"], 1024).unwrap_or_default();
-                        let project = val_str_cap(item, &["project"], 255).unwrap_or_default();
+                        let project = val_str_cap(item, &["project"], 255).unwrap_or_else(|| {
+                            old_row
+                                .as_ref()
+                                .map(|row| row.project.clone())
+                                .unwrap_or_default()
+                        });
                         let host = val_str_cap(item, &["host"], 255)
                             .unwrap_or_else(|| default_host.clone());
-                        let model = val_str_cap(item, &["model"], 200);
-                        let busy = item.get("busy").and_then(Value::as_bool).unwrap_or_else(|| {
-                            item.get("state").and_then(Value::as_str) == Some("busy")
-                                || item.get("runState").and_then(Value::as_str) == Some("running")
-                        });
+                        let model = val_str_cap(item, &["model"], 200)
+                            .or_else(|| old_row.as_ref().and_then(|row| row.model.clone()));
+                        let busy_present =
+                            item.get("busy").and_then(Value::as_bool).or_else(|| {
+                                match (
+                                    item.get("state")
+                                        .and_then(Value::as_str)
+                                        .map(|s| s == "busy"),
+                                    item.get("runState")
+                                        .and_then(Value::as_str)
+                                        .map(|s| s == "running"),
+                                ) {
+                                    (Some(a), Some(b)) => Some(a || b),
+                                    (Some(a), None) | (None, Some(a)) => Some(a),
+                                    (None, None) => None,
+                                }
+                            });
+                        let busy = busy_present.unwrap_or(false);
+                        let state_since = match old_row.as_ref() {
+                            Some(row) if row.busy == busy => row.state_since,
+                            _ => now,
+                        };
                         let pi_version = item
                             .get("piVersion")
                             .and_then(Value::as_str)
-                            .map(str::to_owned);
+                            .map(str::to_owned)
+                            .or_else(|| {
+                                old_row
+                                    .as_ref()
+                                    .and_then(|row| row.pi_version.clone())
+                            });
 
                         upsert_relay_presence(
                             tx,
@@ -200,7 +230,7 @@ pub(super) fn handle_relay_ws_frame<M: Meta>(
                                 busy,
                                 pi_version,
                                 connected_at: att.accepted_at_ms,
-                                state_since: now,
+                                state_since,
                                 last_seen_at: now,
                                 remembered_until_ms: now + MAILBOX_TTL_MS,
                                 remembered_seq: now as u64,
@@ -510,7 +540,7 @@ pub(super) fn handle_relay_ws_frame<M: Meta>(
             meta.tx(|tx| {
                 if let Some(b) = busy_upd {
                     tx.execute(
-                        "UPDATE relay_presence SET busy = ?1, state_since = ?2, last_seen_at = ?2 WHERE session_id = ?3 AND conn_id IS NOT NULL",
+                        "UPDATE relay_presence SET state_since = CASE WHEN busy = ?1 THEN state_since ELSE ?2 END, busy = ?1, last_seen_at = ?2 WHERE session_id = ?3 AND conn_id IS NOT NULL",
                         sql_params!(i64::from(b), now, sid),
                     )?;
                 }

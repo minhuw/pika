@@ -19,6 +19,7 @@ import {
 	MAX_RELAY_UPSERT_BATCH_BYTES,
 	RelayV2Client,
 	toRelayCatalogEntries,
+	type RelayCatalogEntry,
 	type RelayIncomingMessage,
 } from "../src/relay.ts";
 import { tempHome, tempWorkspace, until } from "./support.ts";
@@ -254,6 +255,230 @@ describe("RelayV2Client batching, wakeup, and restart-safe dedupe", () => {
 		expect(restarted.acks()).toEqual([{ type: "ack", sessionId: "sess-active", messageId: "m-1" }]);
 		first.client.stop();
 		restarted.client.stop();
+	});
+
+	it("syncs the newest worker snapshot when the catalog syncs", async () => {
+		const home = tempHome();
+		cleanups.push(() => home.cleanup());
+		ensureDirs(home);
+		const catalog: CatalogAgentRecord[] = [
+			{
+				agentId: "a1",
+				sessionId: "sess-active",
+				rootSessionId: "sess-active",
+				cwd: "/tmp",
+				realCwd: "/tmp",
+				archived: false,
+				pinned: false,
+				generation: 1,
+				leafId: null,
+				createdAt: 1,
+				updatedAt: 1,
+				runState: "hibernated",
+			},
+		];
+		const sent: Record<string, unknown>[] = [];
+		const relay = new RelayV2Client({
+			paths: home,
+			getServer: () => undefined,
+			getCatalog: () => catalog,
+			deliverMessage: async () => {},
+			sendRaw: (frame) => {
+				sent.push(frame);
+				return true;
+			},
+		});
+		relay.onTransportOpen();
+		sent.length = 0;
+		const bridge = relay.createWorkerBridge();
+		bridge.onConnect(
+			"a1",
+			"sess-active",
+			"h-1",
+			{ state: "idle", title: "Fix login", model: "openai/gpt-5", project: "web", piVersion: "1.2.3" },
+			() => {},
+			() => {},
+		);
+		const connectFrame = sent.find((f) => f.type === "session.upsert") as { sessions: Array<Record<string, unknown>> } | undefined;
+		expect(connectFrame?.sessions.find((s) => s.sessionId === "sess-active")).toMatchObject({
+			busy: false,
+			title: "Fix login",
+			model: "openai/gpt-5",
+			project: "web",
+			piVersion: "1.2.3",
+		});
+		bridge.onSend("h-1", { type: "state", state: "busy" });
+		sent.length = 0;
+		relay.syncCatalog();
+		const frame = sent.find((f) => f.type === "session.upsert") as { sessions: Array<Record<string, unknown>> } | undefined;
+		expect(frame?.sessions.find((s) => s.sessionId === "sess-active")).toMatchObject({
+			busy: true,
+			title: "Fix login",
+			model: "openai/gpt-5",
+			project: "web",
+			piVersion: "1.2.3",
+		});
+		relay.stop();
+	});
+
+	it("keeps the worker snapshot across archive, reconnect and a failed state send", async () => {
+		const home = tempHome();
+		cleanups.push(() => home.cleanup());
+		ensureDirs(home);
+		const catalog: CatalogAgentRecord[] = [
+			{
+				agentId: "a1",
+				sessionId: "sess-active",
+				rootSessionId: "sess-active",
+				cwd: "/tmp",
+				realCwd: "/tmp",
+				archived: false,
+				pinned: false,
+				generation: 1,
+				leafId: null,
+				createdAt: 1,
+				updatedAt: 1,
+				runState: "hibernated",
+			},
+		];
+		const sent: Record<string, unknown>[] = [];
+		let accept = true;
+		const relay = new RelayV2Client({
+			paths: home,
+			getServer: () => undefined,
+			getCatalog: () => catalog,
+			deliverMessage: async () => {},
+			sendRaw: (frame) => {
+				sent.push(frame);
+				return accept;
+			},
+		});
+		relay.onTransportOpen();
+		const bridge = relay.createWorkerBridge();
+		bridge.onConnect(
+			"a1",
+			"sess-active",
+			"h-1",
+			{ state: "idle", title: "Task", model: "provider/model", project: "web", piVersion: "1.2.3" },
+			() => {},
+			() => {},
+		);
+		bridge.onSend("h-1", { type: "state", state: "busy" });
+		sent.length = 0;
+		bridge.onSessionArchived!("sess-active", true, false);
+		const archived = sent.find((f) => f.type === "session.upsert") as { sessions: Array<Record<string, unknown>> } | undefined;
+		expect(archived?.sessions.find((s) => s.sessionId === "sess-active")).toMatchObject({
+			busy: true,
+			title: "Task",
+			model: "provider/model",
+			project: "web",
+			piVersion: "1.2.3",
+			archived: true,
+			pinned: false,
+		});
+
+		relay.onTransportClose(1006, "dropped");
+		accept = false;
+		bridge.onSend("h-1", { type: "state", state: "idle", title: "Renamed" });
+		accept = true;
+		sent.length = 0;
+		relay.onTransportOpen();
+		const synced = sent.find((f) => f.type === "session.upsert") as { sessions: Array<Record<string, unknown>> } | undefined;
+		expect(synced?.sessions.find((s) => s.sessionId === "sess-active")).toMatchObject({
+			busy: false,
+			title: "Renamed",
+			model: "provider/model",
+			project: "web",
+			piVersion: "1.2.3",
+		});
+
+		// The newest connection's snapshot wins.
+		bridge.onConnect("a1", "sess-active", "h-2", { state: "busy" }, () => {}, () => {});
+		sent.length = 0;
+		relay.syncCatalog();
+		const newest = sent.find((f) => f.type === "session.upsert") as { sessions: Array<Record<string, unknown>> } | undefined;
+		const entry = newest?.sessions.find((s) => s.sessionId === "sess-active");
+		expect(entry).toMatchObject({ busy: true });
+		expect(entry).not.toHaveProperty("title");
+		expect(entry).not.toHaveProperty("model");
+		relay.stop();
+	});
+
+	it("batches 160 sessions with long worker titles under 64 KiB", () => {
+		const ws = tempWorkspace();
+		cleanups.push(() => ws.cleanup());
+		const home = tempHome();
+		cleanups.push(() => home.cleanup());
+		ensureDirs(home);
+		const catalog = makeCatalog(160, ws.dir);
+		const sent: Record<string, unknown>[] = [];
+		const relay = new RelayV2Client({
+			paths: home,
+			getServer: () => undefined,
+			getCatalog: () => catalog,
+			deliverMessage: async () => {},
+			sendRaw: (frame) => {
+				sent.push(frame);
+				return true;
+			},
+		});
+		relay.onTransportOpen();
+		const bridge = relay.createWorkerBridge();
+		for (const rec of catalog) {
+			bridge.onConnect(
+				rec.agentId,
+				rec.sessionId,
+				`h-${rec.agentId}`,
+				{
+					state: "busy",
+					title: `Title ${"t".repeat(180)}`,
+					model: "provider/model-".repeat(10),
+					project: `p-${"x".repeat(80)}`,
+					piVersion: "1.2.3",
+				},
+				() => {},
+				() => {},
+			);
+		}
+		sent.length = 0;
+		relay.syncCatalog();
+		const frames = sent.filter((f) => f.type === "session.upsert") as Array<{ sessions: Array<Record<string, unknown>> }>;
+		expect(frames.length).toBeGreaterThan(1);
+		let total = 0;
+		for (const frame of frames) {
+			expect(utf8Length(JSON.stringify(frame))).toBeLessThanOrEqual(MAX_RELAY_UPSERT_BATCH_BYTES);
+			total += frame.sessions.length;
+			for (const entry of frame.sessions) expect(entry.busy).toBe(true);
+		}
+		expect(total).toBe(160);
+		relay.stop();
+	});
+
+	it("drops snapshot texts before shortening cwd to fit a session.upsert entry", () => {
+		const cwd = `/work/${"c".repeat(70 * 1024)}`;
+		const entry: RelayCatalogEntry = {
+			sessionId: "sess-fit",
+			name: "Agent",
+			cwd,
+			archived: false,
+			pinned: false,
+			subscribeRoomWakeups: true,
+			busy: true,
+			title: "t".repeat(20 * 1024),
+			model: "m".repeat(20 * 1024),
+			project: "p".repeat(20 * 1024),
+			piVersion: "v".repeat(20 * 1024),
+		};
+		const batches = batchSessionUpserts([entry], MAX_RELAY_UPSERT_BATCH_BYTES);
+		expect(batches).toHaveLength(1);
+		const kept = batches[0]!.sessions[0]!;
+		expect(kept.cwd.length).toBeLessThan(cwd.length);
+		expect(kept.busy).toBe(true);
+		expect(kept.title).toBeUndefined();
+		expect(kept.model).toBeUndefined();
+		expect(kept.project).toBeUndefined();
+		expect(kept.piVersion).toBeUndefined();
+		expect(utf8Length(JSON.stringify(batches[0]))).toBeLessThanOrEqual(MAX_RELAY_UPSERT_BATCH_BYTES);
 	});
 
 	it("resends a waiting message on worker and transport reconnect, and drops it on session delete", async () => {

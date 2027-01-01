@@ -330,6 +330,11 @@ export interface RelayCatalogEntry {
 	pinned: boolean;
 	subscribeRoomWakeups: boolean;
 	rooms?: string[];
+	busy?: boolean;
+	title?: string;
+	model?: string;
+	project?: string;
+	piVersion?: string;
 }
 
 export interface RelayAgentSyncEntry {
@@ -381,13 +386,32 @@ export interface RelayClientOptions {
 	log?: (line: string) => void;
 }
 
+interface RelaySessionSnapshot {
+	state?: "idle" | "busy";
+	title?: string;
+	model?: string;
+	project?: string;
+	piVersion?: string;
+}
+
 interface WorkerRelayHandle {
 	agentId: string;
 	sessionId: string;
+	snapshot: RelaySessionSnapshot;
 	sendFrame: (frame: Record<string, unknown>) => void;
 	sendClose: (code?: number, reason?: string) => void;
 	sendState?: (online: boolean) => void;
 	sendUnsupported?: (reason: string) => void;
+}
+
+function snapshotFromHello(hello: Record<string, unknown> | undefined): RelaySessionSnapshot {
+	const snapshot: RelaySessionSnapshot = {};
+	if (hello?.state === "busy" || hello?.state === "idle") snapshot.state = hello.state;
+	if (typeof hello?.title === "string") snapshot.title = hello.title;
+	if (typeof hello?.model === "string") snapshot.model = hello.model;
+	if (typeof hello?.project === "string") snapshot.project = hello.project;
+	if (typeof hello?.piVersion === "string") snapshot.piVersion = hello.piVersion;
+	return snapshot;
 }
 
 interface BoardPublishState {
@@ -541,24 +565,33 @@ function fitRelayCatalogEntry(entry: RelayCatalogEntry, maxBytes: number): Relay
 		if (utf8Length(JSON.stringify(withoutName)) <= maxBytes) return withoutName;
 	}
 
-	// Step 3: clamp cwd to fit remaining budget
-	const emptyCwd: RelayCatalogEntry = { ...withoutName, cwd: "" };
+	// Step 3: drop the session snapshot texts before shortening cwd
+	let withoutTexts: RelayCatalogEntry = withoutName;
+	for (const key of ["title", "model", "project", "piVersion"] as const) {
+		if (withoutTexts[key] === undefined) continue;
+		withoutTexts = { ...withoutTexts };
+		delete withoutTexts[key];
+		if (utf8Length(JSON.stringify(withoutTexts)) <= maxBytes) return withoutTexts;
+	}
+
+	// Step 4: clamp cwd to fit remaining budget
+	const emptyCwd: RelayCatalogEntry = { ...withoutTexts, cwd: "" };
 	const baseBytes = utf8Length(JSON.stringify(emptyCwd));
 	if (baseBytes > maxBytes) return undefined;
 	let lo = 0;
-	let hi = utf8Length(withoutName.cwd);
+	let hi = utf8Length(withoutTexts.cwd);
 	let best = "";
 	while (lo <= hi) {
 		const mid = Math.floor((lo + hi) / 2);
-		const candidateCwd = clampUtf8(withoutName.cwd, mid);
-		if (utf8Length(JSON.stringify({ ...withoutName, cwd: candidateCwd })) <= maxBytes) {
+		const candidateCwd = clampUtf8(withoutTexts.cwd, mid);
+		if (utf8Length(JSON.stringify({ ...withoutTexts, cwd: candidateCwd })) <= maxBytes) {
 			best = candidateCwd;
 			lo = mid + 1;
 		} else {
 			hi = mid - 1;
 		}
 	}
-	const finalEntry: RelayCatalogEntry = { ...withoutName, cwd: best };
+	const finalEntry: RelayCatalogEntry = { ...withoutTexts, cwd: best };
 	return utf8Length(JSON.stringify(finalEntry)) <= maxBytes ? finalEntry : undefined;
 }
 
@@ -803,14 +836,57 @@ export class RelayV2Client {
 		};
 	}
 
-	/** Sends waiting messages to the newest worker connection of each session. */
-	#sendWaiting(sessionId: string, messageId: string, force = false): void {
-		const entry = this.#waiting.get(sessionId)?.get(messageId);
-		if (!entry) return;
+	#newestHandle(sessionId: string): { handleId: string; handle: WorkerRelayHandle } | undefined {
 		let newest: { handleId: string; handle: WorkerRelayHandle } | undefined;
 		for (const [handleId, handle] of this.#handles) {
 			if (handle.sessionId === sessionId) newest = { handleId, handle };
 		}
+		return newest;
+	}
+
+	#withSessionSnapshot(entry: RelayCatalogEntry): RelayCatalogEntry {
+		const newest = this.#newestHandle(entry.sessionId);
+		if (!newest) return { ...entry, busy: false };
+		const snapshot = newest.handle.snapshot;
+		return {
+			...entry,
+			busy: snapshot.state === "busy",
+			...(snapshot.title !== undefined ? { title: snapshot.title } : {}),
+			...(snapshot.model !== undefined ? { model: snapshot.model } : {}),
+			...(snapshot.project !== undefined ? { project: snapshot.project } : {}),
+			...(snapshot.piVersion !== undefined ? { piVersion: snapshot.piVersion } : {}),
+		};
+	}
+
+	#sendSessionUpsert(sessionId: string, archived?: boolean, pinned?: boolean): void {
+		const rec = this.#options.getCatalog().find((r) => r.sessionId === sessionId);
+		if (!rec || rec.kind === "conversation") return;
+		const isArchived = archived ?? rec.archived;
+		const isPinned = pinned ?? rec.pinned;
+		const entry: RelayCatalogEntry = {
+			sessionId,
+			...(rec.name ? { name: rec.name } : {}),
+			cwd: rec.cwd,
+			archived: isArchived,
+			pinned: isPinned,
+			subscribeRoomWakeups: !isArchived || isPinned,
+		};
+		const fitted = fitRelayCatalogEntry(
+			this.#withSessionSnapshot(entry),
+			RELAY_SAFE_FRAME_BYTES - utf8Length('{"type":"session.upsert","sessions":[]}'),
+		);
+		if (!fitted) {
+			this.#log(`relay: skipped oversized session.upsert entry for ${sessionId}`);
+			return;
+		}
+		this.sendRaw({ type: "session.upsert", sessions: [fitted] });
+	}
+
+	/** Sends waiting messages to the newest worker connection of each session. */
+	#sendWaiting(sessionId: string, messageId: string, force = false): void {
+		const entry = this.#waiting.get(sessionId)?.get(messageId);
+		if (!entry) return;
+		const newest = this.#newestHandle(sessionId);
 		if (!newest) return;
 		if (!force && entry.handleId === newest.handleId) return;
 		entry.handleId = newest.handleId;
@@ -885,10 +961,11 @@ export class RelayV2Client {
 	/** Bridge wired into `AgentManager` so `agent-host` workers delegate `relay_*` & boards over IPC with 0 direct sockets. */
 	createWorkerBridge(): RelayWorkerBridge {
 		return {
-			onConnect: (agentId, sessionId, handleId, _hello, sendFrame, sendClose, sendState, sendUnsupported) => {
+			onConnect: (agentId, sessionId, handleId, hello, sendFrame, sendClose, sendState, sendUnsupported) => {
 				this.#handles.set(handleId, {
 					agentId,
 					sessionId,
+					snapshot: snapshotFromHello(hello),
 					sendFrame,
 					sendClose,
 					...(sendState ? { sendState } : {}),
@@ -896,6 +973,7 @@ export class RelayV2Client {
 				});
 				if (this.online) {
 					sendFrame(this.#workerWelcomeFrame(sessionId));
+					this.#sendSessionUpsert(sessionId);
 					const waiting = this.#waiting.get(sessionId);
 					if (waiting) {
 						for (const entry of waiting.values()) {
@@ -920,6 +998,14 @@ export class RelayV2Client {
 					);
 					this.#log(`relay: ${error.message}`);
 					throw error;
+				}
+				if (frame.type === "state") {
+					const snapshot = handle.snapshot;
+					if (frame.state === "busy" || frame.state === "idle") snapshot.state = frame.state;
+					if (typeof frame.title === "string") snapshot.title = frame.title;
+					if (typeof frame.model === "string") snapshot.model = frame.model;
+					if (typeof frame.project === "string") snapshot.project = frame.project;
+					if (typeof frame.piVersion === "string") snapshot.piVersion = frame.piVersion;
 				}
 				if (frame.type === "ack") {
 					const messageId = typeof frame.id === "string" && frame.id ? frame.id : undefined;
@@ -1072,22 +1158,7 @@ export class RelayV2Client {
 				this.#chatrooms.clearSession(oldSessionId);
 			},
 			onSessionArchived: (sessionId, archived, pinned) => {
-				const rec = this.#options.getCatalog().find((r) => r.sessionId === sessionId);
-				if (!rec || rec.kind === "conversation") return;
-				const entry: RelayCatalogEntry = {
-					sessionId,
-					...(rec.name ? { name: rec.name } : {}),
-					cwd: rec.cwd,
-					archived,
-					pinned,
-					subscribeRoomWakeups: !archived || pinned,
-				};
-				const fitted = fitRelayCatalogEntry(entry, RELAY_SAFE_FRAME_BYTES - utf8Length('{"type":"session.upsert","sessions":[]}'));
-				if (!fitted) {
-					this.#log(`relay: skipped oversized session.upsert entry for ${sessionId}`);
-					return;
-				}
-				this.sendRaw({ type: "session.upsert", sessions: [fitted] });
+				this.#sendSessionUpsert(sessionId, archived, pinned);
 			},
 			onSessionDeleted: (sessionId) => {
 				this.#clearBoardSession(sessionId);
@@ -1225,7 +1296,7 @@ export class RelayV2Client {
 
 	/** Batches all catalog coding sessions into `<= 64 KiB` `session.upsert` frames over `/api/node/ws`. */
 	syncCatalog(): void {
-		const entries = toRelayCatalogEntries(this.#options.getCatalog());
+		const entries = toRelayCatalogEntries(this.#options.getCatalog()).map((entry) => this.#withSessionSnapshot(entry));
 		const batches = batchSessionUpserts(entries, RELAY_SAFE_FRAME_BYTES, (entry, rawBytes) => {
 			this.#log(`relay: skipped oversized session.upsert entry ${entry.sessionId} (${rawBytes} bytes)`);
 		});

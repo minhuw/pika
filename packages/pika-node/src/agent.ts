@@ -3931,10 +3931,12 @@ export class AgentManager {
 
 	#onWorkerExit(session: ManagedSession, worker: LiveWorker, code: number | null, signal: NodeJS.Signals | null): void {
 		this.#failCloudTurn(session, `agent host exited (code=${code}, signal=${signal})`);
+		const hadRelayHandles = worker.relayHandleIds.size > 0;
 		for (const handleId of worker.relayHandleIds) {
 			this.#options.relayBridge?.onDisconnect(handleId);
 		}
 		worker.relayHandleIds.clear();
+		if (hadRelayHandles) this.#options.relayBridge?.onCatalogChanged?.();
 		for (const sid of worker.openIngestStreams) {
 			this.#options.ingestBridge?.closeStream(sid);
 		}

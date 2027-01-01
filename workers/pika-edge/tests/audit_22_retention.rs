@@ -237,6 +237,181 @@ async fn audit_22_the_newest_500_rejected_events_remain() {
 }
 
 #[tokio::test]
+async fn audit_22_a_session_upsert_tracks_busy_and_state_since_on_the_same_connection() {
+    let mut relay = Relay::new().await;
+    let _ = relay.h.send_ws(
+        &relay.sender_cid,
+        json!({
+            "type": "state",
+            "sessionId": SENDER,
+            "state": "busy",
+            "title": "Fixing login",
+            "model": "openai/gpt",
+        }),
+    );
+    let before = relay.h.get("/api/v1/relay/sessions").await;
+    assert_eq!(before.status, 200, "{}", body_str(&before));
+    let items = json_body(&before)["items"].as_array().unwrap().clone();
+    let sender = items.iter().find(|s| s["id"] == SENDER).expect("sender session");
+    assert_eq!(sender["state"], "busy");
+    assert_eq!(sender["title"], "Fixing login");
+    let state_since = sender["stateSince"].clone();
+    assert!(state_since.is_string());
+
+    // An upsert carrying `busy: true` keeps `state_since` and absent display fields, and updates name/cwd.
+    relay.h.clock.advance(1_000);
+    let _ = relay.h.send_ws(
+        &relay.sender_cid,
+        json!({
+            "type": "session.upsert",
+            "sessions": [{ "sessionId": SENDER, "name": "sender-renamed", "cwd": "/new/path", "busy": true }],
+        }),
+    );
+    let after = relay.h.get("/api/v1/relay/sessions").await;
+    assert_eq!(after.status, 200, "{}", body_str(&after));
+    let items = json_body(&after)["items"].as_array().unwrap().clone();
+    let sender = items.iter().find(|s| s["id"] == SENDER).expect("sender session");
+    assert_eq!(sender["state"], "busy");
+    assert_eq!(sender["stateSince"], state_since);
+    assert_eq!(sender["title"], "Fixing login");
+    assert_eq!(sender["model"], "openai/gpt");
+    assert_eq!(sender["project"], "p");
+    assert!(sender.get("piVersion").is_none());
+    assert_eq!(sender["name"], "sender-renamed");
+    assert_eq!(sender["cwd"], "/new/path");
+
+    // An upsert carrying `busy: true` and updated display fields keeps `state_since` and updates them.
+    relay.h.clock.advance(1_000);
+    let _ = relay.h.send_ws(
+        &relay.sender_cid,
+        json!({
+            "type": "session.upsert",
+            "sessions": [{
+                "sessionId": SENDER,
+                "name": "sender-renamed",
+                "cwd": "/new/path",
+                "busy": true,
+                "title": "Fixing login again",
+                "model": "openai/gpt-2",
+                "project": "web",
+                "piVersion": "1.2.3",
+            }],
+        }),
+    );
+    let updated = relay.h.get("/api/v1/relay/sessions").await;
+    let items = json_body(&updated)["items"].as_array().unwrap().clone();
+    let sender = items.iter().find(|s| s["id"] == SENDER).expect("sender session");
+    assert_eq!(sender["state"], "busy");
+    assert_eq!(sender["stateSince"], state_since);
+    assert_eq!(sender["title"], "Fixing login again");
+    assert_eq!(sender["model"], "openai/gpt-2");
+    assert_eq!(sender["project"], "web");
+    assert_eq!(sender["piVersion"], "1.2.3");
+
+    // A repeated `state: busy` keeps `state_since`; `state: idle` changes it.
+    relay.h.clock.advance(1_000);
+    let _ = relay.h.send_ws(
+        &relay.sender_cid,
+        json!({ "type": "state", "sessionId": SENDER, "state": "busy" }),
+    );
+    let still_busy = relay.h.get("/api/v1/relay/sessions").await;
+    let items = json_body(&still_busy)["items"].as_array().unwrap().clone();
+    let sender = items.iter().find(|s| s["id"] == SENDER).expect("sender session");
+    assert_eq!(sender["stateSince"], state_since);
+
+    relay.h.clock.advance(1_000);
+    let _ = relay.h.send_ws(
+        &relay.sender_cid,
+        json!({ "type": "state", "sessionId": SENDER, "state": "idle" }),
+    );
+    let idle = relay.h.get("/api/v1/relay/sessions").await;
+    let items = json_body(&idle)["items"].as_array().unwrap().clone();
+    let sender = items.iter().find(|s| s["id"] == SENDER).expect("sender session");
+    assert_eq!(sender["state"], "idle");
+    assert_ne!(sender["stateSince"], state_since);
+
+    // No old-node fallback: an upsert with absent busy resets busy to false and changes `state_since`.
+    relay.h.clock.advance(1_000);
+    let _ = relay.h.send_ws(
+        &relay.sender_cid,
+        json!({ "type": "state", "sessionId": SENDER, "state": "busy" }),
+    );
+    let busy_again = relay.h.get("/api/v1/relay/sessions").await;
+    let items = json_body(&busy_again)["items"].as_array().unwrap().clone();
+    let sender = items.iter().find(|s| s["id"] == SENDER).expect("sender session");
+    assert_eq!(sender["state"], "busy");
+    let busy_since = sender["stateSince"].clone();
+    assert_ne!(busy_since, state_since);
+
+    relay.h.clock.advance(1_000);
+    let _ = relay.h.send_ws(
+        &relay.sender_cid,
+        json!({
+            "type": "session.upsert",
+            "sessions": [{ "sessionId": SENDER, "name": "sender-again", "cwd": "/newer/path" }],
+        }),
+    );
+    let cleared = relay.h.get("/api/v1/relay/sessions").await;
+    let items = json_body(&cleared)["items"].as_array().unwrap().clone();
+    let sender = items.iter().find(|s| s["id"] == SENDER).expect("sender session");
+    assert_eq!(sender["state"], "idle");
+    assert_ne!(sender["stateSince"], busy_since);
+    assert_eq!(sender["title"], "Fixing login again");
+    assert_eq!(sender["model"], "openai/gpt-2");
+    assert_eq!(sender["project"], "web");
+    assert_eq!(sender["piVersion"], "1.2.3");
+    assert_eq!(sender["name"], "sender-again");
+    assert_eq!(sender["cwd"], "/newer/path");
+}
+
+#[tokio::test]
+async fn audit_22_a_session_upsert_keeps_absent_fields_across_a_new_connection_but_not_busy() {
+    let mut h = WorkerHarness::rfc008();
+    let (_, token) = h.create_node("node-one", true, None).await;
+    let first_cid = h.connect_relay_v2(&token).await;
+    let _ = h.send_ws(
+        &first_cid,
+        json!({
+            "type": "session.upsert",
+            "sessions": [{
+                "sessionId": SENDER,
+                "name": "First",
+                "cwd": "/work",
+                "busy": true,
+                "title": "Long task",
+                "model": "openai/gpt",
+                "project": "web",
+                "piVersion": "1.2.3",
+            }],
+        }),
+    );
+    let before = h.get("/api/v1/relay/sessions").await;
+    let items = json_body(&before)["items"].as_array().unwrap().clone();
+    let sender = items.iter().find(|s| s["id"] == SENDER).expect("sender session");
+    let state_since = sender["stateSince"].clone();
+    h.clock.advance(1_000);
+
+    let second_cid = h.connect_relay_v2(&token).await;
+    let _ = h.send_ws(
+        &second_cid,
+        json!({
+            "type": "session.upsert",
+            "sessions": [{ "sessionId": SENDER, "name": "Second", "cwd": "/work-2" }],
+        }),
+    );
+    let after = h.get("/api/v1/relay/sessions").await;
+    let items = json_body(&after)["items"].as_array().unwrap().clone();
+    let sender = items.iter().find(|s| s["id"] == SENDER).expect("sender session");
+    assert_eq!(sender["state"], "idle");
+    assert_ne!(sender["stateSince"], state_since);
+    assert_eq!(sender["title"], "Long task");
+    assert_eq!(sender["model"], "openai/gpt");
+    assert_eq!(sender["project"], "web");
+    assert_eq!(sender["piVersion"], "1.2.3");
+    assert_eq!(sender["name"], "Second");
+}
+
+#[tokio::test]
 async fn audit_22_a_queued_event_stays_until_it_is_acknowledged() {
     let mut relay = Relay::new().await;
     let id = relay.send_direct("are you there?");
