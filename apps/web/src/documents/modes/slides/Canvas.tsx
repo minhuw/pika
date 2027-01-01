@@ -801,7 +801,7 @@ function Stage({ view, shell }: { view: SlidesView; shell: ModeProps["shell"] })
 									<rect
 										ref={marquee}
 										visibility="hidden"
-										className="fill-(--slide-select)/10 stroke-(--slide-select)"
+										className="fill-(--slide-select-wash) stroke-(--slide-select)"
 										strokeWidth={1 / scale}
 									/>
 								</svg>
@@ -912,7 +912,7 @@ function SelectionFrame({
 								y={0}
 								width={6 * px}
 								height={box.h}
-								className="pointer-events-auto fill-transparent hover:fill-(--slide-select)/40"
+								className="pointer-events-auto fill-transparent hover:fill-(--slide-select-hover)"
 								style={{ cursor: "col-resize" }}
 							/>
 						))}

@@ -125,14 +125,14 @@ export function ModeStatusPill({
 
 	const swarmChipBody = (
 		<>
-			<Layers {...uiIcon(14)} className="shrink-0 opacity-80" />
+			<Layers {...uiIcon(14)} className="shrink-0" />
 			<span>Swarm</span>
 			{swarmBadgeText && <span className={cn("tnum", hasSwarmAlert ? "font-semibold" : "text-subtle")}>{swarmBadgeText}</span>}
 		</>
 	);
 	const boardChipBody = (
 		<>
-			<Layers {...uiIcon(14)} className="shrink-0 opacity-80" />
+			<Layers {...uiIcon(14)} className="shrink-0" />
 			<span>Board</span>{" "}
 			<span className={cn("tabular-nums", hasSwarmAlert ? "font-semibold" : "text-subtle")}>
 				{doneCards}/{totalCards}
@@ -140,7 +140,7 @@ export function ModeStatusPill({
 		</>
 	);
 	const chipTone = hasSwarmAlert
-		? "bg-yellow-soft text-yellow hover:opacity-85"
+		? "bg-yellow-soft text-yellow hover:bg-yellow-soft-hover"
 		: summary.doingCards > 0
 			? "bg-soft text-ink hover:bg-hover"
 			: "bg-soft text-muted hover:bg-hover hover:text-ink";
@@ -158,7 +158,7 @@ export function ModeStatusPill({
 						botPermissionMode === "full-access" ? "bg-yellow-soft text-yellow" : "bg-soft text-muted",
 					)}
 				>
-					<Shield {...uiIcon(14)} className="shrink-0 opacity-80" />
+					<Shield {...uiIcon(14)} className="shrink-0" />
 					<span>{botPermissionMeta.label}</span>
 				</span>
 			)}
@@ -224,7 +224,7 @@ export function ModeStatusPill({
 							onClick={() => onToggleSwarm(false)}
 							data-mode-option="swarm"
 							data-tip="Turn off Swarm mode"
-							className="inline-flex size-6 items-center justify-center rounded-sm text-muted transition-colors duration-[120ms] outline-none hover:bg-hover hover:text-ink focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-blue-glyph disabled:opacity-45"
+							className="inline-flex size-6 items-center justify-center rounded-sm text-muted transition-colors duration-[120ms] outline-none hover:bg-hover hover:text-ink focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-blue-glyph"
 							label="Turn off Swarm mode"
 						>
 							<X {...uiIcon(14)} className="shrink-0" />

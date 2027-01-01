@@ -5,6 +5,9 @@
  */
 [data-slide-stage] {
 	--slide-select: #2f7bf6;
+	--slide-select-wash: rgb(47 123 246 / 0.1);
+	--slide-select-soft: rgb(47 123 246 / 0.25);
+	--slide-select-hover: rgb(47 123 246 / 0.4);
 	--slide-guide: #e5484d;
 }
 

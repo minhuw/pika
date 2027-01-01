@@ -11,7 +11,7 @@ function Switch({ className, ...props }: SwitchPrimitive.Root.Props) {
 		<SwitchPrimitive.Root
 			data-slot="switch"
 			className={cn(
-				"peer inline-flex h-4 w-7 shrink-0 cursor-pointer items-center rounded-full border border-transparent bg-line-strong p-0.5 transition-colors duration-150 outline-none select-none focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-blue-glyph data-checked:bg-accent data-disabled:cursor-default data-disabled:opacity-50 dark:bg-[#3a3a36]",
+				"peer inline-flex h-4 w-7 shrink-0 cursor-pointer items-center rounded-full border border-transparent bg-line-strong p-0.5 transition-colors duration-150 outline-none select-none focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-blue-glyph data-checked:bg-accent data-disabled:cursor-default data-disabled:border-line-strong data-disabled:bg-soft data-checked:data-disabled:border-faint data-checked:data-disabled:bg-faint dark:bg-[#3a3a36]",
 				className,
 			)}
 			{...props}

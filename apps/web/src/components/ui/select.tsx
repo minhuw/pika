@@ -13,7 +13,7 @@ import { cn } from "./utils";
 const Select = SelectPrimitive.Root;
 
 const selectTriggerVariants = cva(
-	"inline-flex w-full cursor-default items-center justify-between gap-2 rounded-sm border border-line-strong bg-raised px-2.5 text-ink outline-none select-none transition-colors duration-(--dur-hover) ease-(--ease-standard) hover:bg-soft focus-visible:border-blue-glyph focus-visible:shadow-[0_0_0_2px_var(--color-blue-soft)] disabled:cursor-default disabled:opacity-45 data-disabled:cursor-default data-disabled:opacity-45 motion-reduce:transition-none",
+	"inline-flex w-full cursor-default items-center justify-between gap-2 rounded-sm border border-line-strong bg-raised px-2.5 text-ink outline-none select-none transition-colors duration-(--dur-hover) ease-(--ease-standard) hover:bg-soft focus-visible:border-blue-glyph focus-visible:shadow-[0_0_0_2px_var(--color-blue-soft)] disabled:cursor-default disabled:bg-soft disabled:text-faint disabled:[&_*]:text-faint data-disabled:cursor-default data-disabled:bg-soft data-disabled:text-faint data-disabled:[&_*]:text-faint motion-reduce:transition-none",
 	{
 		variants: {
 			size: {
@@ -121,7 +121,7 @@ function SelectContent({
 }
 
 const SELECT_ITEM =
-	"group/select-item relative flex h-7 w-full cursor-default items-center gap-2 rounded-sm pr-2.5 pl-2 text-left text-ui whitespace-nowrap text-ink transition-colors duration-(--dur-hover) ease-(--ease-standard) outline-none select-none motion-reduce:transition-none data-highlighted:bg-menu-hi data-disabled:pointer-events-none data-disabled:text-ink/40";
+	"group/select-item relative flex h-7 w-full cursor-default items-center gap-2 rounded-sm pr-2.5 pl-2 text-left text-ui whitespace-nowrap text-ink transition-colors duration-(--dur-hover) ease-(--ease-standard) outline-none select-none motion-reduce:transition-none data-highlighted:bg-menu-hi data-disabled:pointer-events-none data-disabled:text-faint data-disabled:[&_*]:text-faint";
 
 function SelectItem({ className, children, ...props }: SelectPrimitive.Item.Props) {
 	return (

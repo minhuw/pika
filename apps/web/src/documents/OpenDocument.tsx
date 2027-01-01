@@ -1989,7 +1989,7 @@ function DocumentView({
 										<span className="min-w-0 truncate">
 											Version: <span className="font-medium text-ink">{versionTitle(preview.version)}</span>
 										</span>
-										<ChevronDown {...uiIcon(14)} className="shrink-0 opacity-65" />
+										<ChevronDown {...uiIcon(14)} className="shrink-0 text-subtle" />
 									</PopoverTrigger>
 								</VersionStepper>
 								{isLineDiffType(summary.type) && (

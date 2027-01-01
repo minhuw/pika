@@ -152,7 +152,7 @@ const SURFACE_CHIP_ICONS: Readonly<Record<SurfaceContextChipKind, typeof Code>> 
 };
 
 const TOOLBAR_TRIGGER_BASE =
-	"inline-flex h-7 items-center gap-1.5 rounded-sm px-2 text-ui transition-colors duration-[120ms] outline-none select-none focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-solid focus-visible:outline-blue-glyph disabled:opacity-60";
+	"inline-flex h-7 items-center gap-1.5 rounded-sm px-2 text-ui transition-colors duration-[120ms] outline-none select-none focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-solid focus-visible:outline-blue-glyph disabled:text-faint disabled:[&_*]:text-faint";
 
 const supportsCssFieldSizing = () =>
 	typeof CSS !== "undefined" && typeof CSS.supports === "function" && CSS.supports("field-sizing", "content");
@@ -312,7 +312,7 @@ export function ComposerAlertBanner({
 						label="Dismiss error"
 						onClick={onDismiss}
 						data-dismiss-alert=""
-						className="-mr-1 -mt-0.5 size-5 shrink-0 rounded-xs text-red/75 hover:bg-red/10 hover:text-red"
+						className="-mr-1 -mt-0.5 size-5 shrink-0 rounded-xs text-red hover:bg-red/10 hover:text-red"
 					>
 						<X {...uiIcon(14)} />
 					</IconButton>
@@ -364,7 +364,7 @@ export function ContextUsageMeter({
 				"h-7 rounded-sm px-2 text-ui",
 				// 75/90 severity tones, matching `HudBezel.severityTextTone`.
 				rawPct >= 90 ? "text-red" : rawPct >= 75 ? "text-yellow" : "text-muted",
-				onCompact && !disabled && !compacting ? "hover:bg-hover" : "opacity-75",
+				onCompact && !disabled && !compacting && "hover:bg-hover",
 				className,
 			)}
 		>
@@ -1259,7 +1259,7 @@ export const ComposerDock = memo(function ComposerDock({
 					className: cn(
 						TOOLBAR_TRIGGER_BASE,
 						"font-medium @max-[380px]:hidden @max-[520px]:[&>span]:hidden",
-						effectiveTierForModel === "fast" ? "bg-soft text-ink hover:opacity-85" : "bg-green-soft text-green hover:opacity-85",
+						effectiveTierForModel === "fast" ? "bg-soft text-ink hover:bg-soft-hover" : "bg-green-soft text-green hover:bg-green-soft-hover",
 					),
 				}
 			: null;
@@ -1268,7 +1268,7 @@ export const ComposerDock = memo(function ComposerDock({
 		<>
 			<ServiceTierIcon tier={effectiveTierForModel} size={14} />
 			<span>{TIER_META[effectiveTierForModel].name}</span>
-			{canChangeServiceTier && <ChevronDown {...uiIcon(14)} className="shrink-0 opacity-65 @max-[520px]:hidden" />}
+			{canChangeServiceTier && <ChevronDown {...uiIcon(14)} className="shrink-0 text-subtle @max-[520px]:hidden" />}
 		</>
 	);
 
@@ -1545,7 +1545,7 @@ export const ComposerDock = memo(function ComposerDock({
 										{activeCleanModel.contextTag}
 									</span>
 								)}
-								<ChevronDown {...uiIcon(14)} className="shrink-0 opacity-65 @max-[420px]:hidden" />
+								<ChevronDown {...uiIcon(14)} className="shrink-0 text-subtle @max-[420px]:hidden" />
 							</Button>
 						</div>
 
@@ -1657,10 +1657,10 @@ export const ComposerDock = memo(function ComposerDock({
 									aria-label={`Delivery mode: ${delivery === "steer" ? "Steer" : "Follow up"}`}
 									data-composer-delivery=""
 									data-delivery-mode={delivery}
-									className="inline-flex h-7 items-center gap-1 rounded-sm bg-soft px-2 text-ui font-medium text-ink transition-colors duration-[120ms] outline-none select-none hover:bg-hover focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-blue-glyph disabled:opacity-60"
+									className="inline-flex h-7 items-center gap-1 rounded-sm bg-soft px-2 text-ui font-medium text-ink transition-colors duration-[120ms] outline-none select-none hover:bg-hover focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-blue-glyph disabled:text-faint disabled:[&_*]:text-faint"
 								>
 									<span>{delivery === "steer" ? "Steer" : "Follow up"}</span>
-									<ChevronDown {...uiIcon(14)} className="shrink-0 opacity-65" />
+									<ChevronDown {...uiIcon(14)} className="shrink-0 text-subtle" />
 								</DropdownMenuTrigger>
 								<DropdownMenuContent side="top" align="end" sideOffset={6} className="min-w-[140px]">
 									{DELIVERY_OPTIONS.map((opt) => (
@@ -1909,7 +1909,7 @@ export const ComposerDock = memo(function ComposerDock({
 						data-composer-textarea=""
 						{...(isConversation ? { "data-conversation-input": "" } : { "data-agent-composer": "" })}
 						className={cn(
-							"max-h-48 resize-none overflow-y-auto border-0 bg-transparent px-0 py-0 font-reading text-ink shadow-none [field-sizing:content] focus:border-transparent focus:shadow-none placeholder:text-subtle",
+							"max-h-48 resize-none overflow-y-auto border-0 bg-transparent px-0 py-0 font-reading text-ink shadow-none [field-sizing:content] focus:border-transparent focus:shadow-none placeholder:text-subtle disabled:bg-transparent",
 							compact ? "min-h-[40px] px-3 pt-2 pb-1 text-talk" : "min-h-[42px] px-4 pt-2.5 pb-1.5 text-read",
 						)}
 					/>

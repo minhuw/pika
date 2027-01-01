@@ -1886,7 +1886,7 @@ export function CloudConversationCanvas({
 												>
 													<ServiceTierIcon tier={activeServiceTier} size={14} />
 													<span>{TIER_META[activeServiceTier].name}</span>
-													<ChevronDown {...uiIcon(14)} className="shrink-0 opacity-65" />
+													<ChevronDown {...uiIcon(14)} className="shrink-0 text-subtle" />
 												</DropdownMenuTrigger>
 												<DropdownMenuContent
 													side="top"
@@ -1949,7 +1949,7 @@ export function CloudConversationCanvas({
 														{activeToolsCount}
 													</span>
 												)}
-												<ChevronDown {...uiIcon(14)} className="shrink-0 opacity-65" />
+												<ChevronDown {...uiIcon(14)} className="shrink-0 text-subtle" />
 											</PopoverTrigger>
 											<PopoverContent
 												side="top"
@@ -1980,7 +1980,7 @@ export function CloudConversationCanvas({
 																data-tip={hint}
 																className="flex items-center gap-2 rounded-sm px-2 py-1.5 hover:bg-menu-hi"
 															>
-																<span className={cn("shrink-0", lockedOut ? "text-subtle opacity-60" : "text-muted")}>
+																<span className={cn("shrink-0", lockedOut ? "text-subtle" : "text-muted")}>
 																	{lockedOut ? <Lock {...uiIcon(14)} /> : <item.Icon {...uiIcon(14)} />}
 																</span>
 																<span className={cn("min-w-0 flex-1 truncate text-ui", lockedOut ? "text-muted" : "text-ink")}>
@@ -2160,7 +2160,7 @@ export function CloudConversationCanvas({
 									placeholder={running ? "Send a message…" : "Ask anything in the cloud…"}
 									aria-label="Cloud conversation message"
 									data-cloud-composer-input=""
-									className="max-h-[192px] min-h-11 resize-none border-0 bg-transparent px-0 py-0 text-read shadow-none focus:border-transparent focus:shadow-none"
+									className="max-h-[192px] min-h-11 resize-none border-0 bg-transparent px-0 py-0 text-read shadow-none focus:border-transparent focus:shadow-none disabled:bg-transparent"
 								/>
 							</ComposerFrame>
 						</>

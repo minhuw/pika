@@ -113,7 +113,7 @@ function ReplayControls({
 				variant={playing ? "primary" : "outline"}
 				size="sm"
 				onClick={() => dispatch({ type: "toggle" })}
-				className={cn("text-meta", playing ? "hover:opacity-90" : "border-line-strong bg-raised hover:bg-hover")}
+				className={cn("text-meta", playing ? "" : "border-line-strong bg-raised hover:bg-hover")}
 				aria-label={playing ? "Pause replay" : "Replay the session"}
 				data-replay-toggle=""
 			>

@@ -107,7 +107,7 @@ describe("model names", () => {
 		);
 		const label = screen.getByText("glm-5.4").parentElement!;
 		const marks = [...document.querySelectorAll<SVGSVGElement>("[data-model-mark='zai']")];
-		expect([label.title, label.className.includes("text-ink/80"), marks.length]).toEqual(["glm-5.4, by Z.ai", true, 2]);
+		expect([label.title, label.className.includes("text-ink"), marks.length]).toEqual(["glm-5.4, by Z.ai", true, 2]);
 		for (const svg of marks) {
 			const p = svg.querySelector("path")!;
 			expect([p.getAttribute("fill"), p.getAttribute("fill-rule"), p.getAttribute("d")]).toEqual([

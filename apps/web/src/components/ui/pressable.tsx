@@ -17,7 +17,7 @@ import { cva, type VariantProps } from "class-variance-authority";
 import { cn } from "./utils";
 
 const pressableVariants = cva(
-	"inline-flex shrink-0 cursor-pointer items-center gap-1.5 text-left transition-colors duration-(--dur-fast) outline-none select-none focus-visible:ring-2 focus-visible:ring-accent/40 focus-visible:outline-none disabled:cursor-default disabled:opacity-45 data-disabled:cursor-default data-disabled:opacity-45 motion-reduce:transition-none",
+	"inline-flex shrink-0 cursor-pointer items-center gap-1.5 text-left transition-colors duration-(--dur-fast) outline-none select-none focus-visible:ring-2 focus-visible:ring-accent/40 focus-visible:outline-none disabled:cursor-default disabled:text-faint disabled:[&_*]:text-faint data-disabled:cursor-default data-disabled:text-faint data-disabled:[&_*]:text-faint motion-reduce:transition-none",
 	{
 		variants: {
 			variant: {

@@ -21,7 +21,7 @@ import { tip } from "./Tooltips";
  * (or `IconButton`) everywhere a real button is rendered.
  */
 export const BAR_BUTTON =
-	"relative inline-flex h-7 min-w-7 shrink-0 items-center justify-center gap-1.5 rounded-sm px-1.5 text-ui text-muted transition-colors duration-[120ms] hover:bg-hover hover:text-ink disabled:opacity-45 disabled:hover:bg-transparent data-active:bg-active data-active:text-ink aria-pressed:bg-active aria-pressed:text-ink";
+	"relative inline-flex h-7 min-w-7 shrink-0 items-center justify-center gap-1.5 rounded-sm px-1.5 text-ui text-muted transition-colors duration-[120ms] hover:bg-hover hover:text-ink disabled:opacity-disabled disabled:hover:bg-transparent data-active:bg-active data-active:text-ink aria-pressed:bg-active aria-pressed:text-ink";
 
 function SearchGlyph() {
 	return <Search {...uiIcon(14)} className="shrink-0" />;
@@ -46,7 +46,7 @@ function BranchGlyph() {
 }
 
 function ChevronDownGlyph() {
-	return <ChevronDown {...uiIcon(14)} className="shrink-0 opacity-65" />;
+	return <ChevronDown {...uiIcon(14)} className="shrink-0 text-subtle" />;
 }
 
 export interface WorkspacePlaceControl {
@@ -176,7 +176,7 @@ export function WorkspaceTopStrip({
 								aria-haspopup={place.onOpen ? "menu" : undefined}
 								aria-expanded={place.onOpen ? Boolean(place.open) : undefined}
 								onClick={(event) => place.onOpen?.(event.currentTarget)}
-								className={cn("max-w-[260px] min-w-0 shrink px-2 text-ui disabled:opacity-60", place.open && "bg-active text-ink")}
+								className={cn("max-w-[260px] min-w-0 shrink px-2 text-ui", place.open && "bg-active text-ink")}
 								{...tip(place.title ?? place.label)}
 								data-workspace-place=""
 							>

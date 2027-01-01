@@ -1,5 +1,6 @@
 import { useId, useState } from "react";
 import { Pressable } from "../components/ui";
+import { withAlpha } from "../lib/color";
 import { readLocal, writeLocal } from "../lib/storage";
 import type { TraceLlmRecord } from "../lib/types";
 import { Chevron } from "../session/tools/shared";
@@ -118,13 +119,11 @@ export function Ladder({ record }: { record: TraceLlmRecord }) {
 							y={arrows[0].y + SLANT}
 							width={5}
 							height={Math.max(0, first.y - arrows[0].y - SLANT)}
-							fill={color}
-							opacity={0.3}
+							fill={withAlpha(color, 30)}
 						/>
 						<polygon
 							points={`${PROVIDER_X},${first.y} ${PI_X},${first.y + SLANT} ${PI_X},${done.y + SLANT} ${PROVIDER_X},${done.y}`}
-							fill={color}
-							opacity={0.14}
+							fill={withAlpha(color, 14)}
 						/>
 						<rect x={PI_X - 2.5} y={first.y + SLANT} width={5} height={Math.max(1, done.y - first.y)} fill={color} />
 						{/* The time to first token, bracketed on pi's side. */}

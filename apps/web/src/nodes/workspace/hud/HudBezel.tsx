@@ -14,6 +14,7 @@ import { uiIcon } from "../../../components/icons";
 import { Button, cn, IconButton } from "../../../components/ui";
 import { Popover, PopoverContent } from "../../../components/ui/popover";
 import { Tabs, TabsList, TabsTab } from "../../../components/ui/tabs";
+import { withAlpha } from "../../../lib/color";
 import { tip } from "../../chrome/Tooltips";
 import { type AgentStreamTarget, useOptionalTargetAgentStream } from "../AgentStreamContext";
 import type { HarnessContextUsage } from "../ComposerDock";
@@ -387,13 +388,13 @@ export function ContextTelemetryTrigger({
 		const cb = telemetry?.contextBreakdown;
 		if (cb && cb.window > 0) {
 			const allRows = [
-				{ key: "systemPrompt", label: "System prompt", val: cb.systemPrompt, color: "var(--color-muted)", opacity: 0.9 },
-				{ key: "toolDefinitions", label: "Tool definitions", val: cb.toolDefinitions, color: "var(--color-yellow)", opacity: 0.95 },
-				{ key: "userMessages", label: "User", val: cb.userMessages, color: "var(--color-blue)", opacity: 1 },
-				{ key: "assistantText", label: "Assistant", val: cb.assistantText, color: "var(--color-ink)", opacity: 1 },
-				{ key: "toolCalls", label: "Tool calls", val: cb.toolCalls, color: "var(--color-hud-agent)", opacity: 0.95 },
-				{ key: "toolResults", label: "Tool results", val: cb.toolResults, color: "var(--color-green)", opacity: 0.95 },
-				{ key: "thinking", label: "Thinking", val: cb.thinking, color: "var(--color-hud-think)", opacity: 1 },
+				{ key: "systemPrompt", label: "System prompt", val: cb.systemPrompt, color: withAlpha("var(--color-muted)", 90) },
+				{ key: "toolDefinitions", label: "Tool definitions", val: cb.toolDefinitions, color: withAlpha("var(--color-yellow)", 95) },
+				{ key: "userMessages", label: "User", val: cb.userMessages, color: "var(--color-blue)" },
+				{ key: "assistantText", label: "Assistant", val: cb.assistantText, color: "var(--color-ink)" },
+				{ key: "toolCalls", label: "Tool calls", val: cb.toolCalls, color: withAlpha("var(--color-hud-agent)", 95) },
+				{ key: "toolResults", label: "Tool results", val: cb.toolResults, color: withAlpha("var(--color-green)", 95) },
+				{ key: "thinking", label: "Thinking", val: cb.thinking, color: "var(--color-hud-think)" },
 			];
 			const used = allRows.reduce((sum, r) => sum + r.val, 0);
 			const rows = allRows.filter((r) => r.val > 0);
@@ -414,7 +415,6 @@ export function ContextTelemetryTrigger({
 					key: r.key,
 					share: used > 0 ? r.val / used : 0,
 					color: r.color,
-					opacity: r.opacity,
 				})),
 			};
 		}
@@ -435,8 +435,8 @@ export function ContextTelemetryTrigger({
 				used,
 				window,
 				...(hasShare ? { remaining: Math.max(0, window - used) } : {}),
-				rows: [{ key: "active", label: "Active context", val: used, color: "var(--color-muted)", opacity: 0.8 }],
-				segments: [{ key: "active", share: 1, color: "var(--color-muted)", opacity: 0.8 }],
+				rows: [{ key: "active", label: "Active context", val: used, color: withAlpha("var(--color-muted)", 80) }],
+				segments: [{ key: "active", share: 1, color: withAlpha("var(--color-muted)", 80) }],
 			};
 		}
 		return {
@@ -548,7 +548,7 @@ export function ContextTelemetryTrigger({
 		: "Context usage details";
 	const severityBarColor = (rawPct ?? 0) >= 90 ? "var(--color-red)" : (rawPct ?? 0) >= 75 ? "var(--color-yellow)" : undefined;
 	const barSegments: readonly HudContextSegment[] = severityBarColor
-		? [{ key: "severity", share: 1, color: severityBarColor, opacity: 1 }]
+		? [{ key: "severity", share: 1, color: severityBarColor }]
 		: contextMap.segments;
 	const tpsSpare = showTps ? Math.max(0, 3 - String(liveTps).length) : 0;
 	const toolCountSpare = showToolCount ? Math.max(0, 3 - String(toolCalls).length) : 0;
@@ -614,8 +614,7 @@ export function ContextTelemetryTrigger({
 								cx={spark.lastX}
 								cy={spark.lastY}
 								r={1.85}
-								fill={running ? "var(--color-blue-glyph)" : "var(--color-subtle)"}
-								opacity={0.92}
+								fill={withAlpha(running ? "var(--color-blue-glyph)" : "var(--color-subtle)", 92)}
 							/>
 						</svg>
 					)}

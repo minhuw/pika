@@ -27,7 +27,7 @@ const toggleGroupVariants = cva("shrink-0 items-stretch gap-0.5 rounded-sm p-0.5
 });
 
 const toggleGroupItemVariants = cva(
-	"inline-flex items-center justify-center rounded-xs border border-transparent font-medium whitespace-nowrap text-muted transition-colors duration-(--dur-fast) hover:bg-transparent hover:text-ink focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-[-2px] focus-visible:outline-blue-glyph data-pressed:border-line data-pressed:bg-raised data-pressed:text-ink data-pressed:shadow-xs data-pressed:hover:bg-raised dark:data-pressed:border-white/10 dark:data-pressed:bg-[#2f2f2c] dark:data-pressed:text-ink-strong dark:data-pressed:shadow-none dark:data-pressed:hover:bg-[#2f2f2c]",
+	"inline-flex items-center justify-center rounded-xs border border-transparent font-medium whitespace-nowrap text-muted transition-colors duration-(--dur-fast) hover:bg-transparent hover:text-ink focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-[-2px] focus-visible:outline-blue-glyph disabled:cursor-default disabled:text-faint disabled:[&_*]:text-faint data-disabled:cursor-default data-disabled:text-faint data-disabled:[&_*]:text-faint data-pressed:border-line data-pressed:bg-raised data-pressed:text-ink data-pressed:shadow-xs data-pressed:hover:bg-raised dark:data-pressed:border-white/10 dark:data-pressed:bg-[#2f2f2c] dark:data-pressed:text-ink-strong dark:data-pressed:shadow-none dark:data-pressed:hover:bg-[#2f2f2c] data-pressed:disabled:text-faint data-pressed:data-disabled:text-faint",
 	{
 		variants: {
 			size: {

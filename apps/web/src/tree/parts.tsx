@@ -135,7 +135,7 @@ export function TreeStub({ from, tone }: { from: number; tone: LineTone }) {
 export function KindPill({ kind, children }: { kind: Kind; children: string }) {
 	return (
 		<Badge className="max-w-[240px] shrink-0">
-			{kind === "herder" && <Icon name="herder" size={14} className="shrink-0 opacity-75" />}
+			{kind === "herder" && <Icon name="herder" size={14} className="shrink-0" />}
 			<span className="truncate">{children}</span>
 		</Badge>
 	);

@@ -3,6 +3,7 @@ import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { Link } from "react-router";
 import { useApi } from "../../lib/api";
 import { extractCloudSessionActiveError } from "../../lib/cloud";
+import { withAlpha } from "../../lib/color";
 import { formatCount, plural } from "../../lib/format";
 import { applyThemePreference, readThemePreference, subscribeThemePreference, type ThemePreference } from "../../lib/theme";
 import type { AdoptLocalCandidate } from "../../lib/types";
@@ -44,15 +45,15 @@ function ThemePreview({ pref }: { pref: ThemePreference }) {
 	return (
 		<span aria-hidden="true" className="flex h-16 overflow-hidden rounded-xs border border-line-strong">
 			<span className="flex w-1/3 flex-col gap-1 p-1.5" style={{ backgroundColor: t.sidebar }}>
-				<span className="h-1.5 w-3/4 rounded-full" style={{ backgroundColor: t.ink, opacity: 0.55 }} />
-				<span className="h-1.5 w-1/2 rounded-full" style={{ backgroundColor: t.ink, opacity: 0.3 }} />
-				<span className="h-1.5 w-2/3 rounded-full" style={{ backgroundColor: t.ink, opacity: 0.3 }} />
+				<span className="h-1.5 w-3/4 rounded-full" style={{ backgroundColor: withAlpha(t.ink, 55) }} />
+				<span className="h-1.5 w-1/2 rounded-full" style={{ backgroundColor: withAlpha(t.ink, 30) }} />
+				<span className="h-1.5 w-2/3 rounded-full" style={{ backgroundColor: withAlpha(t.ink, 30) }} />
 			</span>
 			<span className="flex flex-1 flex-col gap-1.5 p-1.5" style={{ backgroundColor: t.canvas }}>
-				<span className="h-1.5 w-1/2 rounded-full" style={{ backgroundColor: t.ink, opacity: 0.45 }} />
+				<span className="h-1.5 w-1/2 rounded-full" style={{ backgroundColor: withAlpha(t.ink, 45) }} />
 				<span className="flex-1 rounded-xs border p-1" style={{ backgroundColor: t.card, borderColor: t.line }}>
-					<span className="block h-1.5 w-2/3 rounded-full" style={{ backgroundColor: t.ink, opacity: 0.3 }} />
-					<span className="mt-1 block h-1.5 w-1/3 rounded-full" style={{ backgroundColor: t.ink, opacity: 0.2 }} />
+					<span className="block h-1.5 w-2/3 rounded-full" style={{ backgroundColor: withAlpha(t.ink, 30) }} />
+					<span className="mt-1 block h-1.5 w-1/3 rounded-full" style={{ backgroundColor: withAlpha(t.ink, 20) }} />
 				</span>
 			</span>
 		</span>

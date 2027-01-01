@@ -510,7 +510,7 @@ export function RunCheckpointFooter({
 						onClick={() => onNavigateTree(entryId)}
 						{...tip("Switch or inspect session branches")}
 						data-run-branch-badge=""
-						className="inline-flex h-[18px] cursor-pointer items-center gap-1 rounded-xs bg-code px-1.5 font-sans text-meta font-medium text-muted transition-colors hover:bg-hover hover:text-ink disabled:opacity-45"
+						className="inline-flex h-[18px] cursor-pointer items-center gap-1 rounded-xs bg-code px-1.5 font-sans text-meta font-medium text-muted transition-colors hover:bg-hover hover:text-ink"
 					>
 						<GitBranch {...uiIcon(14)} />
 						<span>{branchCount} branches</span>
@@ -521,9 +521,7 @@ export function RunCheckpointFooter({
 			<div
 				className={cn(
 					"flex shrink-0 items-center gap-0.5 transition-opacity duration-150",
-					actionVisibility === "subtle"
-						? "opacity-45 group-hover/run:opacity-100 focus-within:opacity-100"
-						: "opacity-0 group-hover/run:opacity-100 focus-within:opacity-100",
+					actionVisibility === "subtle" ? "" : "opacity-0 group-hover/run:opacity-100 focus-within:opacity-100",
 				)}
 				data-run-checkpoint-actions=""
 			>
@@ -549,7 +547,7 @@ export function RunCheckpointFooter({
 						onClick={() => onFork(entryId)}
 						{...tip("Fork from checkpoint")}
 						data-entry-fork={entryId}
-						className="inline-flex size-6 cursor-pointer items-center justify-center rounded-xs text-muted transition-colors hover:bg-hover hover:text-ink disabled:cursor-default disabled:opacity-35"
+						className="inline-flex size-6 cursor-pointer items-center justify-center rounded-xs text-muted transition-colors hover:bg-hover hover:text-ink disabled:cursor-default"
 						label="Fork from checkpoint"
 					>
 						<GitFork {...uiIcon(14)} />
@@ -562,7 +560,7 @@ export function RunCheckpointFooter({
 						onClick={() => onNavigateTree(entryId)}
 						{...tip("Navigate branch tree")}
 						data-entry-navigate={entryId}
-						className="inline-flex size-6 cursor-pointer items-center justify-center rounded-xs text-muted transition-colors hover:bg-hover hover:text-ink disabled:cursor-default disabled:opacity-35"
+						className="inline-flex size-6 cursor-pointer items-center justify-center rounded-xs text-muted transition-colors hover:bg-hover hover:text-ink disabled:cursor-default"
 						label="Navigate branch tree"
 					>
 						<GitBranch {...uiIcon(14)} />

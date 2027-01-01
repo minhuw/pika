@@ -18,6 +18,7 @@ import type {
 	AgentInfo,
 } from "../../contract";
 import type { HarnessContextUsage } from "../ComposerDock";
+import { withAlpha } from "../../../lib/color";
 import { formatContextWindow } from "../modelPreferences";
 import { WorkingRing } from "../status";
 import { type AgentTelemetrySnapshot, fmtTok } from "./types";
@@ -30,17 +31,16 @@ export interface ContextCategoryMeta {
 	label: string;
 	shortLabel: string;
 	color: string;
-	opacity: number;
 }
 
 export const CONTEXT_CATEGORY_META: readonly ContextCategoryMeta[] = [
-	{ key: "systemPrompt", label: "System prompt", shortLabel: "System prompt", color: "var(--color-subtle)", opacity: 0.7 },
-	{ key: "toolDefinitions", label: "Tool definitions", shortLabel: "Tool definitions", color: "var(--color-yellow)", opacity: 0.95 },
-	{ key: "userMessages", label: "User", shortLabel: "User", color: "var(--color-blue)", opacity: 1 },
-	{ key: "assistantText", label: "Assistant", shortLabel: "Assistant", color: "var(--color-ink)", opacity: 1 },
-	{ key: "toolCalls", label: "Tool calls", shortLabel: "Tool calls", color: "var(--color-hud-agent)", opacity: 0.95 },
-	{ key: "toolResults", label: "Tool results", shortLabel: "Tool results", color: "var(--color-green)", opacity: 0.95 },
-	{ key: "thinking", label: "Thinking", shortLabel: "Thinking", color: "var(--color-hud-think)", opacity: 1 },
+	{ key: "systemPrompt", label: "System prompt", shortLabel: "System prompt", color: withAlpha("var(--color-subtle)", 70) },
+	{ key: "toolDefinitions", label: "Tool definitions", shortLabel: "Tool definitions", color: withAlpha("var(--color-yellow)", 95) },
+	{ key: "userMessages", label: "User", shortLabel: "User", color: "var(--color-blue)" },
+	{ key: "assistantText", label: "Assistant", shortLabel: "Assistant", color: "var(--color-ink)" },
+	{ key: "toolCalls", label: "Tool calls", shortLabel: "Tool calls", color: withAlpha("var(--color-hud-agent)", 95) },
+	{ key: "toolResults", label: "Tool results", shortLabel: "Tool results", color: withAlpha("var(--color-green)", 95) },
+	{ key: "thinking", label: "Thinking", shortLabel: "Thinking", color: "var(--color-hud-think)" },
 ] as const;
 
 export interface ContextDetailsDialogProps {
@@ -1128,10 +1128,7 @@ export function ContextDetailsDialog({
 								tabIndex={-1}
 								title={`${seg.label}: ${fmtTok(seg.val)} tokens`}
 								onClick={() => handleSelectCategory(seg.key)}
-								className={cn(
-									"h-full cursor-pointer transition-opacity hover:opacity-100",
-									seg.key === category ? "opacity-100" : "opacity-65",
-								)}
+								className={cn("h-full cursor-pointer", seg.key === category && "ring-1 ring-ink ring-inset")}
 								style={{ width: `${seg.width.toFixed(2)}%`, background: seg.color }}
 							/>
 						))}
@@ -1164,7 +1161,7 @@ export function ContextDetailsDialog({
 										<span className="inline-flex min-w-0 items-center gap-2">
 											<span
 												className="inline-block h-2.5 w-[2.5px] shrink-0 rounded-full"
-												style={{ background: cat.color, opacity: cat.opacity }}
+												style={{ background: cat.color }}
 											/>
 											<span className="truncate">{cat.label}</span>
 										</span>
@@ -1321,7 +1318,7 @@ export function ContextDetailsDialog({
 							) : error ? (
 								<div className="rounded-sm border border-red/30 bg-red-soft px-3.5 py-3 text-meta text-red">
 									<div className="font-medium">Failed to load context details</div>
-									<div className="mt-1 text-red/90">{error}</div>
+									<div className="mt-1 text-red">{error}</div>
 								</div>
 							) : category === "systemPrompt" ? (
 								activeData?.systemPrompt?.text ? (

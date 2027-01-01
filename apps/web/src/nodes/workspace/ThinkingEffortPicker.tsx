@@ -5,6 +5,7 @@ import { KeycapGroup } from "../../components/Keycap";
 import { Button, cn, Pressable } from "../../components/ui";
 import { Popover, PopoverContent } from "../../components/ui/popover";
 import type { AgentThinkingLevel } from "../contract";
+import { withAlpha } from "../../lib/color";
 import { EffortBars } from "./hud/modelIcons";
 
 export interface ThinkingEffortOption {
@@ -249,14 +250,14 @@ export function ThinkingEffortPicker({
 					setOpen(!isOpen);
 				}}
 				className={cn(
-					"h-7 gap-1.5 rounded-xs px-1.5 text-ui text-ink transition-colors duration-100 select-none disabled:opacity-60",
+					"h-7 gap-1.5 rounded-xs px-1.5 text-ui text-ink transition-colors duration-100 select-none",
 					className,
 					isOpen && "bg-hover text-ink",
 				)}
 			>
 				{showBars && <EffortBars bars={current.bars} className={showChevron ? "hidden @max-[308px]:inline-flex" : undefined} />}
 				<span className="truncate @max-[308px]:hidden">{current.label}</span>
-				{showChevron && <ChevronDown {...uiIcon(14)} className="shrink-0 opacity-65 @max-[308px]:hidden" />}
+				{showChevron && <ChevronDown {...uiIcon(14)} className="shrink-0 text-subtle @max-[308px]:hidden" />}
 			</Button>
 
 			<PopoverContent
@@ -290,7 +291,7 @@ export function ThinkingEffortPicker({
 						const isHovered = option.level === hoveredLevel;
 						const lit = previewIndex > 0 && idx > 0 && idx <= previewIndex;
 						const isPeak = idx === previewIndex;
-						const litOpacity = isPeak ? 1 : Number((0.46 + (idx / maxStep) * 0.42).toFixed(2));
+						const litPercent = isPeak ? 100 : Math.round((0.46 + (idx / maxStep) * 0.42) * 100);
 						const offActive = option.level === "off" && previewIndex === 0;
 
 						return (
@@ -325,19 +326,17 @@ export function ThinkingEffortPicker({
 								<span className="flex h-7 w-full items-end justify-center" aria-hidden="true">
 									{option.level === "off" ? (
 										<span
-											className="mb-[1px] h-[2px] w-[10px] rounded-full transition-[background-color,opacity] duration-100"
+											className="mb-[1px] h-[2px] w-[10px] rounded-full transition-colors duration-100"
 											style={{
-												background: offActive ? "var(--color-ink)" : "var(--color-line-strong)",
-												opacity: offActive ? 0.9 : 0.65,
+												background: withAlpha(offActive ? "var(--color-ink)" : "var(--color-line-strong)", offActive ? 90 : 65),
 											}}
 										/>
 									) : (
 										<span
-											className="w-[8px] rounded-full transition-[background-color,opacity] duration-100"
+											className="w-[8px] rounded-full transition-colors duration-100"
 											style={{
 												height: `${option.stepHeight}px`,
-												background: lit ? "var(--color-hud-think)" : "var(--color-line-strong)",
-												opacity: lit ? litOpacity : 0.5,
+												background: withAlpha(lit ? "var(--color-hud-think)" : "var(--color-line-strong)", lit ? litPercent : 50),
 											}}
 										/>
 									)}

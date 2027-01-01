@@ -2,7 +2,7 @@
  * shadcn/ui's dropdown menu (Base UI flavour, `registry/bases/base/ui/dropdown-menu.tsx`; MIT, see SHADCN-LICENSE),
  * styled with Pika's unified tokens (`docs/specs/DESIGN_SYSTEM.md`, "Keyboard, menus and dialogs"): a raised sheet with a hairline and
  * soft shadow, 28 px rows with a 16 px icon column, full-ink labels, muted right-aligned shortcuts, a neutral tint
- * on the highlighted row, 40% ink for a disabled one, and red for a destructive one.
+ * on the highlighted row, faint ink for a disabled one, and red for a destructive one.
  *
  * `DropdownMenuContent` also takes Base UI's `anchor`, so menus can open imperatively at the pointer (a virtual
  * anchor) or under an element without a `Trigger`.
@@ -75,7 +75,7 @@ function DropdownMenuLabel({ className, ...props }: MenuPrimitive.GroupLabel.Pro
 }
 
 const ITEM =
-	"group/menu-item flex h-7 max-sm:h-11 w-full cursor-default items-center gap-2 rounded-sm pr-2.5 pl-2 text-left whitespace-nowrap text-ink transition-colors duration-(--dur-hover) ease-(--ease-standard) outline-none select-none motion-reduce:transition-none data-highlighted:bg-menu-hi data-disabled:text-ink/40 data-disabled:data-highlighted:bg-hover data-[variant=destructive]:text-red data-[variant=destructive]:data-highlighted:bg-red-soft";
+	"group/menu-item flex h-7 max-sm:h-11 w-full cursor-default items-center gap-2 rounded-sm pr-2.5 pl-2 text-left whitespace-nowrap text-ink transition-colors duration-(--dur-hover) ease-(--ease-standard) outline-none select-none motion-reduce:transition-none data-highlighted:bg-menu-hi data-disabled:text-faint data-disabled:data-highlighted:bg-hover data-disabled:data-[variant=destructive]:text-faint data-[variant=destructive]:text-red data-[variant=destructive]:data-highlighted:bg-red-soft";
 
 function DropdownMenuItem({
 	className,
@@ -92,7 +92,7 @@ function DropdownMenuIcon({ className, ...props }: ComponentProps<"span">) {
 			data-slot="dropdown-menu-icon"
 			aria-hidden="true"
 			className={cn(
-				"flex w-4 shrink-0 justify-center text-muted group-data-highlighted/menu-item:text-ink group-data-popup-open/menu-item:text-ink group-data-disabled/menu-item:text-ink/40 group-data-[variant=destructive]/menu-item:text-red",
+				"flex w-4 shrink-0 justify-center text-muted group-data-highlighted/menu-item:text-ink group-data-popup-open/menu-item:text-ink group-data-disabled/menu-item:text-faint group-data-[variant=destructive]/menu-item:text-red",
 				className,
 			)}
 			{...props}
@@ -105,7 +105,10 @@ function DropdownMenuHint({ className, ...props }: ComponentProps<"span">) {
 	return (
 		<span
 			data-slot="dropdown-menu-hint"
-			className={cn("min-w-0 shrink-[1000] truncate text-ui text-subtle group-data-highlighted/menu-item:text-muted", className)}
+			className={cn(
+				"min-w-0 shrink-[1000] truncate text-ui text-subtle group-data-highlighted/menu-item:text-muted group-data-disabled/menu-item:text-faint",
+				className,
+			)}
 			{...props}
 		/>
 	);
@@ -116,7 +119,7 @@ function DropdownMenuShortcut({ className, children, ...props }: ComponentProps<
 		<kbd
 			data-slot="dropdown-menu-shortcut"
 			className={cn(
-				"ml-auto inline-flex shrink-0 items-center pl-3 font-sans text-meta text-subtle tabular-nums group-data-highlighted/menu-item:text-muted max-sm:hidden",
+				"ml-auto inline-flex shrink-0 items-center pl-3 font-sans text-meta text-subtle tabular-nums group-data-highlighted/menu-item:text-muted group-data-disabled/menu-item:text-faint max-sm:hidden",
 				className,
 			)}
 			{...props}
@@ -146,7 +149,7 @@ function DropdownMenuSubTrigger({ className, children, ...props }: MenuPrimitive
 			{children}
 			<ChevronRight
 				{...uiIcon(14)}
-				className="ml-auto shrink-0 text-subtle group-data-highlighted/menu-item:text-muted group-data-popup-open/menu-item:text-muted"
+				className="ml-auto shrink-0 text-subtle group-data-highlighted/menu-item:text-muted group-data-popup-open/menu-item:text-muted group-data-disabled/menu-item:text-faint"
 			/>
 		</MenuPrimitive.SubmenuTrigger>
 	);

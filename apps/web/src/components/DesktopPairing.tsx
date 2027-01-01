@@ -181,7 +181,7 @@ export function DesktopPairing({
 					value={serverUrl}
 					disabled={pairing}
 					onChange={(event) => setServerUrl(event.target.value)}
-					className="mt-1.5 h-7 w-full rounded-sm border border-line-strong bg-page px-3 text-ui text-ink transition-colors duration-150 outline-none focus:border-blue-glyph disabled:opacity-60"
+					className="mt-1.5 h-7 w-full rounded-sm border border-line-strong bg-page px-3 text-ui text-ink transition-colors duration-150 outline-none focus:border-blue-glyph"
 				/>
 
 				{error && (

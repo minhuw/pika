@@ -69,7 +69,7 @@ export function ProposedMarks({
 			const mark = marked.get(node.dataset.el!);
 			if (!mark) continue;
 			node.dataset.docChange = mark.id;
-			if (mark.proposed === "deleted") node.style.opacity = "0.5";
+			if (mark.proposed === "deleted") node.style.opacity = "var(--opacity-outgoing)";
 			touched.push(node);
 		}
 		return () => {

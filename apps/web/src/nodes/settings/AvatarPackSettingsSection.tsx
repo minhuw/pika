@@ -113,7 +113,7 @@ function SheetDisc({
 	return (
 		<span
 			aria-hidden="true"
-			className={cn("block shrink-0 rounded-full bg-soft", dimmed && "opacity-50")}
+			className={cn("block shrink-0 rounded-full bg-soft", dimmed && "opacity-disabled")}
 			style={sheetCellStyle(sheetUrl, tileIndex, diameter)}
 		/>
 	);
@@ -123,7 +123,7 @@ function ImageDisc({ src, diameter, dimmed = false }: { src: string; diameter: n
 	return (
 		<span
 			aria-hidden="true"
-			className={cn("block shrink-0 overflow-hidden rounded-full bg-soft", dimmed && "opacity-50")}
+			className={cn("block shrink-0 overflow-hidden rounded-full bg-soft", dimmed && "opacity-disabled")}
 			style={{ width: diameter, height: diameter }}
 		>
 			<img src={src} alt="" className="size-full object-cover" draggable={false} />

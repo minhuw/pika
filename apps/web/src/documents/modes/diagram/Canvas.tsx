@@ -996,7 +996,7 @@ function Stage({ view, shell }: { view: DiagramView; shell: ModeProps["shell"] }
 						<SelectionFrame picked={picked} page={shown} theme={theme} px={px} readOnly={readOnly} editing={editing !== null} />
 					)}
 					{hovered && <Dots el={hovered} px={px} />}
-					<rect ref={marquee} visibility="hidden" className="fill-(--diagram-select)/10 stroke-(--diagram-select)" strokeWidth={px} />
+					<rect ref={marquee} visibility="hidden" className="fill-(--diagram-select-wash) stroke-(--diagram-select)" strokeWidth={px} />
 				</g>
 			</svg>
 			{writing && active && active.type !== "group" && !readOnly && (
@@ -1061,7 +1061,7 @@ function Target({ el, px, ports }: { el: NodeElement; px: number; ports: boolean
 				transform={placeOf(el)}
 				width={el.w}
 				height={el.h}
-				className="fill-(--diagram-select)/8 stroke-(--diagram-select)"
+				className="fill-(--diagram-select-target) stroke-(--diagram-select)"
 				strokeWidth={2 * px}
 			/>
 			{ports &&
@@ -1079,9 +1079,15 @@ function Dots({ el, px }: { el: NodeElement; px: number }) {
 		const [fx, fy, dx, dy] = SIDES[side];
 		const at = fromLocal({ x: fx * el.w + dx * DOT_PX * px, y: fy * el.h + dy * DOT_PX * px }, el);
 		return (
-			<g key={side} className="pointer-events-auto cursor-crosshair opacity-60 hover:opacity-100" data-connect={side}>
+			<g key={side} className="group/dot pointer-events-auto cursor-crosshair" data-connect={side}>
 				<circle cx={at.x} cy={at.y} r={9 * px} className="fill-transparent" />
-				<circle cx={at.x} cy={at.y} r={4.5 * px} className="fill-(--diagram-select) stroke-white" strokeWidth={1.25 * px} />
+				<circle
+					cx={at.x}
+					cy={at.y}
+					r={4.5 * px}
+					className="fill-(--diagram-select-rest) stroke-(--diagram-handle-rest) group-hover/dot:fill-(--diagram-select) group-hover/dot:stroke-white"
+					strokeWidth={1.25 * px}
+				/>
 			</g>
 		);
 	});
@@ -1116,7 +1122,7 @@ function SelectionFrame({
 				width={size * px}
 				height={size * px}
 				rx={(kind === "square" ? 2 : size / 2) * px}
-				className={`pointer-events-auto stroke-(--diagram-select) ${kind === "faint" ? "fill-white opacity-60 hover:opacity-100" : "fill-white"}`}
+				className={`pointer-events-auto stroke-(--diagram-select) ${kind === "faint" ? "fill-(--diagram-handle-rest) stroke-(--diagram-select-rest) hover:fill-white hover:stroke-(--diagram-select)" : "fill-white"}`}
 				strokeWidth={1.25 * px}
 				style={{ cursor }}
 			/>

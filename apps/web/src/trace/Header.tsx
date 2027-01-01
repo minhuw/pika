@@ -18,7 +18,7 @@ export type SessionViewMode = "trajectory" | "transcript" | "agents";
 function Chip({ icon, children, title, className }: { icon: IconName; children: ReactNode; title?: string; className?: string }) {
 	return (
 		<span className={cn("inline-flex h-6 min-w-0 items-center gap-1.5 rounded-sm px-1.5 text-meta text-muted", className)} title={title}>
-			<Icon name={icon} size={14} className="shrink-0 opacity-80" />
+			<Icon name={icon} size={14} className="shrink-0 text-subtle" />
 			{children}
 		</span>
 	);
@@ -32,8 +32,8 @@ function CopyPath({ path }: { path: string }) {
 			title={path}
 			data-cwd=""
 		>
-			<Icon name="terminal" size={14} className="shrink-0 opacity-80" />
-			<span className="mono truncate text-meta text-ink/80">{middleTruncate(path, 44)}</span>
+			<Icon name="terminal" size={14} className="shrink-0 text-subtle" />
+			<span className="mono truncate text-meta text-ink">{middleTruncate(path, 44)}</span>
 			<IconButton
 				label="Copy the working directory"
 				size="icon-xs"
@@ -89,10 +89,10 @@ function RepositoryLink({ url }: { url?: string }) {
 			<Icon
 				name={repository.github ? "github" : "external"}
 				size={14}
-				className="shrink-0 opacity-80"
+				className="shrink-0 text-subtle"
 				data-icon={repository.github ? "github" : "external"}
 			/>
-			<span className="truncate text-ink/80">{repository.label}</span>
+			<span className="truncate text-ink">{repository.label}</span>
 		</a>
 	);
 }
@@ -108,7 +108,7 @@ export function Breadcrumb({ session }: { session?: SessionDetail }) {
 					<span className="text-subtle">/</span>
 					<Link
 						to={`/?project=${encodeURIComponent(session.project)}`}
-						className="rounded-sm px-1 font-medium text-ink/85 hover:bg-hover hover:text-ink"
+						className="rounded-sm px-1 font-medium text-ink hover:bg-hover hover:text-ink"
 					>
 						{session.project}
 					</Link>
@@ -143,7 +143,7 @@ export function SessionChips({ session }: { session: SessionDetail }) {
 			{session.models.map((model) => (
 				<span
 					key={model}
-					className="mono mx-0.5 inline-flex h-5 items-center gap-1 rounded-sm bg-soft px-1.5 text-meta text-ink/85"
+					className="mono mx-0.5 inline-flex h-5 items-center gap-1 rounded-sm bg-soft px-1.5 text-meta text-muted"
 					title="Model"
 				>
 					{model}

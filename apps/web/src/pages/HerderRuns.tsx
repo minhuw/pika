@@ -49,7 +49,7 @@ function RunRow({ run }: { run: RunSummary }) {
 					<span className="mono shrink-0 text-meta text-muted">{run.runId}</span>
 				</span>
 				<span className="flex min-w-0 items-center gap-x-3 text-meta text-muted">
-					<span className="min-w-0 truncate text-ink/80">{run.repo || "—"}</span>
+					<span className="min-w-0 truncate text-ink">{run.repo || "—"}</span>
 					<span className="min-w-0 truncate">{deviceLabel(run)}</span>
 				</span>
 			</span>

@@ -186,7 +186,7 @@ export function MessageDialog({ session, onClose }: { session: OnlineSession; on
 					{tooLong && <div className="mt-2 text-ui text-red">The message is too long: the limit is 32 KiB.</div>}
 					{result && (
 						<div
-							className={cn("mt-3 transition-opacity", busy && "opacity-50")}
+							className={cn("mt-3 transition-opacity", busy && "opacity-outgoing")}
 							role={result.status === "rejected" ? undefined : "status"}
 							aria-busy={busy || undefined}
 							data-send-result={result.status}

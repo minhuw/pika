@@ -56,6 +56,7 @@ Run from the repository root with Node `>=22.19.0`, `pnpm` `>=10`, and stable Ru
 - Canonical domain & ownership: [`docs/specs/DOMAIN.md`](docs/specs/DOMAIN.md) is the single source of truth for Pika's core nouns, cardinalities, forbidden aliases, and authoritative writers (with [`docs/specs/DOCUMENTS.md`](docs/specs/DOCUMENTS.md) for `Document` backings). Any PR that adds or renames a core noun, changes a fact's authoritative writer, or adds a cross-worker binding MUST update `docs/specs/DOMAIN.md` in the same commit.
 - Web UI: `docs/specs/DESIGN_SYSTEM.md` says how it looks and behaves.
   - Use only the closed scales: text `12 / 13 / 16 / 20 / 24px` on line heights `20 / 22 / 26 / 28 / 32px` and weights `400 / 500 / 600`, without letter spacing; icons `14 / 16px` (`uiIcon`), radii `4 / 6 / 12px`, controls `24 / 28px`, bars `44px`.
+  - Opacity is only `opacity-0` / `opacity-100`, `opacity-disabled`, and `opacity-outgoing`; quieter text and icons use `muted` / `subtle`, never opacity or a `text-*` alpha.
   - Amber waits for the owner or needs attention; blue is running, a link to a file or a place in the app, a search hit, focus, or selection; green is added or done; red is removed or failed.
   - The one sidebar holds the places of the app and the words that lead through a document, never its pictures or tools.
   - Comments and changes of agents share one column of cards, never a panel.

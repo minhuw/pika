@@ -1282,7 +1282,7 @@ function ChangeRowButton({
 			type="button"
 			variant="row"
 			className={cn(
-				"flex items-center gap-2 py-[3px] pr-2 pl-3 text-ui hover:bg-hover disabled:cursor-default disabled:opacity-60",
+				"flex items-center gap-2 py-[3px] pr-2 pl-3 text-ui hover:bg-hover disabled:cursor-default",
 				editorKey === activeKey && "bg-hover font-medium",
 			)}
 			{...tip(

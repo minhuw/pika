@@ -832,7 +832,7 @@ export function SearchPanel({ nodeView, files, editors, root, onOpenMatch, onAdd
 							size="icon-xs"
 							label="Dismiss notice"
 							onClick={() => setNotice(null)}
-							className="size-5 opacity-75 hover:opacity-100"
+							className="size-5 text-subtle"
 						>
 							<X {...uiIcon(14)} />
 						</IconButton>

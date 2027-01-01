@@ -34,7 +34,7 @@ export function Column({ board, list, left, describedBy }: { board: BoardControl
 
 	if (!group) return null;
 	const isTarget = over !== undefined && !refused && (sorted || collapsed);
-	const frame = cn("absolute inset-y-4 flex flex-col rounded-md bg-soft", isTarget && "outline-2 outline-accent", refused && "opacity-50");
+	const frame = cn("absolute inset-y-4 flex flex-col rounded-md bg-soft", isTarget && "outline-2 outline-accent", refused && "opacity-outgoing");
 	const movable = board.canMoveColumn(list);
 	const onHeadKey = (event: KeyboardEvent) => {
 		if (!movable || !event.altKey || (event.key !== "ArrowLeft" && event.key !== "ArrowRight")) return;

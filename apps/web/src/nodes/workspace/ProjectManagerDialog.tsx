@@ -484,7 +484,7 @@ export function ProjectManagerDialog({
 																	title={`Unlink ${repoLabel}`}
 																	onClick={() => handleUnlink(project.id, link.repoKey)}
 																	data-project-unlink-repo={link.repoKey}
-																	className="inline-flex items-center text-muted hover:text-red disabled:opacity-45"
+																	className="inline-flex items-center text-muted hover:text-red"
 																>
 																	<Icon name="close" {...uiIcon(14)} />
 																</Pressable>

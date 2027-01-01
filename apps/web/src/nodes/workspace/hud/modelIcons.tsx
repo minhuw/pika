@@ -1,5 +1,6 @@
 import { Box, Check, Gauge, Hourglass, Receipt, TrendingUp, Wrench, Zap } from "lucide-react";
 import { UI_ICON_STROKE } from "../../../components/icons";
+import { withAlpha } from "../../../lib/color";
 import { cn } from "../../../components/ui";
 import type { ServiceTier } from "./types";
 
@@ -157,8 +158,7 @@ export function EffortBars({ bars, muted = false, className }: { bars: number; m
 						className="w-[2px]"
 						style={{
 							height: `${height}px`,
-							background: lit ? "var(--color-hud-think)" : "var(--color-line-strong)",
-							opacity: lit ? 1 : 0.45,
+							background: withAlpha(lit ? "var(--color-hud-think)" : "var(--color-line-strong)", lit ? 100 : 45),
 						}}
 					/>
 				);
@@ -199,9 +199,9 @@ export const GreenCheckIcon = ({ size = 11, className }: { size?: number; classN
 export function WaterfallIcon({ size = 11, className }: { size?: number; className?: string }) {
 	return (
 		<svg width={size} height={size} viewBox="0 0 14 14" fill="currentColor" aria-hidden="true" className={cn("shrink-0", className)}>
-			<rect x="1.5" y="2" width="4.5" height="2" rx="0.6" opacity="0.9" />
-			<rect x="4" y="6" width="6.5" height="2" rx="0.6" opacity="0.75" />
-			<rect x="7.5" y="10" width="5" height="2" rx="0.6" opacity="0.6" />
+			<rect x="1.5" y="2" width="4.5" height="2" rx="0.6" fill={withAlpha("currentColor", 90)} />
+			<rect x="4" y="6" width="6.5" height="2" rx="0.6" fill={withAlpha("currentColor", 75)} />
+			<rect x="7.5" y="10" width="5" height="2" rx="0.6" fill={withAlpha("currentColor", 60)} />
 		</svg>
 	);
 }
@@ -246,7 +246,7 @@ export function CompactCompressIcon({ size = 12, className }: { size?: number; c
 				d="M5.25 2.5 8 5.25 10.75 2.5"
 				className="transition-transform duration-150 ease-out group-hover/compact:translate-y-[1.25px]"
 			/>
-			<line x1="2.75" y1="8" x2="13.25" y2="8" strokeDasharray="1.6 1.8" className="opacity-75" />
+			<line x1="2.75" y1="8" x2="13.25" y2="8" strokeDasharray="1.6 1.8" className="text-subtle" />
 			<path
 				d="M5.25 13.5 8 10.75 10.75 13.5"
 				className="transition-transform duration-150 ease-out group-hover/compact:-translate-y-[1.25px]"

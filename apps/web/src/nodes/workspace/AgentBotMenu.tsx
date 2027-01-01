@@ -402,12 +402,12 @@ export function AgentOwnerMenu({ actor, explicit = false, className, assignment 
 						)}
 					>
 						{actor.kind === "human" ? (
-							<User {...uiIcon(14)} className="shrink-0 opacity-80" />
+							<User {...uiIcon(14)} className="shrink-0 text-subtle" />
 						) : (
-							<Bot {...uiIcon(14)} className="shrink-0 opacity-80" />
+							<Bot {...uiIcon(14)} className="shrink-0 text-subtle" />
 						)}
 						<span className="max-w-[140px] truncate">{actor.kind === "human" ? "You" : actor.label}</span>
-						<ChevronDown {...uiIcon(14)} className="shrink-0 opacity-60" aria-hidden="true" />
+						<ChevronDown {...uiIcon(14)} className="shrink-0 text-subtle" aria-hidden="true" />
 					</Pressable>
 				}
 			/>

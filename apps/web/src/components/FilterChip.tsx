@@ -60,7 +60,7 @@ export function FilterChip({
 						strokeWidth={UI_ICON_STROKE}
 						absoluteStrokeWidth
 						aria-hidden="true"
-						className={cn("shrink-0 opacity-70 transition-transform duration-150", open && "rotate-180")}
+						className={cn("shrink-0 text-subtle transition-transform duration-150", open && "rotate-180")}
 					/>
 				</DropdownMenuTrigger>
 				<DropdownMenuContent

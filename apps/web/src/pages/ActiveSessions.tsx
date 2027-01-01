@@ -123,7 +123,7 @@ function SessionRow({
 					{named && <span className="mono shrink-0 text-meta text-muted">{session.id.slice(0, 8)}</span>}
 				</div>
 				<div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-0.5 text-meta text-muted">
-					<span className="flex min-w-0 items-center gap-1 text-ink/80" data-project="">
+					<span className="flex min-w-0 items-center gap-1 text-ink" data-project="">
 						<span className="truncate">{session.project || "—"}</span>
 					</span>
 					<span className="mono min-w-0 truncate !text-meta" title={session.cwd} data-cwd="">

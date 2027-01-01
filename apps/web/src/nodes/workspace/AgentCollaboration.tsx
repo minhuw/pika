@@ -44,7 +44,7 @@ export function ActorBadge({ actor, explicit = false, className }: { actor: Agen
 					className,
 				)}
 			>
-				<User {...uiIcon(14)} className="shrink-0 opacity-80" />
+				<User {...uiIcon(14)} className="shrink-0 text-subtle" />
 				<span>You</span>
 			</span>
 		);
@@ -61,7 +61,7 @@ export function ActorBadge({ actor, explicit = false, className }: { actor: Agen
 			{...(actor.execFloor ? { "data-exec-floor": actor.execFloor } : {})}
 			className={cn("inline-flex h-6 items-center gap-1 rounded-xs bg-soft px-1.5 text-meta font-medium text-muted select-none", className)}
 		>
-			<Bot {...uiIcon(14)} className="shrink-0 opacity-80" />
+			<Bot {...uiIcon(14)} className="shrink-0 text-subtle" />
 			<span className="truncate">{actor.label}</span>
 		</span>
 	);

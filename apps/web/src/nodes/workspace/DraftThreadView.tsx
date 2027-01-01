@@ -164,7 +164,7 @@ function PopoverRowCheck({ active }: { active: boolean }) {
 const POPOVER_ROW_CLS = "h-7 w-full gap-1.5 rounded-sm px-2 text-ui text-ink duration-[120ms] select-none hover:bg-menu-hi";
 
 const CHIP_BTN_CLS =
-	"inline-flex h-6 min-w-0 max-w-full items-center gap-1.5 rounded-sm px-1.5 text-meta text-muted transition-colors duration-[120ms] outline-none select-none hover:bg-soft hover:text-ink data-popup-open:bg-soft data-popup-open:text-ink focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-blue-glyph disabled:opacity-45";
+	"inline-flex h-6 min-w-0 max-w-full items-center gap-1.5 rounded-sm px-1.5 text-meta text-muted transition-colors duration-[120ms] outline-none select-none hover:bg-soft hover:text-ink data-popup-open:bg-soft data-popup-open:text-ink focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-blue-glyph disabled:opacity-disabled";
 
 const CHIP_STATIC_CLS = "inline-flex h-6 min-w-0 max-w-full items-center gap-1.5 px-1.5 text-meta text-muted";
 
@@ -777,9 +777,9 @@ export function DraftTargetRail({
 							data-draft-node={nodeName}
 							className={CHIP_BTN_CLS}
 						>
-							<Icon name="device" {...uiIcon(14)} className="shrink-0 opacity-80" />
+							<Icon name="device" {...uiIcon(14)} className="shrink-0 text-subtle" />
 							<span className="min-w-0 max-w-[180px] truncate">{nodeName}</span>
-							<ChevronDown {...uiIcon(14)} className="shrink-0 opacity-65" />
+							<ChevronDown {...uiIcon(14)} className="shrink-0 text-subtle" />
 						</PopoverTrigger>
 						<PopoverContent
 							side="top"
@@ -824,7 +824,7 @@ export function DraftTargetRail({
 					</Popover>
 				) : (
 					<span className={CHIP_STATIC_CLS} data-draft-machine-chip="" data-draft-node={nodeName}>
-						<Icon name="device" {...uiIcon(14)} className="shrink-0 opacity-80" />
+						<Icon name="device" {...uiIcon(14)} className="shrink-0 text-subtle" />
 						<span className="min-w-0 max-w-[180px] truncate">{nodeName}</span>
 					</span>
 				)}
@@ -838,9 +838,9 @@ export function DraftTargetRail({
 						data-draft-worktree-picker=""
 						className={CHIP_BTN_CLS}
 					>
-						<Icon name={folderTriggerIcon} {...uiIcon(14)} className="shrink-0 opacity-80" />
+						<Icon name={folderTriggerIcon} {...uiIcon(14)} className="shrink-0 text-subtle" />
 						<span className="min-w-0 max-w-[240px] truncate">{folderTriggerText}</span>
-						<ChevronDown {...uiIcon(14)} className="shrink-0 opacity-65" />
+						<ChevronDown {...uiIcon(14)} className="shrink-0 text-subtle" />
 					</PopoverTrigger>
 
 					<PopoverContent
@@ -857,7 +857,7 @@ export function DraftTargetRail({
 							<span className="text-meta font-medium text-subtle">Folder</span>
 							{c.isCustomMode && (
 								<span className="inline-flex min-w-0 items-center gap-1 text-meta text-muted">
-									<Icon name="path" {...uiIcon(14)} className="shrink-0 opacity-75" />
+									<Icon name="path" {...uiIcon(14)} className="shrink-0 text-subtle" />
 									<span className="min-w-0 truncate">{homePath(c.customPath.trim() || home || "/", home)}</span>
 								</span>
 							)}
@@ -868,7 +868,7 @@ export function DraftTargetRail({
 								<div key={group.checkout.id} className="space-y-0.5">
 									{showGroupHeaders && (
 										<div className="flex items-center gap-1.5 px-2 pt-1.5 pb-0.5 text-meta font-medium text-subtle">
-											<Icon name={group.checkout.kind === "git" ? "branch" : "folder"} {...uiIcon(14)} className="shrink-0 opacity-75" />
+											<Icon name={group.checkout.kind === "git" ? "branch" : "folder"} {...uiIcon(14)} className="shrink-0 text-subtle" />
 											<span className="min-w-0 truncate">{group.name}</span>
 										</div>
 									)}
@@ -1102,11 +1102,11 @@ export function DraftTargetRail({
 							data-draft-workspace-trigger=""
 							className={CHIP_BTN_CLS}
 						>
-							<Icon name={selectedWorkspace ? "message" : "plus"} {...uiIcon(14)} className="shrink-0 opacity-80" />
+							<Icon name={selectedWorkspace ? "message" : "plus"} {...uiIcon(14)} className="shrink-0 text-subtle" />
 							<span className="min-w-0 max-w-[160px] truncate">
 								{selectedWorkspace ? formatRoomLabel(selectedWorkspace.roomName) : "Room"}
 							</span>
-							<ChevronDown {...uiIcon(14)} className="shrink-0 opacity-65" />
+							<ChevronDown {...uiIcon(14)} className="shrink-0 text-subtle" />
 						</PopoverTrigger>
 						<PopoverContent
 							side="top"

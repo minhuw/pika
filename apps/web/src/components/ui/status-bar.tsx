@@ -8,7 +8,7 @@ import { cn } from "./utils";
 
 /** One interactive item of a status line. */
 export const STATUS_BAR_ITEM =
-	"inline-flex h-5 shrink-0 items-center gap-1 rounded-xs px-1.5 text-meta text-muted transition-colors outline-none hover:bg-hover hover:text-ink focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-blue-glyph disabled:hover:bg-transparent disabled:hover:text-muted";
+	"inline-flex h-5 shrink-0 items-center gap-1 rounded-xs px-1.5 text-meta text-muted transition-colors outline-none hover:bg-hover hover:text-ink focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-blue-glyph disabled:hover:bg-transparent";
 
 /** One static item of a status line. */
 export const STATUS_BAR_STATIC = "inline-flex h-5 shrink-0 items-center gap-1 px-1.5 text-meta text-muted";

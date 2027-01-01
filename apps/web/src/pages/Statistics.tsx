@@ -555,15 +555,22 @@ function UsageChart({
 					{layers.map((s, k) => (
 						<li
 							key={s.id}
-							className={cn(
-								"flex min-w-0 items-center gap-1.5 transition-opacity duration-150",
-								activeParts && !activeParts[k] && "opacity-45",
-							)}
+							className="flex min-w-0 items-center gap-1.5"
 							data-legend={s.label}
 						>
 							<span className={SWATCH} style={{ background: s.fill }} aria-hidden="true" />
-							{s.model ? <ModelName model={s.model} keepName className="mono" /> : <span className="text-muted">{s.label}</span>}
-							<span className="tnum text-muted">{activeParts ? valueText(activeParts[k]) : "—"}</span>
+							{s.model ? (
+								<ModelName
+									model={s.model}
+									keepName
+									className={cn("mono", activeParts && !activeParts[k] && "text-subtle")}
+								/>
+							) : (
+								<span className={cn(activeParts && !activeParts[k] ? "text-subtle" : "text-muted")}>{s.label}</span>
+							)}
+							<span className={cn("tnum", activeParts && !activeParts[k] ? "text-subtle" : "text-muted")}>
+								{activeParts ? valueText(activeParts[k]) : "—"}
+							</span>
 						</li>
 					))}
 				</ul>
@@ -847,7 +854,7 @@ export function StatisticsPage() {
 					</div>
 				) : (
 					<div
-						className={cn("transition-opacity duration-150", statistics.isPlaceholderData && "opacity-55")}
+						className={cn("transition-opacity duration-150", statistics.isPlaceholderData && "opacity-outgoing")}
 						aria-busy={statistics.isPlaceholderData || undefined}
 					>
 						<StatisticsData

@@ -133,7 +133,7 @@ export function WorkspaceTooltips({ root }: { root: HTMLElement | null }) {
 				<span className="min-w-0">
 					{name}
 					{facts.map((fact) => (
-						<span key={fact} className="block text-meta opacity-80">
+						<span key={fact} className="block text-meta">
 							{fact}
 						</span>
 					))}

@@ -261,8 +261,8 @@ export function Keycap({
 				tone === "plain"
 					? "h-4 min-w-[12px] text-current"
 					: cn("rounded-xs", size === "xs" ? (wide ? "h-4 px-1" : "h-4 min-w-4 px-[3px]") : wide ? "h-5 px-1.5" : "h-5 min-w-[18px] px-1"),
-				tone === "solid" && "bg-page/15 text-page/85",
-				tone === "inverted" && "bg-tip-ink/15 text-tip-ink/90",
+				tone === "solid" && "bg-page/15 text-page",
+				tone === "inverted" && "bg-tip-ink/15 text-tip-ink",
 				tone === "ghost" && "border border-line/80 bg-page/75 text-muted",
 				tone === "subtle" &&
 					(active

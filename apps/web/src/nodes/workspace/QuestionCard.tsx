@@ -162,7 +162,7 @@ export function QuestionCard({
 									}}
 									onChange={(e) => changeOtherText(e.target.value)}
 									data-ask-user-other-input={question.id}
-									className="h-auto border-0 bg-transparent px-0 py-0 shadow-none focus:border-transparent focus:shadow-none"
+									className="h-auto border-0 bg-transparent px-0 py-0 shadow-none focus:border-transparent focus:shadow-none disabled:bg-transparent"
 								/>
 							</div>
 							{otherEnd && (

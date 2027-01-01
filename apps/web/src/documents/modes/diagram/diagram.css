@@ -1,8 +1,13 @@
 /* Marks that lie on the figure. Its colours do not follow the accent of the app, which is grey and would look like a shape. */
 [data-diagram-canvas] {
 	--diagram-select: #2f7bf6;
+	--diagram-select-wash: rgb(47 123 246 / 0.1);
+	--diagram-select-target: rgb(47 123 246 / 0.08);
+	--diagram-select-rest: rgb(47 123 246 / 0.6);
+	--diagram-handle-rest: rgb(255 255 255 / 0.6);
 	--diagram-guide: #e5484d;
 	--slide-select: var(--diagram-select);
+	--slide-select-soft: rgb(47 123 246 / 0.25);
 	touch-action: none;
 }
 [data-diagram-canvas][data-mode="line"] {

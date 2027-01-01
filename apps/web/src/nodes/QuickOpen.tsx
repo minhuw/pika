@@ -409,7 +409,7 @@ export function QuickOpen({
 		const isDefaultHighlight = highlightedIndex < 0 && index === 0;
 		const itemClassName = cn(
 			"min-h-0 h-7 cursor-pointer rounded-sm px-2.5 py-0 text-ui transition-colors duration-[100ms] data-highlighted:bg-hover data-highlighted:text-ink",
-			isDefaultHighlight ? "bg-hover text-ink" : "text-ink/90 hover:bg-hover/60",
+			isDefaultHighlight ? "bg-hover text-ink" : "text-ink hover:bg-hover/60",
 		);
 
 		if (row.kind === "thread") {

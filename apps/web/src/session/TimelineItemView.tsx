@@ -63,7 +63,7 @@ export function ToolView({
 			resultEntry={resultEntry}
 			open={open}
 			onOpenChange={setOpen}
-			summaryClassName="text-meta text-ink/75"
+			summaryClassName="text-meta text-muted"
 			durationMs={duration}
 			durationClassName="text-meta text-muted"
 			leading={
@@ -108,7 +108,7 @@ function ModelCall({ item }: { item: Extract<TimelineItem, { kind: "model-call" 
 	return (
 		<div className="flex h-7 items-center gap-2 text-meta text-muted" data-model-call="">
 			<KindBadge variant="dot" family="llm" label="LLM" error={error} />
-			<span className="min-w-0 truncate text-ink/80">{model}</span>
+			<span className="min-w-0 truncate text-ink">{model}</span>
 			{message.thinkingLevel && message.thinkingLevel !== "off" && <span className="shrink-0">thinking {message.thinkingLevel}</span>}
 			<span className="ml-auto flex shrink-0 items-center gap-2.5">
 				{usage && (
@@ -141,7 +141,7 @@ function RawEntry({ item }: { item: Extract<TimelineItem, { kind: "raw" }> }) {
 			className="text-ui"
 			label={
 				<span className="text-muted">
-					{item.label} <span className="opacity-70">#{item.seq}</span>
+					{item.label} <span className="text-subtle">#{item.seq}</span>
 				</span>
 			}
 		>
@@ -289,7 +289,7 @@ export function TimelineItemView({ item, highlighted = false }: { item: Timeline
 			);
 		case "custom-message":
 			return (
-				<div className={cn("max-w-[760px] border-l border-line py-0.5 pl-3", item.hidden && "opacity-80")}>
+				<div className={cn("max-w-[760px] border-l border-line py-0.5 pl-3", item.hidden && "text-muted [&_.prose-pika]:text-muted")}>
 					<div className="mb-1 text-meta text-muted">
 						Extension message · <span className="mono">{item.customType}</span>
 					</div>

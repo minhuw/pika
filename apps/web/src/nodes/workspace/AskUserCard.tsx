@@ -478,7 +478,7 @@ export function AskUserCard({ agentId, requestId, title, payload, busy = false, 
 					>
 						<span>{payload.submitLabel?.trim() || "Submit"}</span>
 						{isMultiQuestion && !canSubmit && requiredQuestions.length > 0 ? (
-							<span className="font-mono text-meta opacity-75 tnum">
+							<span className="font-mono text-meta tnum">
 								({requiredAnsweredCount}/{requiredQuestions.length})
 							</span>
 						) : (

@@ -18,21 +18,20 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "./tooltip";
 import { cn } from "./utils";
 
 const SOLID_PRIMARY =
-	"bg-accent text-on-accent not-disabled:hover:opacity-90 disabled:bg-soft disabled:text-faint disabled:opacity-100 data-disabled:bg-soft data-disabled:text-faint data-disabled:opacity-100";
+	"bg-accent text-on-accent not-disabled:hover:bg-accent-hover disabled:bg-soft data-disabled:bg-soft";
 
 const buttonVariants = cva(
-	"inline-flex shrink-0 items-center justify-center gap-1.5 rounded-sm font-medium whitespace-nowrap transition-colors duration-(--dur-fast) outline-none select-none focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-blue-glyph disabled:cursor-default disabled:opacity-50 data-disabled:cursor-default data-disabled:opacity-50",
+	"inline-flex shrink-0 items-center justify-center gap-1.5 rounded-sm font-medium whitespace-nowrap transition-colors duration-(--dur-fast) outline-none select-none focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-blue-glyph disabled:cursor-default disabled:text-faint disabled:[&_*]:text-faint data-disabled:cursor-default data-disabled:text-faint data-disabled:[&_*]:text-faint",
 	{
 		variants: {
 			variant: {
 				default: SOLID_PRIMARY,
 				primary: SOLID_PRIMARY,
-				secondary:
-					"bg-soft text-ink not-disabled:hover:bg-soft-hover disabled:text-faint disabled:opacity-70 data-disabled:text-faint data-disabled:opacity-70",
+				secondary: "bg-soft text-ink not-disabled:hover:bg-soft-hover",
 				outline: "border border-line-strong bg-raised text-ink not-disabled:hover:bg-soft",
 				ghost: "text-muted not-disabled:hover:bg-hover not-disabled:hover:text-ink",
 				destructive:
-					"bg-red-glyph text-on-red not-disabled:hover:opacity-90 disabled:bg-soft disabled:text-faint disabled:opacity-100 data-disabled:bg-soft data-disabled:text-faint data-disabled:opacity-100",
+					"bg-red-glyph text-on-red not-disabled:hover:bg-red disabled:bg-soft data-disabled:bg-soft",
 			},
 			size: {
 				xs: "h-6 px-2 text-meta",

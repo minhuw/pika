@@ -16,7 +16,7 @@ const ComboboxCollection = ComboboxPrimitive.Collection;
 const useComboboxFilter = ComboboxPrimitive.useFilter;
 
 const COMBOBOX_INPUT =
-	"h-7 w-full min-w-0 rounded-sm border border-line-strong bg-raised px-2.5 font-sans font-normal text-ui text-ink outline-none placeholder:text-subtle focus:border-blue-glyph focus:shadow-[0_0_0_2px_var(--color-blue-soft)] disabled:cursor-default disabled:opacity-45 data-disabled:cursor-default data-disabled:opacity-45 aria-invalid:border-red-glyph";
+	"h-7 w-full min-w-0 rounded-sm border border-line-strong bg-raised px-2.5 font-sans font-normal text-ui text-ink outline-none placeholder:text-subtle focus:border-blue-glyph focus:shadow-[0_0_0_2px_var(--color-blue-soft)] disabled:cursor-default disabled:bg-soft disabled:text-faint disabled:placeholder:text-faint data-disabled:cursor-default data-disabled:bg-soft data-disabled:text-faint data-disabled:placeholder:text-faint aria-invalid:border-red-glyph";
 
 function ComboboxInput({ className, ...props }: ComboboxPrimitive.Input.Props) {
 	return (
@@ -30,7 +30,7 @@ function ComboboxInput({ className, ...props }: ComboboxPrimitive.Input.Props) {
 
 function ComboboxTrigger({ className, ...props }: ComboboxPrimitive.Trigger.Props) {
 	const base =
-		"inline-flex shrink-0 cursor-default items-center justify-center text-muted outline-none transition-colors hover:text-ink disabled:pointer-events-none disabled:opacity-45 data-disabled:pointer-events-none data-disabled:opacity-45";
+		"inline-flex shrink-0 cursor-default items-center justify-center text-muted outline-none transition-colors hover:text-ink disabled:pointer-events-none disabled:text-faint data-disabled:pointer-events-none data-disabled:text-faint";
 	return (
 		<ComboboxPrimitive.Trigger
 			data-slot="combobox-trigger"
@@ -93,7 +93,7 @@ function ComboboxList({ className, ...props }: ComboboxPrimitive.List.Props) {
 }
 
 const COMBOBOX_ITEM =
-	"group/combobox-item relative flex min-h-7 w-full cursor-default items-center gap-2 rounded-sm px-2 py-1 text-left text-ui text-ink transition-colors duration-(--dur-hover) ease-(--ease-standard) outline-none select-none motion-reduce:transition-none data-highlighted:bg-menu-hi data-disabled:pointer-events-none data-disabled:text-ink/40";
+	"group/combobox-item relative flex min-h-7 w-full cursor-default items-center gap-2 rounded-sm px-2 py-1 text-left text-ui text-ink transition-colors duration-(--dur-hover) ease-(--ease-standard) outline-none select-none motion-reduce:transition-none data-highlighted:bg-menu-hi data-disabled:pointer-events-none data-disabled:text-faint data-disabled:[&_*]:text-faint";
 
 function ComboboxItem({ className, ...props }: ComboboxPrimitive.Item.Props) {
 	return (

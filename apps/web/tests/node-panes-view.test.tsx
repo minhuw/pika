@@ -316,11 +316,11 @@ describe("moving a pane", () => {
 		const { slots } = setupMove(true);
 		downGrip("a", 4, 10, 10);
 		fireEvent.pointerMove(window, { pointerId: 4, clientX: 13, clientY: 12 });
-		expect(pane("a").className).not.toContain("opacity-50");
+		expect(pane("a").className).not.toContain("opacity-outgoing");
 		move(4, 980, 450);
 		const m = dropMarker()!;
 		expect([
-			pane("a").className.includes("opacity-50"),
+			pane("a").className.includes("opacity-outgoing"),
 			m.dataset.paneDrop,
 			m.style.left,
 			m.style.top,

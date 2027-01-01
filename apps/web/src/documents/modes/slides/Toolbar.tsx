@@ -244,7 +244,7 @@ function Design({ view }: { view: SlidesView }) {
 											width={ph.w}
 											height={ph.h}
 											rx={16}
-											className={ph.id === "title" ? "fill-muted/60" : "fill-muted/25"}
+											className={ph.id === "title" ? "fill-faint" : "fill-line-strong"}
 										/>
 									))}
 								</svg>

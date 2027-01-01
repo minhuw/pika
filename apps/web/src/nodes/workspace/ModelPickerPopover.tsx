@@ -244,7 +244,7 @@ function curateProviderRows(allSorted: FlatModelRow[], activeEquippedKey: string
 }
 
 function ChevronGlyph({ className }: { className?: string }) {
-	return <ChevronDown {...uiIcon(14)} className={cn("shrink-0 opacity-65", className)} />;
+	return <ChevronDown {...uiIcon(14)} className={cn("shrink-0 text-subtle", className)} />;
 }
 
 function SideChevronGlyph({ open }: { open: boolean }) {
@@ -915,7 +915,6 @@ export function ModelPickerPopover({
 					"group/row flex w-full cursor-default items-center gap-2 rounded-sm px-2.5 text-left text-ink transition-colors duration-[100ms] select-none hover:bg-hover data-highlighted:bg-hover",
 					hasSubMeta ? "min-h-11 py-1.5" : "min-h-0 h-7 py-0",
 					isSelected ? "bg-soft font-medium data-highlighted:bg-soft" : isPreview && "bg-hover",
-					!row.configured && "opacity-60",
 				)}
 			>
 				<span className="shrink-0">
@@ -923,7 +922,7 @@ export function ModelPickerPopover({
 				</span>
 				<span className="min-w-0 flex-1">
 					<span className="flex items-center gap-1.5">
-						<span className={cn("hud-model-title truncate text-ui text-ink", isSelected || isPreview ? "font-medium" : "font-normal")}>
+						<span className={cn("hud-model-title truncate text-ui", row.configured ? "text-ink" : "text-muted", isSelected || isPreview ? "font-medium" : "font-normal")}>
 							{cleaned.title}
 						</span>
 						{!hasSubMeta && rowMetrics && <TierBadge tier={rowMetrics.tier} />}
@@ -1178,7 +1177,7 @@ export function ModelPickerPopover({
 													closePopover(false);
 													onConnectProvider("magpie");
 												}}
-												className="inline-flex h-7 items-center rounded-sm bg-ink px-2.5 text-ui font-medium text-page transition-opacity hover:opacity-90"
+												className="inline-flex h-7 items-center rounded-sm bg-ink px-2.5 text-ui font-medium text-page transition-colors hover:bg-ink-strong"
 											>
 												Configure Model Providers →
 											</Button>
@@ -1404,7 +1403,7 @@ export function ModelPickerPopover({
 										{headerClean.title}
 									</h3>
 									{headerCompany && (
-										<span className="inline-flex shrink-0 items-center gap-1 text-meta leading-none text-subtle" data-mc-company="">
+										<span className="inline-flex shrink-0 items-center gap-1 text-meta leading-none text-muted" data-mc-company="">
 											<span>by</span>
 											<span className="inline-flex items-center gap-1 font-medium text-muted">
 												<CompanyLogo company={headerCompany} size={14} />
@@ -1413,7 +1412,7 @@ export function ModelPickerPopover({
 										</span>
 									)}
 								</div>
-								<div className="flex items-center gap-x-2 text-meta whitespace-nowrap text-subtle" data-mc-meta="">
+								<div className="flex items-center gap-x-2 text-meta whitespace-nowrap text-muted" data-mc-meta="">
 									{previewCatalog.released && <span>Released {previewCatalog.released}</span>}
 									{headerClean.contextTag && <span>{headerClean.contextTag} context</span>}
 									{headerViaGateway && <span>via {headerViaGateway}</span>}
@@ -1433,10 +1432,10 @@ export function ModelPickerPopover({
 											)}
 										>
 											<span>{previewQuota.badgeText} quota</span>
-											{previewQuota.resetsLabel && <span className="opacity-80">({previewQuota.resetsLabel})</span>}
+											{previewQuota.resetsLabel && <span className="text-muted">({previewQuota.resetsLabel})</span>}
 										</span>
 									)}
-									{showHeaderModelId && <span className="truncate font-mono text-meta opacity-80">{headerModelId}</span>}
+									{showHeaderModelId && <span className="truncate font-mono text-meta text-muted">{headerModelId}</span>}
 								</div>
 							</div>
 						</Pressable>

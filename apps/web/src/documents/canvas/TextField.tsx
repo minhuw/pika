@@ -334,7 +334,7 @@ export function TextField({
 									y={rect.y}
 									width={rect.w}
 									height={rect.h}
-									className="fill-(--slide-select) opacity-25"
+									className="fill-(--slide-select-soft)"
 									data-slide-text-selection=""
 								/>
 							))}

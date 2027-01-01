@@ -150,11 +150,7 @@ function LinkRow({
 				variant="row"
 				disabled={!onClick}
 				onClick={(event) => onClick?.(event.currentTarget.getBoundingClientRect())}
-				className={cn(
-					"items-start gap-2 rounded-sm px-2 py-1.5 not-disabled:hover:bg-hover focus-visible:-outline-offset-2",
-					// Pale words would hide the reason.
-					reason && "disabled:opacity-100 data-disabled:opacity-100",
-				)}
+				className="items-start gap-2 rounded-sm px-2 py-1.5 not-disabled:hover:bg-hover focus-visible:-outline-offset-2"
 				{...data}
 			>
 				<Icon {...uiIcon(14)} className="mt-[3px] shrink-0 text-muted" />
@@ -166,8 +162,8 @@ function LinkRow({
 						{folder && <span className="min-w-0 shrink-[2] truncate text-meta text-subtle">{sanitize(folder)}</span>}
 					</span>
 					{/* On its own line: beside a long title nothing would be left of it. */}
-					{reason && <span className="block text-meta text-subtle">{reason}</span>}
-					{snippet && <span className="line-clamp-2 text-meta break-words text-subtle">{sanitize(snippet)}</span>}
+					{reason && <span className="block text-meta !text-muted">{reason}</span>}
+					{snippet && <span className="line-clamp-2 text-meta break-words !text-subtle">{sanitize(snippet)}</span>}
 				</span>
 			</Pressable>
 		</li>

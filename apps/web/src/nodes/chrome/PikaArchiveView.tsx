@@ -77,7 +77,7 @@ export function PikaArchiveSidebar({ section, onSelectSection, className }: Pika
 					active && "bg-nav-active font-medium text-ink",
 				)}
 			>
-				<Icon name={item.icon} {...uiIcon(16)} className={cn("shrink-0", active ? "text-ink" : "opacity-65")} />
+				<Icon name={item.icon} {...uiIcon(16)} className={cn("shrink-0", active ? "text-ink" : "text-subtle")} />
 				<span className="min-w-0 flex-1 truncate">{item.label}</span>
 			</Pressable>
 		);

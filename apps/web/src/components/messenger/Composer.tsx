@@ -209,7 +209,7 @@ export function Composer({
 							className={notifyChipClass(composer.selectedMentions.has("all"))}
 						>
 							<span>All</span>
-							<span className="mono text-meta opacity-75">@all</span>
+							<span className="mono text-meta">@all</span>
 						</Pressable>
 
 						{activeRoom.representative && activeRoom.members.some((m) => m.sessionId === activeRoom.representative) && (

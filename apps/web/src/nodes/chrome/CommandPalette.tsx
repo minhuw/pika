@@ -121,7 +121,7 @@ export function CommandPalette({
 											aria-selected={active}
 											data-cmdk-index={index}
 											data-command-palette-item={item.id}
-											className={cn(ROW_CLASS, active ? "bg-soft text-ink" : "text-ink/90 hover:bg-hover/60")}
+											className={cn(ROW_CLASS, active ? "bg-soft text-ink" : "text-ink hover:bg-hover/60")}
 											onMouseEnter={() => setActiveIndex(index)}
 											onClick={() => runItem(item)}
 										>

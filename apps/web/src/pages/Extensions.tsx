@@ -185,7 +185,7 @@ export function ExtensionsPage() {
 					</div>
 				) : (
 					<div
-						className={cn("transition-opacity duration-150", usage.isPlaceholderData && "opacity-55")}
+						className={cn("transition-opacity duration-150", usage.isPlaceholderData && "opacity-outgoing")}
 						aria-busy={usage.isPlaceholderData || undefined}
 					>
 						<ExtensionUsageData data={usage.data} />

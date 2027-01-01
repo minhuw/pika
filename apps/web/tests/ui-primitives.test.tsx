@@ -75,7 +75,7 @@ describe("Unified components/ui/ Wave A primitives", () => {
 		const primary = screen.getByRole("button", { name: "Disabled Primary" });
 		expect(primary.className).toContain("disabled:bg-soft");
 		expect(primary.className).toContain("disabled:text-faint");
-		expect(primary.className).toContain("disabled:opacity-100");
+		expect(primary.className).not.toContain("disabled:opacity");
 
 		const secondary = screen.getByRole("button", { name: "Soft Secondary" });
 		expect(secondary.className).toContain("bg-soft");

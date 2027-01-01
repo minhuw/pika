@@ -187,7 +187,7 @@ function BashArgToken({
 		}
 		return <span className="break-all font-mono text-meta text-ink">{arg.text}</span>;
 	}
-	return <span className="break-words font-mono text-meta text-ink/85">{arg.text}</span>;
+	return <span className="break-words font-mono text-meta text-ink">{arg.text}</span>;
 }
 
 function BashStageLine({

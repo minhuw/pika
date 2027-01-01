@@ -86,7 +86,7 @@ export function AlignedSpan({ ms, className, dataAttr = false }: { ms?: number; 
 			<span className="inline-block min-w-[4ch] text-right" data-duration-value="">
 				{value}
 			</span>
-			<span className="inline-block w-[2ch] text-right opacity-75" data-duration-unit="">
+			<span className="inline-block w-[2ch] text-right text-subtle" data-duration-unit="">
 				{unit}
 			</span>
 		</span>

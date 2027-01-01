@@ -23,7 +23,7 @@ import { useView, viewStore } from "./state";
 
 const { marks } = schema;
 const BUTTON =
-	"inline-flex h-7 min-w-7 shrink-0 items-center justify-center gap-1 rounded-sm px-1.5 text-ui disabled:opacity-45 disabled:hover:bg-transparent";
+	"inline-flex h-7 min-w-7 shrink-0 items-center justify-center gap-1 rounded-sm px-1.5 text-ui disabled:hover:bg-transparent";
 const LINE = <span aria-hidden="true" className="mx-0.5 h-4 w-px shrink-0 bg-line" />;
 
 const hasMark = (state: EditorState, type: MarkType): boolean =>

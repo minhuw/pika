@@ -89,7 +89,7 @@ export function ToolStatsPopover({ toolStats, turns, onSelectHotspot, className 
 										<div
 											key={phase.key}
 											className="h-full min-w-[2px]"
-											style={{ width: `${phase.share.toFixed(2)}%`, background: phase.color, opacity: phase.opacity }}
+											style={{ width: `${phase.share.toFixed(2)}%`, background: phase.color }}
 										/>
 									) : null,
 								)}
@@ -99,7 +99,7 @@ export function ToolStatsPopover({ toolStats, turns, onSelectHotspot, className 
 									<span key={phase.key} className="inline-flex items-center gap-1.5">
 										<span
 											className="inline-block size-[6px] shrink-0 rounded-full"
-											style={{ background: phase.color, opacity: phase.opacity }}
+											style={{ background: phase.color }}
 										/>
 										<span className="text-muted">{phase.label}</span>
 										<span className="font-mono font-medium text-ink tnum">{phase.ms > 0 && phase.pct === 0 ? "<1%" : `${phase.pct}%`}</span>

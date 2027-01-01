@@ -341,7 +341,7 @@ function MoreMenu() {
 				)}
 			>
 				<span className={fit === "icons" ? "sr-only" : undefined}>More</span>
-				<svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true" className="shrink-0 opacity-75">
+				<svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true" className="shrink-0">
 					<path
 						d="M2.5 3.75 5 6.25l2.5-2.5"
 						fill="none"

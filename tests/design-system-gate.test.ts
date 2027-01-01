@@ -211,6 +211,102 @@ function findInWebApp(rule: RegExp, exceptions: Readonly<Record<string, string>>
 		);
 }
 
+function isAllowedOpacityValue(raw: string): boolean {
+	const value = raw.replace(/!important/gi, "").trim();
+	if (/^(?:0+(?:\.0+)?|1(?:\.0+)?)$/.test(value)) return true;
+	return /^var\(\s*--opacity-(?:disabled|outgoing)\s*\)$/.test(value.replace(/\s+/g, " "));
+}
+
+function allowedOpacityExpression(expr: ts.Expression): boolean {
+	if (ts.isParenthesizedExpression(expr)) return allowedOpacityExpression(expr.expression);
+	if (ts.isNumericLiteral(expr)) return isAllowedOpacityValue(expr.getText());
+	if (ts.isStringLiteral(expr) || ts.isNoSubstitutionTemplateLiteral(expr)) return isAllowedOpacityValue(expr.text);
+	if (ts.isConditionalExpression(expr)) return allowedOpacityExpression(expr.whenTrue) && allowedOpacityExpression(expr.whenFalse);
+	return false;
+}
+
+function propertyNameText(name: ts.PropertyName): string | undefined {
+	if (ts.isIdentifier(name) || ts.isStringLiteral(name) || ts.isNumericLiteral(name)) return name.text;
+	return undefined;
+}
+
+/** `opacity` in object literals (inline styles and data), JSX/SVG attributes, and `style.opacity` assignments. */
+function findTsxOpacityViolations(fileLabel: string, source: string): string[] {
+	const sf = ts.createSourceFile(fileLabel, source, ts.ScriptTarget.Latest, true, fileLabel.endsWith(".tsx") ? ts.ScriptKind.TSX : ts.ScriptKind.TS);
+	const violations: string[] = [];
+	const lineOf = (node: ts.Node) => sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1;
+	const report = (node: ts.Node, value: string) => violations.push(`${fileLabel}:${lineOf(node)}: opacity ${value}`);
+	function visit(node: ts.Node) {
+		if (ts.isPropertyAssignment(node) && propertyNameText(node.name) === "opacity") {
+			if (!allowedOpacityExpression(node.initializer)) report(node, node.initializer.getText(sf));
+		} else if (ts.isShorthandPropertyAssignment(node) && node.name.text === "opacity") {
+			report(node, "shorthand");
+		} else if (ts.isJsxAttribute(node) && node.name.getText(sf) === "opacity") {
+			const init = node.initializer;
+			if (!init || ts.isStringLiteral(init)) {
+				if (!init || !isAllowedOpacityValue(init.text)) report(node, init?.getText(sf) ?? "(empty)");
+			} else if (ts.isJsxExpression(init) && init.expression) {
+				if (!allowedOpacityExpression(init.expression)) report(node, init.expression.getText(sf));
+			} else report(node, init.getText(sf));
+		} else if (
+			ts.isBinaryExpression(node) &&
+			node.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+			ts.isPropertyAccessExpression(node.left) &&
+			node.left.name.text === "opacity"
+		) {
+			if (!allowedOpacityExpression(node.right)) report(node, node.right.getText(sf));
+		}
+		ts.forEachChild(node, visit);
+	}
+	visit(sf);
+	return violations;
+}
+
+function blankCss(text: string): string {
+	return text.replace(/[^\n]/g, " ");
+}
+
+/** Masks comments and `@keyframes` bodies so their intermediate opacity steps are not read as declarations. */
+function maskCssOpacityExempt(cssText: string): string {
+	let css = cssText.replace(/\/\*[\s\S]*?\*\//g, (comment) => blankCss(comment));
+	let out = "";
+	let last = 0;
+	const keyframes = /@(?:-webkit-)?keyframes\s+[\w-]+\s*\{/g;
+	let match = keyframes.exec(css);
+	while (match) {
+		const open = match.index + match[0].length - 1;
+		let depth = 0;
+		let end = css.length;
+		for (let i = open; i < css.length; i += 1) {
+			if (css[i] === "{") depth += 1;
+			else if (css[i] === "}") {
+				depth -= 1;
+				if (depth === 0) {
+					end = i + 1;
+					break;
+				}
+			}
+		}
+		out += css.slice(last, match.index) + blankCss(css.slice(match.index, end));
+		last = end;
+		keyframes.lastIndex = end;
+		match = keyframes.exec(css);
+	}
+	return out + css.slice(last);
+}
+
+function findCssOpacityViolations(fileLabel: string, cssText: string): string[] {
+	const masked = maskCssOpacityExempt(cssText);
+	const violations: string[] = [];
+	masked.split(/\r?\n/).forEach((line, index) => {
+		for (const match of line.matchAll(/(?<![\w-])opacity\s*:\s*([^;{}\n]+)/g)) {
+			const value = match[1]!.trim();
+			if (!isAllowedOpacityValue(value)) violations.push(`${fileLabel}:${index + 1}: opacity: ${value}`);
+		}
+	});
+	return violations;
+}
+
 /** What runs has the ring of a working agent (`WorkingRing`); the icon of a refresh button stays still. */
 const SPINNER_RE = /\banimate-spin\b/g;
 
@@ -244,6 +340,21 @@ const GLASS_EXCEPTIONS: Readonly<Record<string, string>> = {
 
 /** Paired inline-code backticks (e.g. ``(`pika.sandbox`)``) inside JSX text or single/double-quoted UI strings. */
 const BACKTICK_INLINE_RE = /`[^`\s\r\n][^`\r\n]*`/;
+
+/**
+ * Opacity only shows or hides (0 and 100), marks a disabled control (`opacity-disabled`), or marks something dragged
+ * or on its way out (`opacity-outgoing`). Quieter text and icons use the colour tokens `muted` and `subtle`, never an
+ * alpha text colour; fills and strokes are solid colours too. Animations keep their intermediate opacity steps inside
+ * `@keyframes`.
+ *
+ * What this gate cannot see: an opacity value computed at runtime through a variable or prop, transparency baked into
+ * a colour (`rgb(… / 0.5)`, `color-mix`, a CSS custom property), or SVG `fillOpacity`/`strokeOpacity` attributes.
+ */
+const OPACITY_RE = /(?<![\w-])opacity-(?!(?:0|100|disabled|outgoing)(?![\w./-]))[^\s"'`]+/g;
+const TEXT_ALPHA_RE =
+	/(?<![\w-])text-(?:[a-z][a-z0-9-]*|\[[^\]]+\])\/(?!(?:0|100)(?![\w./-]))(?:\d+(?:\.\d+)?%?|\[[^\]]+\])/g;
+const MARK_ALPHA_RE =
+	/(?<![\w-])(?:fill|stroke)-[^\s"'`]+\/(?!(?:0|100)(?![\w./-]))(?:\d+(?:\.\d+)?%?|\[[^\]]+\])/g;
 
 /**
  * Frozen post-Wave-A ceilings for raw HTML controls and hand-rolled ARIA widgets outside `apps/web/src/components/ui/`.
@@ -512,6 +623,39 @@ describe("Pika Design System ratchet gate (`docs/specs/DESIGN_SYSTEM.md`)", { ti
 		expect(findInWebApp(GLASS_RE, GLASS_EXCEPTIONS), "Use a plain ground, or `.surface-inspector` for the inspector").toEqual([]);
 	});
 
+	it("keeps opacity to showing, hiding, disabled, and dragged or outgoing things", () => {
+		const stylesCss = readFileSync(stylesCssPath, "utf8");
+		expect(stylesCss, "styles.css must define the one disabled opacity token").toContain("--opacity-disabled:");
+		expect(stylesCss, "styles.css must define the one dragged/outgoing opacity token").toContain("--opacity-outgoing:");
+		expect(
+			findInWebApp(OPACITY_RE),
+			"Use opacity-0/opacity-100 to show and hide, opacity-disabled for a disabled control, and opacity-outgoing for what is dragged or on its way out",
+		).toEqual([]);
+	});
+
+	it("uses colour tokens for quieter text and icons, never a part-transparent text colour", () => {
+		expect(
+			findInWebApp(TEXT_ALPHA_RE),
+			"Use text-muted or text-subtle for quieter text and icons, never a text colour with a numeric alpha",
+		).toEqual([]);
+		expect(findInWebApp(MARK_ALPHA_RE), "Fills and strokes are colours too: no part-transparent fill or stroke").toEqual([]);
+	});
+
+	it("allows no fractional opacity in CSS, inline styles, or SVG attributes outside keyframes", () => {
+		const sources = webAppSources();
+		const violations = [
+			...sources.filter(({ file }) => file.endsWith(".css")).flatMap(({ file, source }) => findCssOpacityViolations(file, source)),
+			...sources
+				.filter(({ file }) => /\.tsx?$/.test(file))
+				.flatMap(({ file, source }) => findTsxOpacityViolations(file, source)),
+		];
+		expect(
+			violations,
+			`Opacity is only 0, 1, var(--opacity-disabled), or var(--opacity-outgoing) outside @keyframes:
+${violations.join("\n")}`,
+		).toEqual([]);
+	});
+
 	it("enforces zero direct @base-ui/react imports outside apps/web/src/components/ui/", () => {
 		const { baseUiImportsOutsideUi } = auditWebAppAst();
 		expect(
@@ -705,5 +849,31 @@ describe("Pika Design System ratchet gate (`docs/specs/DESIGN_SYSTEM.md`)", { ti
 				(v) => v.token,
 			),
 		).toEqual(["text-[9px]", "text-[10.5px]", "text-[11.5px]", "text-[12.5px]"]);
+		for (const allowed of ["opacity-0", "opacity-100", "opacity-disabled", "opacity-outgoing", "disabled:opacity-disabled"])
+			expect(allowed.match(OPACITY_RE), allowed).toBeNull();
+		for (const bad of ["opacity-45", "disabled:opacity-60", "opacity-[0.5]", "opacity-0.5", "opacity-(--x)"])
+			expect(bad.match(OPACITY_RE), bad).toHaveLength(1);
+		for (const bad of [
+			"text-ink/80",
+			"text-muted/60",
+			"group-hover/file:text-blue/80",
+			"text-ink/40",
+			"text-ink/[.5]",
+			"text-[color:var(--ink)]/50",
+		])
+			expect(bad.match(TEXT_ALPHA_RE), bad).toHaveLength(1);
+		for (const allowed of ["text-ink", "text-muted", "text-subtle", "disabled:text-faint", "bg-ink/45", "text-ink/0", "text-ink/100"])
+			expect(allowed.match(TEXT_ALPHA_RE), allowed).toBeNull();
+		for (const bad of ["fill-muted/60", "fill-(--slide-select)/25", "stroke-ink/60"])
+			expect(bad.match(MARK_ALPHA_RE), bad).toHaveLength(1);
+		for (const allowed of ["fill-white", "fill-(--slide-select-soft)", "fill-ink/100", "stroke-(--diagram-select)"])
+			expect(allowed.match(MARK_ALPHA_RE), allowed).toBeNull();
+		expect(findCssOpacityViolations("a.css", "a { opacity: 0; } b { opacity: 1 !important; } c { opacity: var(--opacity-disabled); }")).toEqual([]);
+		expect(findCssOpacityViolations("a.css", "@keyframes k { 50% { opacity: 0.45; } } a { opacity: 0.6; }")).toHaveLength(1);
+		expect(
+			findTsxOpacityViolations("a.tsx", '<div style={{ opacity: 0 }} /><i opacity="0.3" /><b style={{ opacity: "var(--opacity-outgoing)" }} />'),
+		).toHaveLength(1);
+		expect(findTsxOpacityViolations("a.tsx", "node.style.opacity = visible ? \"1\" : \"0\";")).toEqual([]);
+		expect(findTsxOpacityViolations("a.tsx", "const o = { opacity: 0.5 };")).toHaveLength(1);
 	});
 });

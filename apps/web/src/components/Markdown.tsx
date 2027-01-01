@@ -239,7 +239,7 @@ function StreamingPendingFileLink({ href, children }: { href: string; children: 
 	const isDir = rawLabel.endsWith("/");
 	const iconPath = rawLabel.replace(/:\d+(?:-\d+)?$/, "").replace(/\/+$/, "") || rawLabel;
 	return (
-		<span className="file-ref-link opacity-90" data-streaming-file-link={iconPath}>
+		<span className="file-ref-link" data-streaming-file-link={iconPath}>
 			<FileTypeIcon path={iconPath} isDir={isDir} size={14} />
 			<LinkAncestryContext.Provider value="file">
 				<span className="file-ref-label">{children || rawLabel}</span>

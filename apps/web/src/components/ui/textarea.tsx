@@ -6,7 +6,7 @@ import type { ComponentPropsWithoutRef, Ref } from "react";
 import { cn } from "./utils";
 
 export const TEXTAREA =
-	"min-h-[72px] w-full min-w-0 rounded-sm border border-line-strong bg-raised px-2.5 py-1.5 font-sans font-normal text-ui text-ink outline-none placeholder:text-subtle focus:border-blue-glyph focus:shadow-[0_0_0_2px_var(--color-blue-soft)] disabled:cursor-default disabled:opacity-45 aria-invalid:border-red-glyph";
+	"min-h-[72px] w-full min-w-0 rounded-sm border border-line-strong bg-raised px-2.5 py-1.5 font-sans font-normal text-ui text-ink outline-none placeholder:text-subtle focus:border-blue-glyph focus:shadow-[0_0_0_2px_var(--color-blue-soft)] disabled:cursor-default disabled:bg-soft disabled:text-faint disabled:placeholder:text-faint aria-invalid:border-red-glyph";
 
 export interface TextareaProps extends ComponentPropsWithoutRef<"textarea"> {
 	ref?: Ref<HTMLTextAreaElement>;

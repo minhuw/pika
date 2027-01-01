@@ -1394,12 +1394,12 @@ export function FloatingHighlightsCard({
 					aria-label={`${proc.name} — ${meta.text}`}
 					{...tip(rowTip)}
 					className={cn(
-						"flex h-7 w-auto min-w-0 shrink grow-0 items-center gap-2 rounded-sm text-left text-ui text-ink disabled:opacity-100",
+						"flex h-7 w-auto min-w-0 shrink grow-0 items-center gap-2 rounded-sm text-left text-ui text-ink",
 						ROW_FOCUS_CLS,
 					)}
 				>
 					<StatusDot tone={tone} size="sm" pulse={false} />
-					<span className={cn("min-w-0 truncate", isFinished && "text-muted")}>{proc.name}</span>
+					<span className={cn("min-w-0 truncate", isFinished ? "!text-muted" : "!text-ink")}>{proc.name}</span>
 				</Pressable>
 				{port && firstUrl && (
 					<Pressable

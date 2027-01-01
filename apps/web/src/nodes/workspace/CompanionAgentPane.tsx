@@ -157,7 +157,7 @@ export function CompanionAgentPane({
 							atWindowTop ? "shrink" : "flex-1",
 							"inline-flex h-7 min-w-0 max-w-full items-center gap-1.5 rounded-sm px-2 text-left text-ui text-ink outline-none hover:bg-hover",
 							"data-popup-open:bg-active data-popup-open:text-ink",
-							"focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-1 focus-visible:outline-blue-glyph disabled:opacity-60",
+							"focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-1 focus-visible:outline-blue-glyph disabled:opacity-disabled",
 						)}
 					>
 						<Avatar kind="agent" working={working} />

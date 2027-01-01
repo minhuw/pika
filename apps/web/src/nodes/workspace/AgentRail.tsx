@@ -1190,7 +1190,7 @@ export function AgentRail(props: AgentRailProps) {
 						className="inline-flex h-7 min-w-0 items-center gap-1 rounded-sm pr-1 pl-1.5 text-meta font-medium text-muted transition-colors duration-[120ms] outline-none hover:bg-hover hover:text-ink focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-blue-glyph"
 					>
 						<span className="truncate">{SECTION_HEADING_LABELS[prefs.view]}</span>
-						<ChevronDown {...uiIcon(14)} className="shrink-0 opacity-65" />
+						<ChevronDown {...uiIcon(14)} className="shrink-0 text-subtle" />
 					</DropdownMenuTrigger>
 					<DropdownMenuContent side="bottom" align="start" sideOffset={4} className="min-w-[164px]" data-group-by-menu="">
 						{AGENT_GROUP_BY_OPTIONS.map((option) => (
@@ -2187,7 +2187,7 @@ function WorkspaceGroupView(props: ViewProps) {
 					row="workspace:ungrouped"
 					title="Ungrouped"
 					sectionClassName="ws-tree-group"
-					icon={<Folder {...uiIcon(14)} className="shrink-0 text-subtle opacity-75" />}
+					icon={<Folder {...uiIcon(14)} className="shrink-0 text-subtle" />}
 					titleClassName="min-w-0 flex-1 truncate text-ui font-medium text-muted"
 					onToggle={() => fold("ws:ungrouped")}
 					onMenu={(at) => props.onUngroupedWorkspaceMenu(at)}
@@ -3336,7 +3336,7 @@ function OtherCard(props: BlockProps & { list: readonly RailAgent[] }) {
 			parent={parent}
 			title="Other"
 			sectionClassName="ws-tree-group"
-			icon={<Folder {...uiIcon(14)} className="shrink-0 text-subtle opacity-75" />}
+			icon={<Folder {...uiIcon(14)} className="shrink-0 text-subtle" />}
 			titleClassName="min-w-0 flex-1 truncate text-ui font-medium text-muted"
 			tipText={nodeLabel ? `Agents outside listed repositories · ${nodeLabel}` : "Agents outside listed repositories"}
 			onToggle={() => fold(foldKey)}

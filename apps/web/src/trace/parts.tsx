@@ -3,6 +3,7 @@ import { CostDot } from "../components/CostDot";
 import type { GlyphName } from "../components/glyphs";
 import { KindBullet } from "../components/KindBullet";
 import { cn } from "../components/ui";
+import { withAlpha } from "../lib/color";
 import type { Entry, ToolCall, TraceRecord } from "../lib/types";
 import { argString, countEditDiff, editPairs, lineCount } from "../session/tools/editDiff";
 import type { Interval } from "./axis";
@@ -184,7 +185,7 @@ export function Tag({
 			title={title}
 			className={cn(
 				"tnum inline-flex h-6 max-w-full min-w-0 shrink-0 items-center gap-1.5 rounded-sm border px-1.5 text-meta leading-none whitespace-nowrap",
-				tone === "neutral" && "border-line bg-soft text-ink/85",
+				tone === "neutral" && "border-line bg-soft text-muted",
 				tone === "error" && "border-red/35 bg-red-soft font-medium text-red",
 				tinted && "font-medium text-ink",
 				lead !== undefined && "gap-1",
@@ -264,16 +265,16 @@ export function WaterfallBar({
 	const width = Math.max(0, Math.min(1 - left, (stop - start) / span));
 	const family = recordFamily(record);
 	const error = recordIsError(record);
+	const barColor = error ? "var(--color-k-error)" : familyColor(family);
 	return (
 		<span className="relative block h-full" aria-hidden="true">
 			<span className="absolute inset-x-0 top-1/2 h-px bg-line" />
 			<span
 				className={cn(
 					"absolute top-1/2 h-[6px] min-w-[2px] -translate-y-1/2 rounded-[1.5px]",
-					error ? "bg-k-error" : FAMILY_CLASSES[family].bar,
 					running && end === undefined && "running-dot",
-				)}
-				style={{ left: `${left * 100}%`, width: `${width * 100}%`, opacity: error ? 0.9 : 0.75 }}
+					)}
+					style={{ left: `${left * 100}%`, width: `${width * 100}%`, backgroundColor: withAlpha(barColor, error ? 90 : 75) }}
 			/>
 			{tail !== undefined && tail > stop && (
 				<span

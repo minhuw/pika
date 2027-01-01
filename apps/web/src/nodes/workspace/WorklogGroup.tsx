@@ -1245,10 +1245,10 @@ export function WorklogThinkingRow({
 				{step.status === "running" && isLive ? (
 					<StatusGlyph mark="working" size={14} />
 				) : (
-					<Icon name="sparkle" {...uiIcon(14)} className="text-hud-think/80 transition-colors group-hover/step:text-hud-think" />
+					<Icon name="sparkle" {...uiIcon(14)} className="text-hud-think" />
 				)}
 			</span>
-			<span className="shrink-0 font-medium text-hud-think/85 transition-colors group-hover/step:text-hud-think">
+			<span className="shrink-0 font-medium text-hud-think">
 				{step.status === "running" && isLive ? "Thinking" : "Thought"}
 			</span>
 			<span className="flex min-w-0 flex-1 items-center gap-2 pr-1">
@@ -1363,7 +1363,7 @@ function WorklogFileTargetLabel({
 				onClick={() => onOpenFile(fileTarget)}
 				className="group/file pointer-events-auto relative z-10 min-w-0 max-w-full shrink cursor-pointer truncate rounded-xs text-left font-mono text-meta outline-none transition-colors hover:underline underline-offset-2 focus-visible:outline-2 focus-visible:outline-solid focus-visible:-outline-offset-2 focus-visible:outline-blue-glyph"
 			>
-				{dir && <span className="text-subtle transition-colors group-hover/file:text-blue/80">{dir}</span>}
+				{dir && <span className="text-subtle transition-colors group-hover/file:text-blue">{dir}</span>}
 				<span className="font-medium text-ink transition-colors group-hover/file:text-blue">{base}</span>
 			</Pressable>
 		);

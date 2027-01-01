@@ -123,7 +123,7 @@ export function DesktopModeSidebar({
 											data-node-rtc={node.rtcCapable ? "true" : "false"}
 											onClick={() => onSelectNode?.(node.id)}
 											{...tip(tooltip)}
-											className={cn(ROW_CLS, !node.online && "opacity-65")}
+											className={ROW_CLS}
 											variant="row"
 										>
 											<span
@@ -134,7 +134,8 @@ export function DesktopModeSidebar({
 											<span
 												className={cn(
 													"min-w-0 flex-1 truncate text-ui",
-													active ? "font-medium text-ink" : "font-normal text-muted group-hover:text-ink",
+													active ? "font-medium" : "font-normal",
+													!node.online ? "text-subtle" : active ? "text-ink" : "text-muted group-hover:text-ink",
 												)}
 											>
 												{cleanName}

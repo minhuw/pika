@@ -143,7 +143,7 @@ function SummaryText({ record, calls }: { record: TraceRecord; calls?: string[] 
 		if (summaryIsPath(record)) return <PathChip path={text} className="min-w-0" />;
 		if (family === "shell") {
 			return (
-				<span className="mono min-w-0 truncate text-meta text-ink/80" title={text}>
+				<span className="mono min-w-0 truncate text-meta text-ink" title={text}>
 					<span className="text-muted select-none">$ </span>
 					{text}
 				</span>
@@ -154,14 +154,14 @@ function SummaryText({ record, calls }: { record: TraceRecord; calls?: string[] 
 			const rest = text.replace(/^https?:\/\/[^/]+/, "");
 			return (
 				<span className="mono min-w-0 truncate text-meta" title={text}>
-					<span className="text-ink/80">{host}</span>
+					<span className="text-ink">{host}</span>
 					<span className="text-muted">{rest}</span>
 				</span>
 			);
 		}
 		if (family === "read") {
 			return (
-				<span className="mono min-w-0 truncate text-meta text-ink/80" title={text}>
+				<span className="mono min-w-0 truncate text-meta text-ink" title={text}>
 					{text}
 				</span>
 			);
@@ -183,7 +183,7 @@ function SummaryText({ record, calls }: { record: TraceRecord; calls?: string[] 
 		);
 	}
 	return (
-		<span className={cn("min-w-0 truncate", record.kind === "llm" && record.text ? "text-ink/85" : "text-muted")} title={text}>
+		<span className={cn("min-w-0 truncate", record.kind === "llm" && record.text ? "text-ink" : "text-muted")} title={text}>
 			{text}
 		</span>
 	);
@@ -693,7 +693,7 @@ function KindMenu({
 					const empty = familyCounts !== undefined && count === 0;
 					return (
 						<MenuCheck key={family} checked={checked} onToggle={() => toggle(family)} data-family-filter={family}>
-							<KindBullet family={family} size={16} className={empty ? "opacity-40" : undefined} />
+							<KindBullet family={family} size={16} className={empty ? "bg-soft text-subtle" : undefined} />
 							<span className={cn("min-w-0 flex-1 truncate", checked && "font-medium", empty && "text-muted")}>
 								{FAMILY_LABELS[family]}
 							</span>
@@ -816,7 +816,7 @@ function FilterBar({
 					<Icon name="alert" size={14} className="text-red" />
 					{narrow ? <span className="sr-only">Errors only</span> : "Errors"}
 					{errorCount !== undefined && (
-						<span className={cn("tnum text-meta", filter.errorsOnly ? "text-red/80" : "text-muted")}>{formatCount(errorCount)}</span>
+						<span className={cn("tnum text-meta", filter.errorsOnly ? "text-red" : "text-muted")}>{formatCount(errorCount)}</span>
 					)}
 				</Button>
 			</div>

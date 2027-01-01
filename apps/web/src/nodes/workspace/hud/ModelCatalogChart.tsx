@@ -1,4 +1,5 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { withAlpha } from "../../../lib/color";
 import { type ModelCatalogEntry, modelMetrics } from "./modelCatalogClient";
 import { MakerLogo, makerColorVar, ServiceTierIcon } from "./modelIcons";
 import { CHART_EFFORTS, type ChartEffort, EFFORT_LABELS, fmtCost, fmtSec, type ServiceTier, TIER_META } from "./types";
@@ -29,7 +30,7 @@ export interface LabelRequest {
 	id: string;
 	text: string;
 	color: string;
-	opacity: number;
+	alpha: number;
 	weight: number;
 	priority: number;
 	anchors: LabelAnchor[];
@@ -38,7 +39,7 @@ export interface PlacedLabel {
 	id: string;
 	text: string;
 	color: string;
-	opacity: number;
+	alpha: number;
 	weight: number;
 	box: Rect2D;
 	tx: number;
@@ -251,7 +252,7 @@ export function placeLabels(
 				id: req.id,
 				text: req.text,
 				color: req.color,
-				opacity: req.opacity,
+				alpha: req.alpha,
 				weight: req.weight,
 				box: best.box,
 				tx: best.tx,
@@ -357,11 +358,11 @@ const StaticChartScene = memo(function StaticChartScene({
 				const onFrontier = layout.frontierKeys.has(p.key);
 				if (frontierLayer ? !onFrontier : layout.paretoActive && onFrontier) return null;
 				const baseLabel = `${p.model.short} ${EFFORT_LABELS[p.effort]} (${TIER_META[p.tier].name}) Score ${p.score}`;
+				const pointAlpha = !frontierLayer && layout.paretoActive ? 20 : 100;
 				return (
 					<g
 						key={`${frontierLayer ? "fdot" : "dot"}-${p.key}`}
 						className="cursor-pointer"
-						opacity={!frontierLayer && layout.paretoActive ? 0.2 : 1}
 						data-chart-point={p.key}
 						data-on-frontier={frontierLayer ? "true" : "false"}
 						aria-label={frontierLayer ? `${baseLabel} Pareto optimal` : baseLabel}
@@ -370,17 +371,16 @@ const StaticChartScene = memo(function StaticChartScene({
 						onClick={() => onPointSelect(p.model, p.tier, p.effort)}
 					>
 						<circle cx={p.x} cy={p.y} r={s.isPrimary ? 12.5 : frontierLayer ? 12 : 11.5} fill="transparent" />
-						{frontierLayer && <circle cx={p.x} cy={p.y} r={s.isPrimary ? 9.6 : 9.4} fill={s.color} opacity={s.isPrimary ? 0.24 : 0.22} />}
+						{frontierLayer && <circle cx={p.x} cy={p.y} r={s.isPrimary ? 9.6 : 9.4} fill={withAlpha(s.color, s.isPrimary ? 24 : 22)} />}
 						{p.isEquipped && (
 							<>
-								{!frontierLayer && <circle cx={p.x} cy={p.y} r={s.isPrimary ? 10.2 : 9.6} fill={s.color} opacity={0.16} />}
+								{!frontierLayer && <circle cx={p.x} cy={p.y} r={s.isPrimary ? 10.2 : 9.6} fill={withAlpha(s.color, 16)} />}
 								<circle
 									cx={p.x}
 									cy={p.y}
 									r={frontierLayer ? (s.isPrimary ? 10.8 : 10.4) : s.isPrimary ? 10.2 : 9.6}
 									fill="none"
-									stroke={s.color}
-									strokeOpacity={frontierLayer ? 0.6 : s.isPrimary ? 0.52 : 0.5}
+									stroke={withAlpha(s.color, frontierLayer ? 60 : s.isPrimary ? 52 : 50)}
 									strokeWidth={frontierLayer || s.isPrimary ? 1.4 : 1.35}
 								/>
 							</>
@@ -389,8 +389,8 @@ const StaticChartScene = memo(function StaticChartScene({
 							cx={p.x}
 							cy={p.y}
 							r={frontierLayer ? (s.isPrimary ? 6.2 : 6.0) : layout.paretoActive ? (s.isPrimary ? 3.5 : 3.3) : s.isPrimary ? 5.6 : 4.9}
-							fill={s.color}
-							stroke="var(--color-hud-float, var(--color-float))"
+							fill={withAlpha(s.color, pointAlpha)}
+							stroke={withAlpha("var(--color-hud-float, var(--color-float))", pointAlpha)}
 							strokeWidth={frontierLayer ? 1.8 : s.isPrimary ? 1.65 : 1.5}
 						/>
 					</g>
@@ -427,8 +427,7 @@ const StaticChartScene = memo(function StaticChartScene({
 					key={`curve-${s.model.familyId}`}
 					points={pointsAttr(s.points)}
 					fill="none"
-					stroke={s.color}
-					strokeOpacity={layout.paretoActive ? (s.isPrimary ? 0.2 : 0.16) : s.isPrimary ? 1 : 0.85}
+					stroke={withAlpha(s.color, layout.paretoActive ? (s.isPrimary ? 20 : 16) : s.isPrimary ? 100 : 85)}
 					strokeWidth={layout.paretoActive ? (s.isPrimary ? 1.75 : 1.45) : s.isPrimary ? 3.0 : 2.25}
 					strokeLinecap="round"
 					strokeLinejoin="round"
@@ -440,15 +439,14 @@ const StaticChartScene = memo(function StaticChartScene({
 			{layout.paretoActive && layout.frontierPts.length >= 2 && (
 				<g pointerEvents="none" data-pareto-frontier-line="">
 					{[
-						{ opacity: 0.12, width: 8.5, dash: undefined },
-						{ opacity: 0.86, width: 2.2, dash: "5 3.5" },
+						{ alpha: 12, width: 8.5, dash: undefined },
+						{ alpha: 86, width: 2.2, dash: "5 3.5" },
 					].map((stroke) => (
 						<polyline
 							key={stroke.width}
 							points={pointsAttr(layout.frontierPts)}
 							fill="none"
-							stroke="var(--color-ink)"
-							strokeOpacity={stroke.opacity}
+							stroke={withAlpha("var(--color-ink)", stroke.alpha)}
 							strokeWidth={stroke.width}
 							strokeDasharray={stroke.dash}
 							strokeLinecap="round"
@@ -469,8 +467,7 @@ const StaticChartScene = memo(function StaticChartScene({
 								y1={lbl.leader.y1}
 								x2={lbl.leader.x2}
 								y2={lbl.leader.y2}
-								stroke={lbl.color}
-								strokeOpacity={lbl.opacity * 0.45}
+								stroke={withAlpha(lbl.color, lbl.alpha * 0.45)}
 								strokeWidth={0.9}
 							/>
 						)}
@@ -478,8 +475,7 @@ const StaticChartScene = memo(function StaticChartScene({
 							x={lbl.tx}
 							y={lbl.ty}
 							textAnchor={lbl.textAnchor}
-							fill={lbl.color}
-							opacity={lbl.opacity}
+							fill={withAlpha(lbl.color, lbl.alpha)}
 							fontSize={12}
 							fontWeight={lbl.weight}
 							paintOrder="stroke"
@@ -676,7 +672,7 @@ export const ModelCatalogChart = memo(function ModelCatalogChart({
 					id: `ef:${pt.key}`,
 					text: EFFORT_LABELS[pt.effort],
 					color: pt.isEquipped ? "var(--color-ink)" : "var(--color-muted)",
-					opacity: 1,
+					alpha: 100,
 					weight: pt.isEquipped ? 600 : 500,
 					priority: pt.isEquipped ? 0 : 1,
 					anchors: [{ x: pt.x, y: pt.y, pref: 0 }],
@@ -688,7 +684,7 @@ export const ModelCatalogChart = memo(function ModelCatalogChart({
 						id: `model:${s.model.familyId}`,
 						text: s.model.short,
 						color: s.color,
-						opacity: paretoActive ? (onF ? 1 : 0.24) : 0.95,
+						alpha: paretoActive ? (onF ? 100 : 24) : 95,
 						weight: paretoActive ? (onF ? 600 : 400) : s.isPrimary ? 600 : 500,
 						priority: s.isPrimary ? 0 : paretoActive && onF ? 1 : 2,
 						anchors: [
@@ -800,11 +796,11 @@ export const ModelCatalogChart = memo(function ModelCatalogChart({
 							{ x1: padL, y1: hoveredPt.y, x2: W - padR, y2: hoveredPt.y },
 							{ x1: hoveredPt.x, y1: padT, x2: hoveredPt.x, y2: H - padB },
 						].map((line, idx) => (
-							<line key={idx} {...line} stroke={hoveredColor} strokeOpacity={0.6} strokeWidth={1.3} strokeDasharray="3.5 3" />
+							<line key={idx} {...line} stroke={withAlpha(hoveredColor, 60)} strokeWidth={1.3} strokeDasharray="3.5 3" />
 						))}
 						{[
-							{ x: 0, y: hoveredPt.y - 8, w: padL - 3, rx: 3, op: 0.65, ty: hoveredPt.y + 3.5, text: String(hoveredMetrics.score) },
-							{ x: xPillX, y: H - padB + 3, w: xPillW, rx: 4, op: 0.55, ty: H - padB + 14.5, text: xAxisVal },
+							{ x: 0, y: hoveredPt.y - 8, w: padL - 3, rx: 3, alpha: 65, ty: hoveredPt.y + 3.5, text: String(hoveredMetrics.score) },
+							{ x: xPillX, y: H - padB + 3, w: xPillW, rx: 4, alpha: 55, ty: H - padB + 14.5, text: xAxisVal },
 						].map((pill, idx) => (
 							<g key={idx}>
 								<rect
@@ -814,8 +810,7 @@ export const ModelCatalogChart = memo(function ModelCatalogChart({
 									height={16}
 									rx={pill.rx}
 									fill="var(--color-raised)"
-									stroke={hoveredColor}
-									strokeOpacity={pill.op}
+									stroke={withAlpha(hoveredColor, pill.alpha)}
 									strokeWidth={1}
 								/>
 								<text x={pill.x + pill.w / 2} y={pill.ty} textAnchor="middle" fill="var(--color-ink)" fontSize={12} fontWeight={600}>
@@ -823,7 +818,7 @@ export const ModelCatalogChart = memo(function ModelCatalogChart({
 								</text>
 							</g>
 						))}
-						<circle cx={hoveredPt.x} cy={hoveredPt.y} r={11.5} fill={hoveredColor} opacity={0.22} />
+						<circle cx={hoveredPt.x} cy={hoveredPt.y} r={11.5} fill={withAlpha(hoveredColor, 22)} />
 						<circle
 							cx={hoveredPt.x}
 							cy={hoveredPt.y}

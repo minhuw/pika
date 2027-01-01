@@ -287,7 +287,7 @@ export function ConversationsSidebar({
 					onClick={onNewConversation}
 					data-new-conversation=""
 					data-new-cloud-conversation=""
-					className="group flex h-7 w-full items-center gap-2 rounded-xs px-2 text-left text-ui font-medium text-ink transition-colors duration-[120ms] ws-nav-row disabled:cursor-not-allowed disabled:opacity-45"
+					className="group flex h-7 w-full items-center gap-2 rounded-xs px-2 text-left text-ui font-medium text-ink transition-colors duration-[120ms] ws-nav-row disabled:cursor-not-allowed"
 					variant="row"
 				>
 					<SquarePen {...uiIcon()} className="shrink-0 text-muted transition-colors duration-[140ms] group-hover:text-ink" />
@@ -389,7 +389,7 @@ export function ConversationsSidebar({
 										disabled={loadingMore}
 										onClick={onLoadMore}
 										data-cloud-load-more=""
-										className="flex h-7 w-full items-center justify-center rounded-xs text-ui text-subtle transition-colors hover:bg-hover hover:text-ink disabled:opacity-45"
+										className="flex h-7 w-full items-center justify-center rounded-xs text-ui text-subtle transition-colors hover:bg-hover hover:text-ink"
 										variant="row"
 									>
 										{loadingMore ? "Loading more…" : "Load more"}

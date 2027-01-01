@@ -198,14 +198,14 @@ function SessionCard({ session, depth = 0, lines, tones, parent, tree, toggle, s
 								className="max-w-[240px] shrink-0"
 								title="pika has no record of the session that started this one: it was not uploaded, or not yet"
 							>
-								<Icon name="alert" size={14} className="shrink-0 opacity-75" />
+								<Icon name="alert" size={14} className="shrink-0" />
 								<span className="truncate">parent not recorded</span>
 							</Badge>
 						</span>
 					)}
 					{herder?.task && (
 						<Badge className="max-w-[240px] shrink-0" title="Herder task">
-							<Icon name="tag" size={14} className="shrink-0 opacity-75" />
+							<Icon name="tag" size={14} className="shrink-0" />
 							<span className="truncate">{herder.task}</span>
 						</Badge>
 					)}
@@ -216,7 +216,7 @@ function SessionCard({ session, depth = 0, lines, tones, parent, tree, toggle, s
 					)}
 					{session.link?.workflowId && (
 						<Badge className="max-w-[240px] shrink-0" title={`Workflow ${session.link.workflowId}`}>
-							<Icon name="branch" size={14} className="shrink-0 opacity-75" />
+							<Icon name="branch" size={14} className="shrink-0" />
 							<span className="truncate">workflow</span>
 						</Badge>
 					)}
@@ -226,7 +226,7 @@ function SessionCard({ session, depth = 0, lines, tones, parent, tree, toggle, s
 					{/* Conversations show a dedicated Conversation chip rather than a folder project chip. */}
 					{session.kind === "conversation" ? (
 						<span
-							className="flex h-5 max-w-[140px] min-w-0 shrink-0 items-center gap-1 rounded-sm bg-soft px-1.5 text-ink/85 sm:max-w-[180px]"
+							className="flex h-5 max-w-[140px] min-w-0 shrink-0 items-center gap-1 rounded-sm bg-soft px-1.5 text-muted sm:max-w-[180px]"
 							data-session-kind="conversation"
 						>
 							<Icon name="message" size={14} className="shrink-0 text-muted max-sm:hidden" />
@@ -234,7 +234,7 @@ function SessionCard({ session, depth = 0, lines, tones, parent, tree, toggle, s
 						</span>
 					) : showProject ? (
 						<span
-							className="flex h-5 max-w-[140px] min-w-0 shrink-0 items-center gap-1 rounded-sm bg-soft px-1.5 text-ink/85 sm:max-w-[180px]"
+							className="flex h-5 max-w-[140px] min-w-0 shrink-0 items-center gap-1 rounded-sm bg-soft px-1.5 text-muted sm:max-w-[180px]"
 							title={session.projectKey ? `${session.project || "—"} (${session.projectKey})` : session.cwd}
 							data-project-label={session.project}
 						>
@@ -418,7 +418,7 @@ function BrowseSection({ title, items, param }: { title: string; items: FilterOp
 									"relative flex h-7 min-w-0 items-center rounded-sm px-2 text-ui transition-colors duration-100",
 									current
 										? "bg-accent-soft font-medium text-ink before:absolute before:inset-y-1 before:left-0 before:w-[2px] before:rounded-full before:bg-accent"
-										: "text-ink/85 hover:bg-hover hover:text-ink",
+										: "text-muted hover:bg-hover hover:text-ink",
 								)}
 								title={item.label}
 								aria-current={current ? "true" : undefined}

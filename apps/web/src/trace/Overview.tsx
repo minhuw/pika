@@ -1224,7 +1224,7 @@ export function Overview({
 							key={row.lane}
 							className={cn(
 								"absolute left-0 -translate-y-1/2 text-meta leading-none whitespace-nowrap",
-								row.lane === "agents" && trace.children.length === 0 ? "text-muted/60" : "text-muted",
+								row.lane === "agents" && trace.children.length === 0 ? "text-subtle" : "text-muted",
 							)}
 							style={{ top: row.lane === "agents" ? (agentRowBox(row, 0).y0 + agentRowBox(row, 0).y1) / 2 : (row.y0 + row.y1) / 2 }}
 						>

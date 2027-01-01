@@ -28,10 +28,10 @@ function SelectionGlyph({ kind, checked }: { kind: OptionRowKind; checked: boole
 			aria-hidden="true"
 			className={cn(
 				"mt-0.5 inline-flex size-4 shrink-0 items-center justify-center rounded-xs border transition-colors",
-				checked ? "border-accent bg-accent text-on-accent" : "border-line-strong bg-page text-transparent",
+				checked ? "border-accent bg-accent text-on-accent" : "border-line-strong bg-page",
 			)}
 		>
-			<Icon name="check" {...uiIcon(14)} />
+			{checked && <Icon name="check" {...uiIcon(14)} />}
 		</span>
 	);
 }
@@ -70,7 +70,7 @@ export function OptionRow({
 			data-slot="option-row"
 			data-selected={checked ? "true" : "false"}
 			className={cn(
-				"group/opt flex w-full cursor-pointer items-start gap-2.5 rounded-sm border px-3 py-2 text-left transition-colors disabled:cursor-default disabled:opacity-60",
+				"group/opt flex w-full cursor-pointer items-start gap-2.5 rounded-sm border px-3 py-2 text-left transition-colors disabled:cursor-default",
 				checked ? "border-ink/45 bg-soft" : "border-line bg-page hover:border-line-strong hover:bg-sidebar/55",
 				className,
 			)}

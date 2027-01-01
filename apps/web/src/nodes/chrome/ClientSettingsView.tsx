@@ -1510,7 +1510,7 @@ export function ClientSettingsView({
 												onClick={() => selectSection(item.id)}
 												className={cn(NAV_ROW_CLS, active && "font-medium text-ink")}
 											>
-												<Icon name={item.icon} {...uiIcon(14)} className={cn("shrink-0", active ? "text-ink" : "opacity-65")} />
+												<Icon name={item.icon} {...uiIcon(14)} className={cn("shrink-0", active ? "text-ink" : "text-subtle")} />
 												<span className="min-w-0 flex-1 truncate">{item.label}</span>
 											</Pressable>
 										);
@@ -1525,14 +1525,14 @@ export function ClientSettingsView({
 					<div className="shrink-0 space-y-0.5 border-t border-line px-2.5 py-2" data-settings-footer="">
 						{onDocs && (
 							<Pressable type="button" variant="row" onClick={onDocs} data-settings-docs="" className={NAV_ROW_CLS}>
-								<Icon name="file" {...uiIcon(14)} className="shrink-0 opacity-65" />
+								<Icon name="file" {...uiIcon(14)} className="shrink-0 text-subtle" />
 								<span className="min-w-0 flex-1 truncate">Documentation</span>
-								<Icon name="external" {...uiIcon(14)} className="shrink-0 opacity-55" />
+								<Icon name="external" {...uiIcon(14)} className="shrink-0 text-subtle" />
 							</Pressable>
 						)}
 						{onSignOut && (
 							<Pressable type="button" variant="row" onClick={onSignOut} data-sign-out="" className={NAV_ROW_CLS}>
-								<Icon name="signOut" {...uiIcon(14)} className="shrink-0 opacity-65" />
+								<Icon name="signOut" {...uiIcon(14)} className="shrink-0 text-subtle" />
 								<span className="min-w-0 flex-1 truncate">Sign out</span>
 							</Pressable>
 						)}

@@ -59,6 +59,8 @@ The scales are closed. A size outside them is a mistake, not a variant.
 - A web link in prose is ink with an underline. Only links into the app are blue.
 - All agents have the same circle, so the name stands beside it or in the label of the control.
 - Text has a contrast of at least 4.5 on every ground it stands on, in both themes.
+- Quieter text and icons use `muted` and `subtle`, never opacity or a part-transparent text colour. Opacity only shows or hides (0 and 100), marks something disabled (`opacity-disabled`), or marks something dragged or on its way out (`opacity-outgoing`).
+- A disabled control fades its text to `faint` (and a solid fill drops to `bg-soft`), never both a colour token and an opacity.
 
 ### Surfaces and motion
 

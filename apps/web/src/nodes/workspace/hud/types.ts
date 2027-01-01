@@ -1,3 +1,4 @@
+import { withAlpha } from "../../../lib/color";
 import type { AgentTelemetrySnapshot as ProtocolAgentTelemetrySnapshot, AgentThinkingLevel, ServiceTier } from "../../contract";
 
 export {
@@ -37,14 +38,12 @@ export interface HudContextRow {
 	label: string;
 	val: number;
 	color: string;
-	opacity: number;
 }
 
 export interface HudContextSegment {
 	key: string;
 	share: number;
 	color: string;
-	opacity: number;
 }
 
 export interface HudContextMap {
@@ -100,10 +99,10 @@ export const TIER_META: Readonly<Record<ServiceTier, { name: string; mult: numbe
 
 /** Canonical left-to-right phase order shared across Waterfall and Tool Stats HUD popovers. */
 export const TURN_WALL_PHASES = [
-	{ key: "ttftMs", label: "TTFT", color: "var(--color-yellow)", opacity: 0.85 },
-	{ key: "thinkingMs", label: "Thinking", color: "var(--color-hud-think)", opacity: 0.85 },
-	{ key: "outputMs", label: "Output", color: "var(--color-ink)", opacity: 0.78 },
-	{ key: "toolMs", label: "Tools", color: "var(--color-signal)", opacity: 0.9 },
+	{ key: "ttftMs", label: "TTFT", color: withAlpha("var(--color-yellow)", 85) },
+	{ key: "thinkingMs", label: "Thinking", color: withAlpha("var(--color-hud-think)", 85) },
+	{ key: "outputMs", label: "Output", color: withAlpha("var(--color-ink)", 78) },
+	{ key: "toolMs", label: "Tools", color: withAlpha("var(--color-signal)", 90) },
 ] as const;
 
 const THINKING_TO_EFFORT: Readonly<Record<AgentThinkingLevel, ChartEffort>> = {

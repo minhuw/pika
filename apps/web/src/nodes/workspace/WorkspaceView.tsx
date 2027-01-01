@@ -1154,7 +1154,7 @@ function TerminalActions({ tab, view }: { tab: TerminalTab; view: WorkspaceViewP
 }
 
 const STRIP_ICON_BUTTON =
-	"flex w-7 shrink-0 items-center justify-center text-muted outline-none hover:bg-hover hover:text-ink focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-[-2px] focus-visible:outline-blue-glyph disabled:opacity-45 disabled:hover:bg-transparent disabled:hover:text-muted";
+	"flex w-7 shrink-0 items-center justify-center text-muted outline-none not-disabled:hover:bg-hover not-disabled:hover:text-ink focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-[-2px] focus-visible:outline-blue-glyph";
 
 function AgentStripButton({
 	label,
@@ -1356,7 +1356,7 @@ function TabItem({
 			className={cn(
 				"group relative flex max-w-[220px] shrink-0 items-center border-r border-line text-meta",
 				active ? "bg-page font-medium text-ink" : "text-muted hover:bg-hover hover:text-ink",
-				isDragging && "opacity-40",
+				isDragging && "opacity-outgoing",
 			)}
 			onKeyDown={(event) => onKeyDown(event, tab.id)}
 			onContextMenu={(event) => {

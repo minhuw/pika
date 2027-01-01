@@ -77,7 +77,7 @@ export function WaterfallPopover({ turns, className }: WaterfallPopoverProps) {
 							<span key={phase.key} className="inline-flex items-center gap-1.5">
 								<span
 									className="inline-block size-[6px] shrink-0 rounded-full"
-									style={{ background: phase.color, opacity: phase.opacity }}
+									style={{ background: phase.color }}
 								/>
 								<span>{phase.label}</span>
 							</span>
@@ -110,7 +110,6 @@ export function WaterfallPopover({ turns, className }: WaterfallPopoverProps) {
 													style={{
 														width: `${((turn[phase.key] / stats.maxMs) * 100).toFixed(2)}%`,
 														background: phase.color,
-														opacity: phase.opacity,
 													}}
 												/>
 											) : null,

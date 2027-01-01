@@ -542,7 +542,7 @@ function InteractiveMarkdownTableView({ parsed }: { parsed: ParsedTable }) {
 														size={14}
 														strokeWidth={UI_ICON_STROKE}
 														absoluteStrokeWidth
-														className="shrink-0 text-subtle opacity-0 transition-opacity group-hover/th:opacity-55"
+														className="shrink-0 text-subtle opacity-0 transition-opacity group-hover/th:opacity-100"
 														aria-hidden="true"
 													/>
 												)}

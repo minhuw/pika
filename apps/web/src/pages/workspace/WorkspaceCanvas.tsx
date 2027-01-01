@@ -872,7 +872,7 @@ function MainCanvas(props: WorkspaceMainCanvasProps) {
 					<Callout tone="red">
 						<span>{actionError ?? ready?.error}</span>
 						{(actionErrorRequestId ?? ready?.errorRequestId) && (
-							<span className="ml-2 font-mono text-meta opacity-80" data-error-request-id={actionErrorRequestId ?? ready?.errorRequestId}>
+							<span className="ml-2 font-mono text-meta text-subtle" data-error-request-id={actionErrorRequestId ?? ready?.errorRequestId}>
 								Request ID: {actionErrorRequestId ?? ready?.errorRequestId}
 							</span>
 						)}
@@ -915,7 +915,7 @@ function MainCanvas(props: WorkspaceMainCanvasProps) {
 										label="Dismiss"
 										size="icon-xs"
 										onClick={() => client.dismissJustPaired(ready.info.id)}
-										className="rounded-xs text-green/80 hover:text-green"
+										className="rounded-xs text-green"
 									>
 										<Icon name="close" size={14} />
 									</IconButton>

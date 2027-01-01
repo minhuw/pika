@@ -450,7 +450,7 @@ function MemoryNoteDrillCard({
 				<div className="flex items-center justify-between gap-2 font-sans text-meta text-muted tnum">
 					<span className="inline-flex min-w-0 items-center gap-1.5">
 						<span className="truncate">{scopeTag}</span>
-						{note.provenance && <span className="shrink-0 opacity-75">{note.provenance}</span>}
+						{note.provenance && <span className="shrink-0 text-subtle">{note.provenance}</span>}
 					</span>
 					<span className="shrink-0">{note.lastUsedAt || note.sessionAction ? `used ${refTime}` : refTime}</span>
 				</div>

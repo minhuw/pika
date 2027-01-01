@@ -300,7 +300,7 @@ function Pane({ terminalId, context, style }: { terminalId: string; context: Vie
 				"relative flex min-h-0 min-w-0 flex-col overflow-hidden",
 				multi && "border",
 				multi && (focused ? "border-accent" : "border-line"),
-				context.moving === terminalId && "opacity-50",
+				context.moving === terminalId && "opacity-outgoing",
 			)}
 			style={style}
 			onPointerDown={focus}

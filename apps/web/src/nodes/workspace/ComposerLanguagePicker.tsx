@@ -126,7 +126,7 @@ export function ComposerLanguagePicker({
 					});
 				}}
 				className={cn(
-					"inline-flex h-7 items-center gap-1.5 rounded-sm px-2 text-ui transition-colors duration-[120ms] outline-none select-none hover:bg-hover focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-solid focus-visible:outline-blue-glyph disabled:opacity-45",
+					"inline-flex h-7 items-center gap-1.5 rounded-sm px-2 text-ui transition-colors duration-[120ms] outline-none select-none hover:bg-hover focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-solid focus-visible:outline-blue-glyph",
 					open && "bg-hover",
 					switched ? "font-medium text-ink" : "text-muted hover:text-ink",
 				)}
@@ -212,7 +212,7 @@ export function ComposerLanguagePicker({
 							type="submit"
 							disabled={!customDraft.trim()}
 							data-language-custom-apply=""
-							className="inline-flex size-6 shrink-0 items-center justify-center rounded-xs bg-ink text-page transition-opacity duration-[120ms] hover:opacity-85 disabled:opacity-30"
+							className="inline-flex size-6 shrink-0 items-center justify-center rounded-xs bg-ink text-page transition-colors duration-[120ms] hover:bg-ink-strong disabled:bg-soft"
 							label="Apply custom language"
 						>
 							<Check {...uiIcon(14)} />

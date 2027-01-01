@@ -272,7 +272,7 @@ describe("ModelCatalogChart algorithms: Pareto, Liang-Barsky collision-free labe
 				id: m.familyId,
 				text: m.short,
 				color: "var(--color-ink)",
-				opacity: 1,
+				alpha: 100,
 				weight: 500,
 				priority: idx,
 				anchors: [

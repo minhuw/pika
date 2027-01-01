@@ -778,7 +778,7 @@ export function OrchestrationInspector({
 									placeholder="Steer running worker…"
 									aria-label="Steer running worker"
 									data-orchestration-steer-input=""
-									className="h-7 min-w-0 flex-1 rounded-sm border border-line-strong bg-raised px-2.5 font-sans text-ui text-ink outline-none placeholder:text-subtle focus:border-blue-glyph disabled:opacity-45"
+									className="h-7 min-w-0 flex-1 rounded-sm border border-line-strong bg-raised px-2.5 font-sans text-ui text-ink outline-none placeholder:text-subtle focus:border-blue-glyph"
 								/>
 								<Button
 									type="submit"

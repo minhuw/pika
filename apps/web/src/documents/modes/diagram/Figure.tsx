@@ -47,7 +47,7 @@ export function Figure({
 		// As the layout measures: without what a browser, or a rule for the whole page, puts between letters.
 		<g style={{ fontKerning: "none", fontVariantLigatures: "none", textAutospace: "no-autospace" }}>
 			{elements.map((el) => (
-				<g key={el.id} opacity={el.id === DRAFT ? 0.6 : undefined}>
+				<g key={el.id} style={el.id === DRAFT ? { opacity: "var(--opacity-outgoing)" } : undefined}>
 					<ElementView
 						el={el}
 						theme={theme}

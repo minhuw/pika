@@ -58,7 +58,7 @@ export const ARC_HOLD_THRESHOLD_MS = 180;
 export const CTRL_HOLD_THRESHOLD_MS = 250;
 
 const SPRING_TRANSITION =
-	"transform 220ms cubic-bezier(0.22, 1, 0.36, 1), opacity 160ms ease, background-color 140ms ease, border-color 140ms ease, box-shadow 200ms cubic-bezier(0.22, 1, 0.36, 1)";
+	"transform 220ms cubic-bezier(0.22, 1, 0.36, 1), background-color 140ms ease, border-color 140ms ease, box-shadow 200ms cubic-bezier(0.22, 1, 0.36, 1)";
 
 function prefersReducedMotion(): boolean {
 	if (typeof window === "undefined" || typeof window.matchMedia !== "function") return false;
@@ -529,7 +529,6 @@ export function ModeArcSwitcher({
 						const scale = isFocus ? 1.08 : dist === 1 ? 0.97 : 0.9;
 						const lift = isFocus ? -10 : dist === 1 ? -2 : 5;
 						const rot = isFocus ? 0 : (idx - (order.length - 1) / 2) * 3;
-						const opacity = isFocus ? 1 : dist === 1 ? 0.92 : 0.78;
 						const dotRingColor = isFocus ? "var(--color-ink)" : "var(--color-float)";
 
 						return (
@@ -552,7 +551,6 @@ export function ModeArcSwitcher({
 								)}
 								style={{
 									transform: `translateY(${lift}px) scale(${scale}) rotate(${rot}deg)`,
-									opacity,
 									transition: reducedMotion ? "none" : SPRING_TRANSITION,
 									background: isFocus ? "var(--color-ink)" : "var(--color-float)",
 									color: isFocus ? "var(--color-page)" : "var(--color-ink)",

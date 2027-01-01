@@ -9,7 +9,7 @@ import { RadioGroup as RadioGroupPrimitive } from "@base-ui/react/radio-group";
 import { cn } from "./utils";
 
 const RADIO_ITEM_BASE =
-	"relative flex size-3.5 shrink-0 cursor-pointer items-center justify-center rounded-full border border-line-strong bg-raised outline-none transition-colors duration-(--dur-fast) focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-blue-glyph data-checked:border-ink data-disabled:cursor-default data-disabled:opacity-45";
+	"relative flex size-3.5 shrink-0 cursor-pointer items-center justify-center rounded-full border border-line-strong bg-raised text-ink outline-none transition-colors duration-(--dur-fast) focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-blue-glyph data-checked:border-ink data-disabled:cursor-default data-disabled:border-faint data-disabled:bg-soft data-disabled:text-faint";
 
 function RadioGroup<Value = string>({ className, ...props }: RadioGroupPrimitive.Props<Value>) {
 	return (
@@ -28,7 +28,7 @@ function RadioGroupItem<Value = string>({ className, children, ...props }: Radio
 			className={typeof className === "function" ? (state) => cn(RADIO_ITEM_BASE, className(state)) : cn(RADIO_ITEM_BASE, className)}
 			{...props}
 		>
-			<RadioPrimitive.Indicator data-slot="radio-group-indicator" className="flex size-1.5 rounded-full bg-ink" />
+			<RadioPrimitive.Indicator data-slot="radio-group-indicator" className="flex size-1.5 rounded-full bg-current" />
 			{children}
 		</RadioPrimitive.Root>
 	);

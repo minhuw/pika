@@ -182,9 +182,9 @@ export function SandboxStatusPill({
 
 	const toneClass =
 		tone === "blocked"
-			? "bg-red-soft text-red hover:opacity-90"
+			? "bg-red-soft text-red hover:bg-red-soft-hover"
 			: tone === "off"
-				? "bg-yellow-soft text-yellow hover:opacity-90"
+				? "bg-yellow-soft text-yellow hover:bg-yellow-soft-hover"
 				: "bg-soft text-muted hover:bg-hover hover:text-ink";
 
 	const projectGrants: readonly SandboxGrant[] = statusData?.projectGrants ?? [];
@@ -220,11 +220,11 @@ export function SandboxStatusPill({
 				)}
 			>
 				{locked ? (
-					<Lock {...uiIcon(14)} className="shrink-0 opacity-80" />
+					<Lock {...uiIcon(14)} className="shrink-0" />
 				) : blocked ? (
 					<ShieldAlert {...uiIcon(14)} className="shrink-0" />
 				) : (
-					<Shield {...uiIcon(14)} className="shrink-0 opacity-80" />
+					<Shield {...uiIcon(14)} className="shrink-0" />
 				)}
 				<span className="whitespace-nowrap">{pillLabel}</span>
 			</Pressable>

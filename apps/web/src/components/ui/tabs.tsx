@@ -24,7 +24,7 @@ const tabsListVariants = cva("relative flex min-w-0 shrink-0 items-center", {
 });
 
 const tabsTabVariants = cva(
-	"inline-flex shrink-0 cursor-pointer items-center justify-center gap-1.5 whitespace-nowrap transition-colors duration-(--dur-fast) outline-none select-none disabled:pointer-events-none disabled:opacity-45 data-disabled:pointer-events-none data-disabled:opacity-45 motion-reduce:transition-none",
+	"inline-flex shrink-0 cursor-pointer items-center justify-center gap-1.5 whitespace-nowrap transition-colors duration-(--dur-fast) outline-none select-none disabled:pointer-events-none disabled:text-faint disabled:[&_*]:text-faint data-disabled:pointer-events-none data-disabled:text-faint data-disabled:[&_*]:text-faint data-active:disabled:text-faint data-active:data-disabled:text-faint motion-reduce:transition-none",
 	{
 		variants: {
 			variant: {

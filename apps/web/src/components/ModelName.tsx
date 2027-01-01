@@ -45,7 +45,7 @@ type MakerEntry = { maker: string; text: string; mark: (id: string, mono: boolea
 const MAKERS: Partial<Record<ModelMaker, MakerEntry>> = {
 	openai: {
 		maker: "OpenAI",
-		text: "text-ink/80",
+		text: "text-ink",
 		mark: () => (
 			<path
 				fillRule="evenodd"
@@ -95,7 +95,7 @@ const MAKERS: Partial<Record<ModelMaker, MakerEntry>> = {
 	},
 	grok: {
 		maker: "xAI",
-		text: "text-ink/80",
+		text: "text-ink",
 		mark: () => (
 			<path
 				fillRule="evenodd"
@@ -116,7 +116,7 @@ const MAKERS: Partial<Record<ModelMaker, MakerEntry>> = {
 	},
 	kimi: {
 		maker: "Moonshot AI",
-		text: "text-ink/80",
+		text: "text-ink",
 		mark: (_, mono) => (
 			<>
 				<path
@@ -132,7 +132,7 @@ const MAKERS: Partial<Record<ModelMaker, MakerEntry>> = {
 	},
 	zai: {
 		maker: "Z.ai",
-		text: "text-ink/80",
+		text: "text-ink",
 		mark: () => (
 			<path
 				fillRule="evenodd"
@@ -147,10 +147,10 @@ const MAKER_TEXT_CLASS: Partial<Record<ModelMaker, string>> = {
 	claude: "text-model-claude",
 	gemini: "text-model-gemini",
 	deepseek: "text-model-deepseek",
-	openai: "text-ink/80",
-	grok: "text-ink/80",
-	kimi: "text-ink/80",
-	zai: "text-ink/80",
+	openai: "text-ink",
+	grok: "text-ink",
+	kimi: "text-ink",
+	zai: "text-ink",
 	qwen: "text-model-qwen",
 	minimax: "text-model-minimax",
 	mistral: "text-model-mistral",
@@ -166,7 +166,7 @@ export function hasModelMark(model: string): boolean {
 export function modelTextClass(model: string): string | undefined {
 	const known = canonicalModelMaker(model);
 	if (!known) return undefined;
-	return MAKER_TEXT_CLASS[known] ?? (isModelLogoMaker(known) ? "text-ink/80" : undefined);
+	return MAKER_TEXT_CLASS[known] ?? (isModelLogoMaker(known) ? "text-ink" : undefined);
 }
 
 /**
@@ -182,7 +182,7 @@ export function ModelName({ model, keepName = false, className }: { model: strin
 	const logo = known && isModelLogoMaker(known) ? known : undefined;
 	if (!known || (!entry && !logo)) return <span className={cn("min-w-0 shrink truncate", className)}>{model}</span>;
 	const maker = entry?.maker ?? modelMakerOwner(known);
-	const text = MAKER_TEXT_CLASS[known] ?? entry?.text ?? "text-ink/80";
+	const text = MAKER_TEXT_CLASS[known] ?? entry?.text ?? "text-ink";
 	return (
 		<span className={cn("flex min-w-0 shrink items-center gap-1", text, className)} title={`${model}, by ${maker}`}>
 			<span className={cn("min-w-0 truncate", !keepName && "max-sm:sr-only")}>{model}</span>

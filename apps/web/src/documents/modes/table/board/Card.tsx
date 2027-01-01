@@ -54,7 +54,7 @@ export function Card({
 				className={cn(
 					"block h-full w-full rounded-sm border border-line bg-raised p-2 text-ui outline-none select-none focus-visible:outline-2 focus-visible:outline-solid focus-visible:-outline-offset-2 focus-visible:outline-blue-glyph",
 					isSelected ? "border-accent" : "hover:border-line-strong",
-					(carried || row.deleted) && "opacity-50",
+					(carried || row.deleted) && "opacity-outgoing",
 					markLook(marks.row),
 				)}
 				data-card={row.id}

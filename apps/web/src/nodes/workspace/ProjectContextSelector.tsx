@@ -91,7 +91,7 @@ export function ProjectContextSelector({
 						compact ? "max-w-[180px]" : "max-w-[240px]",
 					)}
 				>
-					<Icon name="tokens" {...uiIcon(14)} className="shrink-0 opacity-80" />
+					<Icon name="tokens" {...uiIcon(14)} className="shrink-0 text-subtle" />
 					<span className="min-w-0 truncate">{label}</span>
 				</span>
 			</div>
@@ -149,7 +149,7 @@ export function ProjectContextSelector({
 						<Icon
 							name={variant === "quiet" ? "folder" : "tokens"}
 							{...uiIcon(14)}
-							className={cn("shrink-0", variant === "quiet" ? "opacity-80" : "text-muted")}
+							className={cn("shrink-0", variant === "quiet" ? "text-subtle" : "text-muted")}
 						/>
 						<SelectValue placeholder="Choose project…" />
 					</span>
@@ -179,7 +179,7 @@ export function ProjectContextSelector({
 									aria-label="Manage projects"
 									title="Manage projects and repository links"
 									data-project-context-manage=""
-									className="flex h-7 w-full items-center rounded-sm px-2 text-left text-meta text-muted transition-colors duration-[120ms] outline-none hover:bg-hover hover:text-ink focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-blue-glyph disabled:opacity-45"
+									className="flex h-7 w-full items-center rounded-sm px-2 text-left text-meta text-muted transition-colors duration-[120ms] outline-none hover:bg-hover hover:text-ink focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-blue-glyph"
 									variant="row"
 								>
 									Manage projects…

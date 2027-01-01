@@ -245,7 +245,7 @@ export function ToolCardOutputSection({
 	const tooManyChars = expanded && output.length > DISPLAY_CHAR_LIMIT && !showAllChars;
 	const renderedFull = tooManyChars ? output.slice(0, DISPLAY_CHAR_LIMIT) : output;
 
-	const preClass = cn("m-0 font-mono text-meta whitespace-pre-wrap break-words", isError ? "text-ink" : "text-ink/90");
+	const preClass = "m-0 font-mono text-meta whitespace-pre-wrap break-words text-ink";
 
 	// Empty success output with no custom body or footer: single slim recessed strip (`Output · No output` + badge).
 	if (!isError && !hasOutputText && !customBody && !footer) {
@@ -420,7 +420,7 @@ export function ToolCardOutputSection({
 						{filterResult.matches.slice(0, 500).map((item) => (
 							<div key={item.lineNo} className="flex items-start gap-2.5">
 								<span className="w-[4ch] shrink-0 select-none text-right text-meta text-subtle tnum">{item.lineNo}</span>
-								<span className={cn("min-w-0 flex-1 whitespace-pre-wrap break-words", isError ? "text-ink" : "text-ink/90")}>
+								<span className="min-w-0 flex-1 whitespace-pre-wrap break-words text-ink">
 									{filterResult.matcher ? renderHighlightedLine(item.text, filterResult.matcher) : item.text}
 								</span>
 							</div>

@@ -430,7 +430,7 @@ function buildHeaderParts({
 					<div
 						className={cn(
 							"line-clamp-3 text-talk [overflow-wrap:anywhere]",
-							record.kind === "llm" && record.error ? "text-red" : "text-ink/80",
+							record.kind === "llm" && record.error ? "text-red" : "text-muted",
 						)}
 					>
 						{text}
@@ -492,7 +492,7 @@ function buildHeaderParts({
 		const { child } = target;
 		bullet = <KindBullet family="agent" size={16} />;
 		name = child.agentType ?? "subagent";
-		summary = <div className="text-ui text-ink/80">{child.description ?? child.title}</div>;
+		summary = <div className="text-ui text-muted">{child.description ?? child.title}</div>;
 		status = <DurationStatus ms={spanBetween(child.startedAt, child.lastAt)} />;
 		tags = (
 			<Tags>
@@ -664,7 +664,7 @@ export const Inspector = memo(
 					{record?.kind === "llm" && record.text ? (
 						<p className="text-talk">{record.text}</p>
 					) : record ? (
-						<p className={cn("text-ink/80 [overflow-wrap:anywhere]", recordFamily(record) === "agent" ? "text-talk" : "mono text-meta")}>
+						<p className={cn("text-ink [overflow-wrap:anywhere]", recordFamily(record) === "agent" ? "text-talk" : "mono text-meta")}>
 							{recordSummary(record) || recordName(record)}
 						</p>
 					) : null}

@@ -96,8 +96,8 @@ const TONE_CLASS: Record<PillTone, string> = {
 	neutral: "bg-soft text-muted hover:bg-hover hover:text-ink",
 	ok: "bg-soft text-muted hover:bg-hover hover:text-ink",
 	accent: "bg-blue/10 text-blue hover:bg-blue/15",
-	warn: "bg-yellow-soft text-yellow hover:opacity-90",
-	danger: "bg-red-soft text-red hover:opacity-90",
+	warn: "bg-yellow-soft text-yellow hover:bg-yellow-soft-hover",
+	danger: "bg-red-soft text-red hover:bg-red-soft-hover",
 };
 
 const STATUS_BAR_TONE_CLASS: Record<PillTone, string> = {
@@ -262,7 +262,7 @@ export function LspStatusPill({
 								})
 							}
 							data-lsp-action="install"
-							className="flex h-7 w-full items-center gap-2 rounded-xs px-2 text-left text-ui font-medium text-ink transition-colors hover:bg-hover disabled:opacity-45"
+							className="flex h-7 w-full items-center gap-2 rounded-xs px-2 text-left text-ui font-medium text-ink transition-colors hover:bg-hover"
 							variant="row"
 						>
 							<Download {...uiIcon(14)} className="shrink-0 text-muted" />
@@ -281,7 +281,7 @@ export function LspStatusPill({
 								})
 							}
 							data-lsp-action="trust"
-							className="flex h-7 w-full items-center gap-2 rounded-xs px-2 text-left text-ui font-medium text-ink transition-colors hover:bg-hover disabled:opacity-45"
+							className="flex h-7 w-full items-center gap-2 rounded-xs px-2 text-left text-ui font-medium text-ink transition-colors hover:bg-hover"
 							variant="row"
 						>
 							<ShieldAlert {...uiIcon(14)} className="shrink-0 text-yellow" />
@@ -300,7 +300,7 @@ export function LspStatusPill({
 								})
 							}
 							data-lsp-action="claim"
-							className="flex h-7 w-full items-center gap-2 rounded-xs px-2 text-left text-ui font-medium text-ink transition-colors hover:bg-hover disabled:opacity-45"
+							className="flex h-7 w-full items-center gap-2 rounded-xs px-2 text-left text-ui font-medium text-ink transition-colors hover:bg-hover"
 							variant="row"
 						>
 							<CheckCircle2 {...uiIcon(14)} className="shrink-0 text-muted" />
@@ -319,7 +319,7 @@ export function LspStatusPill({
 								})
 							}
 							data-lsp-action="recheck"
-							className="flex h-7 w-full items-center gap-2 rounded-xs px-2 text-left text-ui font-medium text-ink transition-colors hover:bg-hover disabled:opacity-45"
+							className="flex h-7 w-full items-center gap-2 rounded-xs px-2 text-left text-ui font-medium text-ink transition-colors hover:bg-hover"
 							variant="row"
 						>
 							<RefreshCw {...uiIcon(14)} className="shrink-0 text-muted" />
@@ -336,7 +336,7 @@ export function LspStatusPill({
 								setOpen(false);
 							}}
 							data-lsp-action="fix-with-agent"
-							className="flex h-7 w-full items-center gap-2 rounded-xs px-2 text-left text-ui font-medium text-ink transition-colors hover:bg-hover disabled:opacity-45"
+							className="flex h-7 w-full items-center gap-2 rounded-xs px-2 text-left text-ui font-medium text-ink transition-colors hover:bg-hover"
 							variant="row"
 						>
 							<Sparkles {...uiIcon(14)} className="shrink-0 text-muted" />
@@ -355,7 +355,7 @@ export function LspStatusPill({
 								})
 							}
 							data-lsp-action="reopen"
-							className="flex h-7 w-full items-center gap-2 rounded-xs px-2 text-left text-ui font-medium text-ink transition-colors hover:bg-hover disabled:opacity-45"
+							className="flex h-7 w-full items-center gap-2 rounded-xs px-2 text-left text-ui font-medium text-ink transition-colors hover:bg-hover"
 							variant="row"
 						>
 							<RefreshCw {...uiIcon(14)} className="shrink-0 text-muted" />
@@ -374,7 +374,7 @@ export function LspStatusPill({
 								})
 							}
 							data-lsp-action="restart"
-							className="flex h-7 w-full items-center gap-2 rounded-xs px-2 text-left text-ui text-muted transition-colors hover:bg-hover hover:text-ink disabled:opacity-45"
+							className="flex h-7 w-full items-center gap-2 rounded-xs px-2 text-left text-ui text-muted transition-colors hover:bg-hover hover:text-ink"
 							variant="row"
 						>
 							<RefreshCw {...uiIcon(14)} className="shrink-0" />

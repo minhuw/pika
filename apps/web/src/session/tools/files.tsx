@@ -39,8 +39,8 @@ export function ReadTool({ call, result }: ToolRenderProps) {
 }
 
 const DIFF_STYLE: Record<DiffLine["kind"], { sign: string; row: string; gutter: string; code: string }> = {
-	add: { sign: "+", row: "bg-green-soft", gutter: "border-green/20 text-green/75", code: "text-green" },
-	del: { sign: "-", row: "bg-red-soft", gutter: "border-red/20 text-red/75", code: "text-red" },
+	add: { sign: "+", row: "bg-green-soft", gutter: "border-green/20 text-green", code: "text-green" },
+	del: { sign: "-", row: "bg-red-soft", gutter: "border-red/20 text-red", code: "text-red" },
 	context: { sign: " ", row: "", gutter: "border-line/60 text-subtle", code: "text-ink" },
 };
 
@@ -79,7 +79,7 @@ export function DiffView({ lines }: { lines: DiffLine[] }) {
 							{newLabel}
 						</span>
 						<span className={cn("min-w-0 flex-1 px-2.5", skipped ? "text-muted italic" : style.code)} data-diff-line={line.kind}>
-							<span className="mr-2 inline-block w-3 select-none opacity-75">{style.sign}</span>
+							<span className="mr-2 inline-block w-3 select-none">{style.sign}</span>
 							{line.text}
 						</span>
 					</div>

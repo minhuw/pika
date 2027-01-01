@@ -14,6 +14,7 @@ import { syncPhase } from "../nodes/workspace/status";
 import type { AgentInfo, AgentTelemetrySnapshot } from "../nodes/contract";
 import { uiIcon } from "./icons";
 import { ModelLogo } from "./model-icons/registry";
+import { withAlpha } from "../lib/color";
 import { cn } from "./ui";
 
 export { ringOf } from "../nodes/workspace/agentRing";
@@ -165,8 +166,8 @@ export function AgentRingGlyph({ ring, subagents }: { ring: AgentRing; subagents
 					{svg(full("track"))}
 					{svg(
 						<>
-							<path d={arc(0, 36)} opacity="0.3" />
-							<path d={arc(36, 72)} opacity="0.6" />
+							<path d={arc(0, 36)} style={{ stroke: withAlpha("currentColor", 30) }} />
+							<path d={arc(36, 72)} style={{ stroke: withAlpha("currentColor", 60) }} />
 							<path d={arc(72, 126)} strokeLinecap="round" />
 						</>,
 						"m",
@@ -185,7 +186,7 @@ export function AgentRingGlyph({ ring, subagents }: { ring: AgentRing; subagents
 		case "quota":
 			return (
 				<>
-					{svg(<path d={arc(-128, 128)} strokeLinecap="round" opacity="0.75" />)}
+					{svg(<path d={arc(-128, 128)} strokeLinecap="round" style={{ stroke: withAlpha("currentColor", 75) }} />)}
 					{svg(
 						<>
 							<path d={arc(-150, -112)} className="gear" strokeLinecap="round" />

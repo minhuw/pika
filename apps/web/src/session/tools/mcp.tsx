@@ -445,7 +445,7 @@ function McpParamRow({
 			}
 		}
 		return (
-			<pre className="m-0 max-h-[180px] overflow-auto font-mono text-meta whitespace-pre-wrap break-words text-ink/90">
+			<pre className="m-0 max-h-[180px] overflow-auto font-mono text-meta whitespace-pre-wrap break-words text-ink">
 				{serializeParamCopyValue(value)}
 			</pre>
 		);

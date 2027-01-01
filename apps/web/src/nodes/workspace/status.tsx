@@ -104,7 +104,7 @@ export function WorkingRing({ size = 12, className }: WorkingRingProps) {
 			className={cn("ws-working-ring block shrink-0 text-blue-glyph motion-reduce:animate-none", className)}
 			onAnimationStart={syncPhase}
 		>
-			<circle cx="6" cy="6" r="4.4" stroke="currentColor" strokeOpacity="0.2" strokeWidth="1.5" className="motion-reduce:opacity-45" />
+			<circle cx="6" cy="6" r="4.4" stroke="currentColor" strokeOpacity="0.2" strokeWidth="1.5" />
 			<circle
 				cx="6"
 				cy="6"
@@ -113,7 +113,6 @@ export function WorkingRing({ size = 12, className }: WorkingRingProps) {
 				strokeWidth="1.5"
 				strokeLinecap="round"
 				strokeDasharray="19 28"
-				className="motion-reduce:opacity-75"
 			/>
 		</svg>
 	);

@@ -123,7 +123,7 @@ function GoalBanner({ goal }: { goal: AgentGoalState }) {
 		<section data-agent-goal="" data-goal-state={goal.state} aria-label="Goal" className="mb-4 rounded-sm bg-soft px-4 py-3">
 			<div className="flex min-w-0 flex-wrap items-center gap-x-2.5 gap-y-1">
 				<span className="inline-flex items-center gap-1.5 text-meta font-medium text-muted">
-					<Target {...uiIcon(14)} className="shrink-0 opacity-80" />
+					<Target {...uiIcon(14)} className="shrink-0 text-subtle" />
 					<span>Goal</span>
 				</span>
 				<StatusLabel tone={tone} pulse={goal.state === "active"} data-goal-state-label={goal.state}>

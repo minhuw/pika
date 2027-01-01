@@ -43,7 +43,7 @@ export function HudContextBar({
 							key={seg.key}
 							data-hud-ctx-segment={seg.key}
 							className="h-full min-w-0"
-							style={{ width: `${(seg.share * 100).toFixed(3)}%`, background: seg.color, opacity: seg.opacity }}
+							style={{ width: `${(seg.share * 100).toFixed(3)}%`, background: seg.color }}
 						/>
 					))}
 				</span>
@@ -54,7 +54,6 @@ export function HudContextBar({
 
 function HudBreakdownRow(props: {
 	color: string;
-	opacity?: number;
 	label: string;
 	right: ReactNode;
 	rowKey?: string;
@@ -71,7 +70,7 @@ function HudBreakdownRow(props: {
 				<span className="inline-flex min-w-0 items-center gap-2 text-muted transition-colors group-hover/row:text-ink">
 					<span
 						className="inline-block h-2.5 w-[2.5px] shrink-0 rounded-full"
-						style={{ background: props.color, ...(props.opacity !== undefined ? { opacity: props.opacity } : {}) }}
+						style={{ background: props.color }}
 					/>
 					<span className="truncate">{props.label}</span>
 				</span>
@@ -90,7 +89,7 @@ function HudBreakdownRow(props: {
 			<span className="inline-flex items-center gap-2 text-muted">
 				<span
 					className="inline-block h-2.5 w-[2.5px] rounded-full"
-					style={{ background: props.color, ...(props.opacity !== undefined ? { opacity: props.opacity } : {}) }}
+					style={{ background: props.color }}
 				/>
 				<span>{props.label}</span>
 			</span>
@@ -176,7 +175,7 @@ export function HudContextPanel({
 						data-hud-compacting={compacting ? "true" : undefined}
 						data-context-usage-meter=""
 						className={cn(
-							"group/compact relative inline-flex h-6 shrink-0 items-center gap-1.5 overflow-hidden rounded-sm px-2 text-meta font-medium transition-[background-color,color,scale] duration-(--dur-micro) ease-(--ease-standard) outline-none focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-solid focus-visible:outline-blue-glyph active:scale-[var(--scale-press)] disabled:cursor-not-allowed disabled:opacity-60 motion-reduce:transition-none",
+							"group/compact relative inline-flex h-6 shrink-0 items-center gap-1.5 overflow-hidden rounded-sm px-2 text-meta font-medium transition-[background-color,color,scale] duration-(--dur-micro) ease-(--ease-standard) outline-none focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-solid focus-visible:outline-blue-glyph active:scale-[var(--scale-press)] disabled:cursor-not-allowed motion-reduce:transition-none",
 							compacting
 								? "bg-soft text-muted"
 								: (contextMap.rawPct ?? 0) >= 75
@@ -221,7 +220,6 @@ export function HudContextPanel({
 									key={row.key}
 									rowKey={row.key}
 									color={row.color}
-									opacity={row.opacity}
 									label={row.label}
 									onClick={
 										onSelectContextCategory
