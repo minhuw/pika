@@ -13,8 +13,6 @@ const EXCEPTIONS: Record<string, string> = {
 	'main.tsx "./DevAgentation"': "left out of builds",
 	'documents/dev/DocumentsDev.tsx "./sampleMode"': "left out of builds",
 	'documents/dev/DocumentsDev.tsx "@pika/docs-table/memory"': "left out of builds",
-	"nodes/ghostty.ts fsSpec": "Node only, for tests",
-	"nodes/ghostty.ts modSpec": "Node only, for tests",
 };
 
 /** The names of the calls around a place in the code, from the inside out. */

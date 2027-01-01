@@ -3,16 +3,16 @@ import { Terminal } from "@gkoreli/ghostty-vt-js";
 import { act, render } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { NodeChannel } from "../src/nodes/channel";
-import { type FontSet, followFonts, MONO_FONT_FAMILY, SYMBOLS_FONT } from "../src/nodes/fonts";
-import * as ghosttyHelpers from "../src/nodes/ghostty";
+import { type FontSet, MONO_FONT_FAMILY, SYMBOLS_FONT, waitForTerminalFonts } from "../src/nodes/fonts";
 import { TERMINAL_OPTIONS, TerminalView } from "../src/nodes/TerminalView";
+import { createCanvas2dStub } from "./setup";
 import { DEFAULT_HOME, makeTerminal } from "./support/workspace";
 
 class FakeFonts implements FontSet {
 	loaded = false;
 	loads: string[] = [];
 	#pending: { resolve: () => void; reject: (error: Error) => void }[] = [];
-	#listeners = new Set<() => void>();
+	#listeners = new Set<(event: Event) => void>();
 	load = (font: string) => (this.loads.push(font), new Promise<void>((resolve, reject) => this.#pending.push({ resolve, reject })));
 	check = () => this.loaded;
 	addEventListener = (_: "loadingdone", fn: () => void) => {
@@ -29,8 +29,9 @@ class FakeFonts implements FontSet {
 		for (const p of this.#pending.splice(0)) error ? p.reject(error) : p.resolve();
 		await Promise.resolve().then(() => {});
 	}
-	loadingDone = () => {
-		for (const fn of this.#listeners) fn();
+	loadingDone = (family: string = SYMBOLS_FONT) => {
+		const event = Object.assign(new Event("loadingdone"), { fontfaces: [{ family }] });
+		for (const fn of this.#listeners) fn(event);
 	};
 }
 
@@ -67,32 +68,25 @@ describe("the symbols font", () => {
 	});
 });
 
-describe("followFonts", () => {
+describe("waitForTerminalFonts", () => {
 	afterEach(() => {
 		vi.useRealTimers();
 		vi.restoreAllMocks();
 	});
 	const start = (timeout?: number) => {
 		const fonts = new FakeFonts(),
-			ready = vi.fn(),
-			changed = vi.fn();
-		return { fonts, ready, changed, stop: followFonts(fonts, 13, { ready, changed }, timeout) };
+			ready = vi.fn();
+		return { fonts, ready, stop: waitForTerminalFonts(fonts, 13, ready, timeout) };
 	};
-	it("opens once the fonts load, then reports each later face", async () => {
-		const { fonts, ready, changed, stop } = start();
+	it("opens once the fonts load", async () => {
+		const { fonts, ready } = start();
 		expect(fonts.loads).toEqual([
 			'13px "Google Sans Code", ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas',
 			'13px "Symbols Nerd Font Mono"',
 		]);
-		fonts.loadingDone();
-		expect([ready.mock.calls.length, changed.mock.calls.length]).toEqual([0, 0]);
+		expect(ready).not.toHaveBeenCalled();
 		await fonts.finish();
 		expect(ready).toHaveBeenCalledTimes(1);
-		fonts.loadingDone();
-		expect(changed).toHaveBeenCalledTimes(1);
-		stop();
-		fonts.loadingDone();
-		expect([changed.mock.calls.length, fonts.listening]).toEqual([1, 0]);
 	});
 	it.each([
 		["the font is already loaded", () => Object.assign(new FakeFonts(), { loaded: true })],
@@ -100,21 +94,19 @@ describe("followFonts", () => {
 	])("opens at once when %s", (_label, make) => {
 		const fonts = make(),
 			ready = vi.fn();
-		followFonts(fonts, 13, { ready, changed: () => {} });
+		waitForTerminalFonts(fonts, 13, ready);
 		expect(ready).toHaveBeenCalledTimes(1);
 		if (fonts) expect(fonts.loads).toEqual([]);
 	});
-	it("opens without the fonts when they are slow, and redraws when they come", async () => {
+	it("opens only once even when the fonts arrive after the timeout", async () => {
 		vi.useFakeTimers();
-		const { fonts, ready, changed } = start(500);
+		const { fonts, ready } = start(500);
 		vi.advanceTimersByTime(499);
 		expect(ready).not.toHaveBeenCalled();
 		vi.advanceTimersByTime(1);
 		expect(ready).toHaveBeenCalledTimes(1);
 		await fonts.finish();
 		expect(ready).toHaveBeenCalledTimes(1);
-		fonts.loadingDone();
-		expect(changed).toHaveBeenCalledTimes(1);
 	});
 	it("opens, and says so, when a font fails to load", async () => {
 		const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
@@ -146,9 +138,11 @@ describe("TerminalView fonts", () => {
 	afterEach(() => {
 		delete (document as { fonts?: unknown }).fonts;
 	});
-	it("opens the terminal after its fonts load and rebuilds its font atlas, not remounts it, for a late face", async () => {
+	it("remeasures the open terminal for a late terminal font and ignores unrelated faces", async () => {
 		const open = vi.spyOn(Terminal.prototype, "open");
-		const rebuild = vi.spyOn(ghosttyHelpers, "rebuildFontAtlas");
+		const context = createCanvas2dStub();
+		const measure = vi.spyOn(context, "measureText");
+		vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockImplementation((kind) => (kind === "2d" ? context : null));
 		const view = render(
 			<TerminalView
 				channel={channel}
@@ -166,10 +160,16 @@ describe("TerminalView fonts", () => {
 			view.container.querySelector("[data-terminal-host] canvas") !== null,
 			view.container.querySelector("[data-terminal-host] textarea") !== null,
 		]).toEqual([1, true, true]);
-		act(() => fonts.loadingDone());
-		expect([rebuild.mock.calls.length, open.mock.calls.length]).toEqual([1, 1]);
+		measure.mockClear();
+		act(() => fonts.loadingDone("Unrelated Font"));
+		expect(measure).not.toHaveBeenCalled();
+		act(() => fonts.loadingDone(SYMBOLS_FONT));
+		expect(measure).toHaveBeenCalled();
+		expect(open).toHaveBeenCalledTimes(1);
 		view.unmount();
-		fonts.loadingDone();
-		expect([rebuild.mock.calls.length, fonts.listening]).toEqual([1, 0]);
+		measure.mockClear();
+		fonts.loadingDone(SYMBOLS_FONT);
+		expect(measure).not.toHaveBeenCalled();
+		expect(fonts.listening).toBe(0);
 	});
 });

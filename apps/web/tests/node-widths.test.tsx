@@ -18,8 +18,8 @@ afterEach(() => {
 });
 
 async function cursorAfter(text: string, graphemeWidthMethod: "unicode" | "legacy" = GRAPHEME_WIDTH_METHOD, cols = 40): Promise<number> {
-	const ghostty = await ensureGhostty();
-	const term = new Terminal({ ...TERMINAL_OPTIONS, ghostty, cols, rows: 3, graphemeWidthMethod, renderer: "canvas" });
+	await ensureGhostty();
+	const term = new Terminal({ ...TERMINAL_OPTIONS, cols, rows: 3, graphemeWidthMethod, renderer: "canvas" });
 	const host = document.createElement("div");
 	document.body.append(host);
 	cleanupList.push({ term, host });
@@ -66,8 +66,8 @@ describe("terminal widths", () => {
 		expect(await cursorAfter("👍🏽", "legacy")).toBeGreaterThan(2);
 	});
 	it("right-align pi's footer: the line ends at the right edge", async () => {
-		const ghostty = await ensureGhostty();
-		const term = new Terminal({ ...TERMINAL_OPTIONS, ghostty, cols: 40, rows: 3, renderer: "canvas" });
+		await ensureGhostty();
+		const term = new Terminal({ ...TERMINAL_OPTIONS, cols: 40, rows: 3, renderer: "canvas" });
 		const host = document.createElement("div");
 		document.body.append(host);
 		cleanupList.push({ term, host });

@@ -4,9 +4,13 @@ import { cleanup } from "@testing-library/react";
 import { afterEach, beforeEach, vi } from "vitest";
 import { installMatchMedia } from "./support/media";
 
-// Lazy WASM byte reader for jsdom terminal tests so non-terminal test workers pay zero WASM/import overhead.
-const require = createRequire(import.meta.url);
-globalThis.__PIKA_READ_GHOSTTY_WASM_FOR_TEST__ = () => readFileSync(require.resolve("@gkoreli/ghostty-vt-js/wasm"));
+// jsdom cannot fetch Vite's WASM URL. Initialize the real engine lazily in workers that import the loader.
+vi.mock("@gkoreli/ghostty-vt-js/init", async (importOriginal) => {
+	const loader = await importOriginal<typeof import("@gkoreli/ghostty-vt-js/init")>();
+	const bytes = readFileSync(createRequire(import.meta.url).resolve("@gkoreli/ghostty-vt-js/wasm"));
+	await loader.init(new WebAssembly.Module(new Uint8Array(bytes)));
+	return loader;
+});
 
 /** Minimal Canvas2D stub for jsdom (`measureCellWithCanvas` and `CanvasRenderer` in `@gkoreli/ghostty-vt-js`). */
 export function createCanvas2dStub(): CanvasRenderingContext2D {

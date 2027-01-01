@@ -19,8 +19,8 @@ catalogs:
       specifier: ^1.6.0
       version: 1.7.0
     '@gkoreli/ghostty-vt-js':
-      specifier: 1.11.1
-      version: 1.11.1
+      specifier: 1.22.1
+      version: 1.22.1
     '@types/node':
       specifier: ^24.12.0
       version: 24.19.4
@@ -137,7 +137,7 @@ importers:
         version: 5.3.1
       '@gkoreli/ghostty-vt-js':
         specifier: 'catalog:'
-        version: 1.11.1(react@19.3.1)
+        version: 1.22.1(react@19.3.1)
       '@pierre/diffs':
         specifier: ^1.7.3
         version: 1.7.3(@shikijs/themes@4.6.1)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)
@@ -684,7 +684,7 @@ importers:
         version: 1.7.0(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.1)(ws@8.23.1)(zod@4.6.7)
       '@gkoreli/ghostty-vt-js':
         specifier: 'catalog:'
-        version: 1.11.1(react@19.3.1)
+        version: 1.22.1(react@19.3.1)
       '@pika/agent-modules':
         specifier: workspace:*
         version: link:../agent-modules
@@ -1629,8 +1629,8 @@ packages:
   '@fontsource/noto-sans-sc@5.3.2':
     resolution: {integrity: sha512-xtDKISO6CeW/gY7TlhAl6DGonszf4cxSqUyqeEOev+JjnKyJBVvnGq9ldXCyypcO3np86qI48Y8EYSwQ++sj2w==}
 
-  '@gkoreli/ghostty-vt-js@1.11.1':
-    resolution: {integrity: sha512-8BO66xVzK8pKnD0q5TPRErojZiouU3mk4AVXbw4/yUQpFONxB6vC8p8SJRnXJJUo6eSgxb4JO56lk5Rb2l27yA==}
+  '@gkoreli/ghostty-vt-js@1.22.1':
+    resolution: {integrity: sha512-eXYslRbMRlR8mOK/f64BmPJpY+3Vboa8usYNFU4+KDNFHy0J5TXXbe0skeS/R3YyaoEEjg+poHiyLiko71aEPg==}
     engines: {bun: '>=1.4.2', node: '>=22'}
     peerDependencies:
       react: '>=18'
@@ -6306,7 +6306,7 @@ snapshots:
 
   '@fontsource/noto-sans-sc@5.3.2': {}
 
-  '@gkoreli/ghostty-vt-js@1.11.1(react@19.3.1)':
+  '@gkoreli/ghostty-vt-js@1.22.1(react@19.3.1)':
     optionalDependencies:
       react: 19.3.1
 

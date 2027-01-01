@@ -154,6 +154,11 @@ describe("TerminalView WebGL2 probing", () => {
 			<TerminalView channel={channel} terminal={info} theme="light" home={DEFAULT_HOME} onKill={() => {}} onOpenFile={() => {}} />,
 		);
 		expect(term.options.theme.background).toBe(WORKSPACE_TOKENS.light.ground);
+		view.rerender(
+			<TerminalView channel={channel} terminal={info} theme="dark" home={DEFAULT_HOME} onKill={() => {}} onOpenFile={() => {}} />,
+		);
+		expect(term.options.theme.background).toBe(WORKSPACE_TOKENS.dark.ground);
+		expect(open).toHaveBeenCalledTimes(1);
 		expect(warn).not.toHaveBeenCalled();
 		view.unmount();
 	});

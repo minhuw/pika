@@ -94,9 +94,9 @@ describe("input frames", () => {
 		}
 	});
 	it("matches the focus reports a real Ghostty terminal sends", async () => {
-		const ghostty = await ensureGhostty();
+		await ensureGhostty();
 		const host = document.createElement("div"),
-			term = new Terminal({ ghostty, cols: 20, rows: 4, renderer: "canvas" }),
+			term = new Terminal({ cols: 20, rows: 4, renderer: "canvas" }),
 			sent: string[] = [];
 		document.body.append(host);
 		term.open(host);

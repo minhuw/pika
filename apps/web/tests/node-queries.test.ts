@@ -65,8 +65,8 @@ afterEach(() => {
 });
 
 async function terminal(defer: boolean, options: ITerminalOptions = {}) {
-	const ghostty = await ensureGhostty();
-	const base: ITerminalOptions = { ghostty, cols: 80, rows: 24, renderer: "canvas", ...options };
+	await ensureGhostty();
+	const base: ITerminalOptions = { cols: 80, rows: 24, renderer: "canvas", ...options };
 	const term = new Terminal(defer ? withDeferredQueries(base) : { ...base, deferQueries: false, titleReport: true });
 	const host = document.createElement("div");
 	const sent: string[] = [];
@@ -101,8 +101,8 @@ describe("browser terminal queries", () => {
 		expect(sent).toEqual([]);
 	});
 	it("also silences all queries with the page's TERMINAL_OPTIONS", async () => {
-		const ghostty = await ensureGhostty();
-		const term = new Terminal({ ...TERMINAL_OPTIONS, ghostty, cols: 80, rows: 24, renderer: "canvas" });
+		await ensureGhostty();
+		const term = new Terminal({ ...TERMINAL_OPTIONS, cols: 80, rows: 24, renderer: "canvas" });
 		const host = document.createElement("div");
 		const sent: string[] = [];
 		cleanupList.push({ term, host });
