@@ -3461,33 +3461,15 @@ export class ConversationDO extends DurableObject<Env> {
 			return { externalReceipt: true, result: { isError: res.isError, text: res.text } };
 		}
 
-		if (row.tool_name === "bot_ask" || row.tool_name === "bot_propose_memory") {
-			const isMemoryProposal = row.tool_name === "bot_propose_memory";
-			const needKind = typeof args.kind === "string" ? args.kind.trim() : "suggestion";
-			const title =
-				typeof args.title === "string"
-					? isMemoryProposal
-						? args.title.trim()
-						: args.title.trim().slice(0, 256)
-					: row.target_summary;
+		if (row.tool_name === "bot_propose_memory") {
+			const title = typeof args.title === "string" ? args.title.trim() : row.target_summary;
 			const body = typeof args.body === "string" ? args.body.trim() : "";
-			const extraMeta =
-				args.metadata && typeof args.metadata === "object" && !Array.isArray(args.metadata)
-					? (args.metadata as Record<string, unknown>)
-					: {};
-			const metadata: Record<string, unknown> = isMemoryProposal
-				? {
-						title,
-						...(typeof args.hook === "string" ? { hook: args.hook } : {}),
-						...(typeof args.category === "string" ? { category: args.category } : {}),
-						...(meta.bot_id ? { scopeKey: `bot:${meta.bot_id}` } : {}),
-					}
-				: {
-						...extraMeta,
-						needKind,
-						...(typeof args.url === "string" ? { url: args.url } : {}),
-						...(typeof args.workerBranch === "string" ? { workerBranch: args.workerBranch } : {}),
-					};
+			const metadata: Record<string, unknown> = {
+				title,
+				...(typeof args.hook === "string" ? { hook: args.hook } : {}),
+				...(typeof args.category === "string" ? { category: args.category } : {}),
+				...(meta.bot_id ? { scopeKey: `bot:${meta.bot_id}` } : {}),
+			};
 			const res = await postAttentionProjectionToEdge({
 				env: this.env,
 				uid: meta.uid,
@@ -3495,14 +3477,14 @@ export class ConversationDO extends DurableObject<Env> {
 				botId: meta.bot_id,
 				nowMs: this.#now(),
 				projection: {
-					itemId: `${isMemoryProposal ? "memprop" : "need"}_${row.approval_id}`,
-					kind: isMemoryProposal ? "bot_memory_proposal" : needKind === "question" ? "bot_question" : "bot_need",
+					itemId: `memprop_${row.approval_id}`,
+					kind: "bot_memory_proposal",
 					source: "conv",
 					state: "open",
 					toolName: row.tool_name,
 					title,
 					body,
-					targetSummary: isMemoryProposal ? `Memory proposal: ${title}` : title,
+					targetSummary: `Memory proposal: ${title}`,
 					metadata,
 					projRev: 1,
 				},
