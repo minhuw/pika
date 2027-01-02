@@ -44,7 +44,7 @@ final class FixtureTests: XCTestCase {
                 XCTAssertEqual(decoded.command, "approval_deny")
                 seen.insert(name)
             } else if name == "answer" {
-                let decoded = try JSONDecoder().decode(AnswerReply.self, from: data)
+                let decoded = try JSONDecoder().decode(AttentionResolveReply.self, from: data)
                 XCTAssertTrue(decoded.ok, "\(name)")
                 XCTAssertEqual(decoded.item.kind, "bot_question")
                 seen.insert(name)
@@ -138,8 +138,8 @@ final class FixtureTests: XCTestCase {
                 item["futureItemField"] = "ignored"
                 root["item"] = item
                 rewritten = try JSONSerialization.data(withJSONObject: root)
-                let decoded = try JSONDecoder().decode(AnswerReply.self, from: rewritten)
-                let plain = try JSONDecoder().decode(AnswerReply.self, from: Data(contentsOf: url))
+                let decoded = try JSONDecoder().decode(AttentionResolveReply.self, from: rewritten)
+                let plain = try JSONDecoder().decode(AttentionResolveReply.self, from: Data(contentsOf: url))
                 XCTAssertEqual(decoded, plain, "\(name)")
             } else if name.hasPrefix("approve-") {
                 root["result"] = ["secret": "NEVER_DECODED"]
@@ -297,7 +297,7 @@ final class FixtureTests: XCTestCase {
 
         // Answer resolve fixture
         let reply = try JSONDecoder().decode(
-            AnswerReply.self,
+            AttentionResolveReply.self,
             from: Data(contentsOf: fixturesDirectory.appendingPathComponent("answer.json"))
         )
         XCTAssertTrue(reply.ok)
@@ -305,7 +305,7 @@ final class FixtureTests: XCTestCase {
         XCTAssertEqual(reply.item.answeredFrom, "phone")
         XCTAssertEqual(reply.item.delivery, "pending")
 
-        // Legacy bot_question row without `questions` falls back to one entry with body/title and no options.
+        // Legacy bot_question row without `questions` keeps `title` as heading so `body` still shows too.
         let legacy = AttentionItem(
             itemId: "legacy_q",
             kind: AttentionKind.botQuestion,
@@ -318,16 +318,27 @@ final class FixtureTests: XCTestCase {
         )
         XCTAssertEqual(
             legacy.effectiveQuestions,
-            [QuestionEntry(question: "Detailed body question?", options: [])]
+            [QuestionEntry(question: "Fallback title", options: [])]
         )
+        XCTAssertEqual(legacy.body, "Detailed body question?")
         XCTAssertEqual(legacy.firstQuestionOptionLabels, [])
-    }
-}
 
-private struct AnswerReply: Decodable, Equatable {
-    let ok: Bool
-    let attentionSeq: Int64
-    let item: AttentionItem
+        // Legacy row with empty title falls back to body.
+        let legacyNoTitle = AttentionItem(
+            itemId: "legacy_q2",
+            kind: AttentionKind.botQuestion,
+            source: "conv",
+            attentionSeq: 2,
+            convId: "cc_1",
+            title: nil,
+            body: "Body only question?",
+            createdAt: 1
+        )
+        XCTAssertEqual(
+            legacyNoTitle.effectiveQuestions,
+            [QuestionEntry(question: "Body only question?", options: [])]
+        )
+    }
 }
 
 private enum JSONDecoderFixtures {

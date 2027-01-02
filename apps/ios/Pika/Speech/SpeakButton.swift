@@ -9,6 +9,7 @@ struct SpeakButton: View {
     let machine: SpeechMachine
     var insertionOffsetUTF16: Int? = nil
     var onDismissKeyboard: () -> Void = {}
+    var onWillStartListening: (@MainActor () async -> Void)? = nil
 
     private let theme = PikaTheme.current
 
@@ -16,10 +17,20 @@ struct SpeakButton: View {
         Group {
             if machine.isVisible {
                 Button {
-                    if machine.state == .ready || machine.state == .failed || isNoPermission {
+                    let willStart = machine.state == .ready || machine.state == .failed || isNoPermission
+                    if willStart {
+                        UIApplication.shared.sendAction(
+                            #selector(UIResponder.resignFirstResponder),
+                            to: nil,
+                            from: nil,
+                            for: nil
+                        )
                         onDismissKeyboard()
                     }
                     Task {
+                        if willStart, let onWillStartListening {
+                            await onWillStartListening()
+                        }
                         await machine.tapButton(insertionOffsetUTF16: insertionOffsetUTF16)
                     }
                 } label: {
@@ -115,6 +126,7 @@ struct SpeechStatusStrip: View {
     let machine: SpeechMachine
     var insertionOffsetUTF16: Int? = nil
     var onDismissKeyboard: () -> Void = {}
+    var onWillStartListening: (@MainActor () async -> Void)? = nil
 
     @Environment(\.openURL) private var openURL
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
@@ -250,8 +262,19 @@ struct SpeechStatusStrip: View {
                     openURL(url)
                 }
             case .retryListening:
+                UIApplication.shared.sendAction(
+                    #selector(UIResponder.resignFirstResponder),
+                    to: nil,
+                    from: nil,
+                    for: nil
+                )
                 onDismissKeyboard()
-                Task { await machine.performStatusAction(line.action, insertionOffsetUTF16: insertionOffsetUTF16) }
+                Task {
+                    if let onWillStartListening {
+                        await onWillStartListening()
+                    }
+                    await machine.performStatusAction(line.action, insertionOffsetUTF16: insertionOffsetUTF16)
+                }
             default:
                 Task { await machine.performStatusAction(line.action, insertionOffsetUTF16: insertionOffsetUTF16) }
             }
@@ -279,6 +302,10 @@ struct SpeechAnswerField: View {
     @Binding var draft: String
     let machine: SpeechMachine
     var placeholder: String = String(localized: "Write your answer")
+    var isDimmedByOption: Bool = false
+    var focusOnAppear: Bool = false
+    var onDidBeginEditing: (() -> Void)? = nil
+    var onWillStartListening: (@MainActor () async -> Void)? = nil
 
     @State private var isFocused = false
     @State private var insertionOffsetUTF16: Int?
@@ -303,7 +330,8 @@ struct SpeechAnswerField: View {
                     insertionOffsetUTF16: isFocused ? insertionOffsetUTF16 : nil,
                     onDismissKeyboard: {
                         dismissToken += 1
-                    }
+                    },
+                    onWillStartListening: onWillStartListening
                 )
             }
 
@@ -312,11 +340,15 @@ struct SpeechAnswerField: View {
                 insertionOffsetUTF16: isFocused ? insertionOffsetUTF16 : nil,
                 onDismissKeyboard: {
                     dismissToken += 1
-                }
+                },
+                onWillStartListening: onWillStartListening
             )
         }
         .task(id: ObjectIdentifier(machine)) {
             await machine.loadAvailability()
+            if focusOnAppear && !machine.isFieldLockedForSpeech {
+                pendingFocus = true
+            }
         }
         .onDisappear {
             Task { await machine.stopForLeaveOrBackground() }
@@ -368,7 +400,8 @@ struct SpeechAnswerField: View {
                         insertionOffsetUTF16: $insertionOffsetUTF16,
                         pendingFocus: $pendingFocus,
                         dismissToken: dismissToken,
-                        dynamicTypeSize: dynamicTypeSize
+                        dynamicTypeSize: dynamicTypeSize,
+                        onDidBeginEditing: onDidBeginEditing
                     )
                     .accessibilityLabel(Text("Answer"))
                 }
@@ -382,7 +415,7 @@ struct SpeechAnswerField: View {
         .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .stroke(theme.fieldBorder, lineWidth: 1)
+                .stroke(isDimmedByOption ? theme.hairline : theme.fieldBorder, lineWidth: 1)
         )
     }
 
@@ -449,6 +482,7 @@ private struct DraftUITextView: UIViewRepresentable {
     @Binding var pendingFocus: Bool
     let dismissToken: Int
     let dynamicTypeSize: DynamicTypeSize
+    var onDidBeginEditing: (() -> Void)? = nil
 
     func makeCoordinator() -> Coordinator {
         Coordinator(parent: self)
@@ -528,6 +562,7 @@ private struct DraftUITextView: UIViewRepresentable {
         func textViewDidBeginEditing(_ textView: UITextView) {
             parent.isFocused = true
             updateSelection(textView)
+            parent.onDidBeginEditing?()
         }
 
         func textViewDidEndEditing(_ textView: UITextView) {

@@ -144,8 +144,7 @@ public enum VisibleText {
         guard index < scalars.count else { return true }
         let next = scalars[index]
         if next == "\u{FE0F}" {
-            // Only characters without default emoji presentation accept U+FE0F.
-            guard !base.properties.isEmojiPresentation else { return false }
+            // Allow one U+FE0F presentation selector after any non-ASCII emoji (e.g. ⚡️, ⭐️, ❗️).
             index += 1
         } else if next.properties.isEmojiModifier {
             guard base.properties.isEmojiModifierBase else { return false }

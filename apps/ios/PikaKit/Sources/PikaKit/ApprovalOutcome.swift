@@ -202,7 +202,7 @@ public enum ApprovalOutcomeClassifier {
         expiresAtMs: Int64?
     ) -> ApprovalClassification {
         switch error {
-        case .http(let status, let code, let state, let reason, let message):
+        case .http(let status, let code, let state, let reason, let message, _):
             let serverMessage = clean(message)
             if status == 409, code == "phone_cannot_approve" {
                 let effectiveCode = reason ?? code
@@ -337,7 +337,7 @@ public enum ApprovalOutcomeClassifier {
     }
 
     public static func classifyDenyError(_ error: PikaAPIError) -> ApprovalClassification {
-        if case .http(let status, let code, let state, _, let message) = error {
+        if case .http(let status, let code, let state, _, let message, _) = error {
             if status == 409, let state, !state.isEmpty {
                 if state == "executing" {
                     return ApprovalClassification(

@@ -848,7 +848,7 @@ public final class ApprovalModel {
     }
 
     private static func isNotFound(_ error: PikaAPIError) -> Bool {
-        if case .http(let status, _, _, _, _) = error, status == 404 {
+        if case .http(let status, _, _, _, _, _) = error, status == 404 {
             return true
         }
         return false

@@ -479,15 +479,58 @@ public struct ApproveReply: Codable, Equatable, Sendable {
     }
 }
 
-/// Error JSON envelope from Edge (`details.state`, `details.reason`) or `ConversationDO` (`state`).
+/// `POST /api/v1/attention/:id/resolve` reply for `answer` or `dismiss` on a question.
+public struct AttentionResolveReply: Codable, Equatable, Sendable {
+    public let ok: Bool
+    public let attentionSeq: Int64
+    public let item: AttentionItem
+    public let noteId: String?
+    public let alreadyResolved: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case ok
+        case attentionSeq
+        case item
+        case noteId
+        case alreadyResolved
+    }
+
+    public init(
+        ok: Bool,
+        attentionSeq: Int64,
+        item: AttentionItem,
+        noteId: String? = nil,
+        alreadyResolved: Bool = false
+    ) {
+        self.ok = ok
+        self.attentionSeq = attentionSeq
+        self.item = item
+        self.noteId = noteId
+        self.alreadyResolved = alreadyResolved
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.ok = try container.decode(Bool.self, forKey: .ok)
+        self.attentionSeq = try container.decode(Int64.self, forKey: .attentionSeq)
+        self.item = try container.decode(AttentionItem.self, forKey: .item)
+        self.noteId = try container.decodeIfPresent(String.self, forKey: .noteId)
+        self.alreadyResolved = try container.decodeIfPresent(Bool.self, forKey: .alreadyResolved) ?? false
+    }
+}
+
+/// Error JSON envelope from Edge (`details.state`, `details.reason`, `details.item`) or
+/// `ConversationDO` (`state`).
 public struct PhoneErrorReply: Codable, Equatable, Sendable {
     public struct Details: Codable, Equatable, Sendable {
         public let state: String?
         public let reason: String?
+        public let item: AttentionItem?
 
-        public init(state: String? = nil, reason: String? = nil) {
+        public init(state: String? = nil, reason: String? = nil, item: AttentionItem? = nil) {
             self.state = state
             self.reason = reason
+            self.item = item
         }
     }
 
@@ -499,6 +542,7 @@ public struct PhoneErrorReply: Codable, Equatable, Sendable {
 
     public var resolvedState: String? { state ?? details?.state }
     public var resolvedReason: String? { details?.reason }
+    public var resolvedItem: AttentionItem? { details?.item }
 
     public init(
         error: String,
@@ -586,15 +630,16 @@ extension AttentionItem {
     }
 
     /// Effective question entries: `questions` when present and non-empty, else one legacy entry
-    /// built from `body` (or `title`) with no options (`crates/pika-backend/src/questions.rs`).
+    /// using `title` (falling back to `body` only when `title` is empty) so an old question with
+    /// both `title` and `body` keeps showing both (`crates/pika-backend/src/questions.rs`).
     public var effectiveQuestions: [QuestionEntry] {
         if let questions, !questions.isEmpty {
             return questions
         }
         guard isQuestion else { return [] }
-        let bodyText = body?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let titleText = title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let fallback = !bodyText.isEmpty ? bodyText : titleText
+        let bodyText = body?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let fallback = !titleText.isEmpty ? titleText : bodyText
         return [QuestionEntry(question: fallback, options: [])]
     }
 

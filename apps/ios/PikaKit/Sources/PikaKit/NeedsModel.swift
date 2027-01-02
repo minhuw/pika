@@ -31,14 +31,26 @@ public struct NeedsOutcomeRecord: Equatable, Sendable {
     }
 }
 
+public struct NeedsQuestionOutcomeRecord: Equatable, Sendable {
+    public let item: AttentionItem
+    public let outcome: QuestionOutcome
+
+    public init(item: AttentionItem, outcome: QuestionOutcome) {
+        self.item = item
+        self.outcome = outcome
+    }
+}
+
 public enum NeedsDisplayEntry: Equatable, Sendable, Identifiable {
     case open(AttentionItem)
     case outcome(NeedsOutcomeRecord)
+    case questionOutcome(NeedsQuestionOutcomeRecord)
 
     public var id: String {
         switch self {
         case .open(let item): return item.itemId
         case .outcome(let record): return record.item.itemId
+        case .questionOutcome(let record): return record.item.itemId
         }
     }
 
@@ -46,6 +58,7 @@ public enum NeedsDisplayEntry: Equatable, Sendable, Identifiable {
         switch self {
         case .open(let item): return item
         case .outcome(let record): return record.item
+        case .questionOutcome(let record): return record.item
         }
     }
 }
@@ -63,6 +76,7 @@ public final class NeedsModel {
     public let sessionID: UUID
     public var items: [AttentionItem] = []
     public var outcomes: [String: NeedsOutcomeRecord] = [:]
+    public var questionOutcomes: [String: NeedsQuestionOutcomeRecord] = [:]
     public var loadState: LoadState = .firstLoading
     public var banner: NeedsBanner?
     public var updatedAt: Date?
@@ -72,6 +86,9 @@ public final class NeedsModel {
     public var openAccountOnAppear = false
     public var checkingOutcomeIDs: Set<String> = []
     public private(set) var isAuthenticatingOwner = false
+    public var isRequestingSpeechPermission: Bool {
+        questionModels.values.contains { $0.isRequestingSpeechPermission }
+    }
     public private(set) var isRetired = false
 
     private let loader: InboxLoader?
@@ -79,6 +96,9 @@ public final class NeedsModel {
     private let detailFetch: ApprovalDetailFetch?
     private let approveCall: ApprovalApproveCall?
     private let denyCall: ApprovalDenyCall?
+    private let answerCall: QuestionAnswerCall?
+    private let dismissCall: QuestionDismissCall?
+    private let speechSourceFactory: (@Sendable () -> any SpeechSource)?
     private let ownerAuth: any OwnerAuthenticating
     private let clock: @Sendable () -> Date
     private let sleep: ApprovalSleep
@@ -88,6 +108,7 @@ public final class NeedsModel {
     private var loadTask: Task<Void, Never>?
     private var loadTaskID: UUID?
     private var approvalModels: [String: ApprovalModel] = [:]
+    private var questionModels: [String: QuestionModel] = [:]
     private var demoDetails: [String: AttentionItemDetailResponse] = [:]
     private var reconcilingOutcomeIDs: Set<String> = []
     private var activeAuthCount = 0
@@ -115,6 +136,8 @@ public final class NeedsModel {
         for item in items {
             if let record = outcomes[item.itemId] {
                 combined[item.itemId] = .outcome(record)
+            } else if let qRecord = questionOutcomes[item.itemId] {
+                combined[item.itemId] = .questionOutcome(qRecord)
             } else {
                 combined[item.itemId] = .open(item)
             }
@@ -122,12 +145,29 @@ public final class NeedsModel {
         for (id, record) in outcomes where combined[id] == nil {
             combined[id] = .outcome(record)
         }
+        for (id, qRecord) in questionOutcomes where combined[id] == nil {
+            combined[id] = .questionOutcome(qRecord)
+        }
         return combined.values.sorted { lhs, rhs in
             if lhs.item.createdAt != rhs.item.createdAt {
                 return lhs.item.createdAt < rhs.item.createdAt
             }
             return lhs.item.itemId < rhs.item.itemId
         }
+    }
+
+    /// Distinct non-empty Bot names currently in the inbox, used for speech contextual words.
+    public var inboxBotNames: [String] {
+        var seen = Set<String>()
+        var result: [String] = []
+        for item in items {
+            guard let name = item.botName?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !name.isEmpty,
+                  seen.insert(name).inserted
+            else { continue }
+            result.append(name)
+        }
+        return result
     }
 
     public init(
@@ -138,6 +178,9 @@ public final class NeedsModel {
         detailFetch: ApprovalDetailFetch? = nil,
         approveCall: ApprovalApproveCall? = nil,
         denyCall: ApprovalDenyCall? = nil,
+        answerCall: QuestionAnswerCall? = nil,
+        dismissCall: QuestionDismissCall? = nil,
+        speechSourceFactory: (@Sendable () -> any SpeechSource)? = nil,
         ownerAuth: any OwnerAuthenticating = DeviceOwnerAuthenticator(),
         clock: @escaping @Sendable () -> Date = { Date() },
         sleep: @escaping ApprovalSleep = { try await Task.sleep(for: $0) },
@@ -151,6 +194,9 @@ public final class NeedsModel {
         self.detailFetch = detailFetch
         self.approveCall = approveCall
         self.denyCall = denyCall
+        self.answerCall = answerCall
+        self.dismissCall = dismissCall
+        self.speechSourceFactory = speechSourceFactory
         self.ownerAuth = ownerAuth
         self.clock = clock
         self.sleep = sleep
@@ -172,7 +218,8 @@ public final class NeedsModel {
         updatedAt: Date? = nil,
         openAccountOnAppear: Bool = false,
         details: [String: AttentionItemDetailResponse] = [:],
-        outcomes: [String: NeedsOutcomeRecord] = [:]
+        outcomes: [String: NeedsOutcomeRecord] = [:],
+        questionOutcomes: [String: NeedsQuestionOutcomeRecord] = [:]
     ) {
         self.items = items
         self.loadState = loadState
@@ -181,7 +228,9 @@ public final class NeedsModel {
         self.openAccountOnAppear = openAccountOnAppear
         self.demoDetails = details
         self.outcomes = outcomes
+        self.questionOutcomes = questionOutcomes
         self.approvalModels.removeAll()
+        self.questionModels.removeAll()
         do {
             self.drafts = try draftStore.drafts(for: address)
             self.draftError = nil
@@ -251,10 +300,70 @@ public final class NeedsModel {
         if let record = outcomes[id] {
             return record.item
         }
-        return approvalModels[id]?.item
+        if let qRecord = questionOutcomes[id] {
+            return qRecord.item
+        }
+        if let approval = approvalModels[id] {
+            return approval.item
+        }
+        return questionModels[id]?.item
     }
 
-    /// Records the outcome of an action on an item and refreshes the inbox when settled.
+    /// Returns the shared `QuestionModel` for one `bot_question` or `agent_question`.
+    public func questionModel(for item: AttentionItem) -> QuestionModel {
+        if let existing = questionModels[item.itemId] {
+            existing.mergeListItem(item)
+            return existing
+        }
+        let existingOutcome = questionOutcomes[item.itemId]?.outcome
+        let model = QuestionModel(
+            address: address,
+            item: item,
+            initialDraftRaw: drafts[item.itemId],
+            initialOutcome: existingOutcome,
+            draftStore: draftStore,
+            fetchDetail: isDemo ? nil : detailFetch,
+            answerCall: isDemo ? nil : answerCall,
+            dismissCall: isDemo ? nil : dismissCall,
+            speechSourceFactory: speechSourceFactory,
+            inboxBotNames: inboxBotNames,
+            onActionStarted: { [weak self] in
+                self?.invalidateInboxForAction()
+            },
+            onDraftSaved: { [weak self] itemId, encoded in
+                guard let self else { return }
+                if let encoded, !encoded.isEmpty {
+                    self.drafts[itemId] = encoded
+                } else {
+                    self.drafts.removeValue(forKey: itemId)
+                }
+            },
+            onOutcome: { [weak self] updatedItem, outcome in
+                self?.recordQuestionOutcome(item: updatedItem, outcome: outcome)
+            },
+            onUnauthorized: { [weak self] in
+                guard let self, !self.isRetired else { return }
+                self.retire()
+                self.onUnauthorized(self.sessionID)
+            }
+        )
+        questionModels[item.itemId] = model
+        return model
+    }
+
+    /// Keeps an open Question page's model alive even if a list refresh drops the item.
+    public func questionModel(forID id: String) -> QuestionModel? {
+        if let existing = questionModels[id] {
+            if let open = items.first(where: { $0.itemId == id }) {
+                existing.mergeListItem(open)
+            }
+            return existing
+        }
+        guard let item = item(for: id), item.isQuestion else { return nil }
+        return questionModel(for: item)
+    }
+
+    /// Records the outcome of an action on an approval item and refreshes the inbox when settled.
     public func recordOutcome(item: AttentionItem, outcome: ApprovalOutcome) {
         guard !isRetired else { return }
         outcomes[item.itemId] = NeedsOutcomeRecord(item: item, outcome: outcome)
@@ -263,13 +372,42 @@ public final class NeedsModel {
         }
     }
 
-    /// Re-reads an unconfirmed outcome card directly from the Needs you list.
+    /// Records the outcome of an action on a question item and refreshes the inbox when settled.
+    public func recordQuestionOutcome(item: AttentionItem, outcome: QuestionOutcome) {
+        guard !isRetired else { return }
+        questionOutcomes[item.itemId] = NeedsQuestionOutcomeRecord(item: item, outcome: outcome)
+        if outcome.isTerminal && !isDemo && !reconcilingOutcomeIDs.contains(item.itemId) {
+            Task { await refresh() }
+        }
+    }
+
+    /// Removes a kept 409 / closed / unused / gone card and deletes its saved draft from disk.
+    public func removeQuestionOutcome(itemId: String) {
+        do {
+            try draftStore.delete(for: address, itemId: itemId)
+            drafts.removeValue(forKey: itemId)
+            questionOutcomes.removeValue(forKey: itemId)
+            if questionModels[itemId]?.isVisible != true {
+                questionModels.removeValue(forKey: itemId)
+            }
+            draftError = nil
+        } catch {
+            draftError = String(localized: "Could not remove saved answers from this iPhone")
+        }
+    }
+
+    /// Re-reads an unconfirmed approval or question outcome card directly from the Needs you list.
     public func checkAgain(itemId: String) async {
         guard !isDemo, !isRetired, let item = item(for: itemId) else { return }
         checkingOutcomeIDs.insert(itemId)
         defer { checkingOutcomeIDs.remove(itemId) }
-        let model = approvalModel(for: item)
-        await model.checkAgain()
+        if item.isQuestion {
+            let model = questionModel(for: item)
+            await model.checkAgain()
+        } else {
+            let model = approvalModel(for: item)
+            await model.checkAgain()
+        }
     }
 
     /// Explicit pull-to-refresh clears terminal outcome cards that are no longer open on the server.
@@ -295,6 +433,14 @@ public final class NeedsModel {
         for model in approvalModels.values {
             model.setBackgrounded(true)
         }
+        let openQuestions = Array(questionModels.values)
+        if !openQuestions.isEmpty {
+            Task {
+                for model in openQuestions {
+                    await model.stopSpeechForLeaveOrBackground()
+                }
+            }
+        }
     }
 
     /// Sign-out and 401: stop polling and any load in flight, and throw away replies still on the wire.
@@ -310,6 +456,10 @@ public final class NeedsModel {
             model.retire()
         }
         approvalModels.removeAll()
+        for model in questionModels.values {
+            model.retire()
+        }
+        questionModels.removeAll()
         activeAuthCount = 0
         isAuthenticatingOwner = false
         guard let loader else { return nil }
@@ -336,11 +486,24 @@ public final class NeedsModel {
         }
     }
 
+    /// Chooses an option from the Needs you list without sending or erasing the owner's own words.
     public func choose(option: String, for item: AttentionItem) {
         guard !isOffline else { return }
+        let count = max(1, item.effectiveQuestions.count)
+        var slots = QuestionDraft.decodeEntries(drafts[item.itemId], questionCount: count)
+        slots[0].chosenOption = option
+        slots[0].active = .option
+        let encoded = QuestionDraft.encodeEntries(slots)
         do {
-            try draftStore.save(option, for: address, itemId: item.itemId)
-            drafts[item.itemId] = option
+            try draftStore.save(encoded, for: address, itemId: item.itemId)
+            if encoded.isEmpty {
+                drafts.removeValue(forKey: item.itemId)
+            } else {
+                drafts[item.itemId] = encoded
+            }
+            if let existing = questionModels[item.itemId] {
+                existing.selectOption(option, at: 0)
+            }
             draftError = nil
         } catch {
             draftError = String(localized: "Could not save your answer on this iPhone")
@@ -372,18 +535,25 @@ public final class NeedsModel {
                 approvalModels.removeValue(forKey: id)
             }
         }
+        for (id, record) in questionOutcomes
+        where record.outcome.isTerminal && !record.outcome.keepsCardUntilRemoved && !openIDs.contains(id) {
+            questionOutcomes.removeValue(forKey: id)
+            if questionModels[id]?.isVisible != true {
+                questionModels.removeValue(forKey: id)
+            }
+        }
     }
 
     private func reconcileMissingItems(openIDs: Set<String>) async {
-        guard detailFetch != nil, !isDemo, !isRetired, !Task.isCancelled else { return }
-        var candidateIDs = Set<String>()
+        guard let detailFetch, !isDemo, !isRetired, !Task.isCancelled else { return }
+        var approvalCandidateIDs = Set<String>()
         for (id, record) in outcomes where !record.outcome.isTerminal && !openIDs.contains(id) {
-            candidateIDs.insert(id)
+            approvalCandidateIDs.insert(id)
         }
         for (id, model) in approvalModels where model.isVisible && model.outcome == nil && !openIDs.contains(id) {
-            candidateIDs.insert(id)
+            approvalCandidateIDs.insert(id)
         }
-        for id in candidateIDs.sorted() {
+        for id in approvalCandidateIDs.sorted() {
             guard !isRetired, !Task.isCancelled else { return }
             guard !reconcilingOutcomeIDs.contains(id) else { continue }
             guard let model = approvalModel(forID: id) else { continue }
@@ -391,6 +561,102 @@ public final class NeedsModel {
             reconcilingOutcomeIDs.insert(id)
             await model.syncOutcomeOnce()
             reconcilingOutcomeIDs.remove(id)
+        }
+
+        var questionCandidateIDs = Set<String>()
+        for (id, record) in questionOutcomes {
+            if record.outcome.isPendingDelivery {
+                questionCandidateIDs.insert(id)
+            } else if !record.outcome.isTerminal && !openIDs.contains(id) {
+                questionCandidateIDs.insert(id)
+            }
+        }
+        for (id, model) in questionModels where model.isVisible && model.outcome == nil && !openIDs.contains(id) {
+            questionCandidateIDs.insert(id)
+        }
+        for id in questionCandidateIDs.sorted() {
+            guard !isRetired, !Task.isCancelled else { return }
+            guard !reconcilingOutcomeIDs.contains(id) else { continue }
+            guard let model = questionModel(forID: id) else { continue }
+            if model.isSubmitting { continue }
+            reconcilingOutcomeIDs.insert(id)
+            await model.syncOutcomeOnce()
+            reconcilingOutcomeIDs.remove(id)
+        }
+
+        // Recover orphaned saved drafts (after restart or background list refresh when closed).
+        let orphanedDraftIDs = drafts.keys
+            .filter { !openIDs.contains($0) && questionOutcomes[$0] == nil && questionModels[$0]?.isVisible != true }
+            .sorted()
+        for id in orphanedDraftIDs {
+            guard !isRetired, !Task.isCancelled else { return }
+            guard !reconcilingOutcomeIDs.contains(id) else { continue }
+            guard let raw = drafts[id], !raw.isEmpty else { continue }
+            reconcilingOutcomeIDs.insert(id)
+            defer { reconcilingOutcomeIDs.remove(id) }
+            do {
+                let detail = try await detailFetch(id)
+                guard !isRetired, detail.item.itemId == id, detail.item.isQuestion else { continue }
+                let qCount = max(1, detail.item.effectiveQuestions.count)
+                let effective = QuestionDraft.effectiveAnswers(from: raw, questionCount: qCount)
+                let ownWords = QuestionDraft.ownWordsOnly(from: raw, questionCount: qCount)
+                if let classified = QuestionOutcomeClassifier.classifyFromDetail(
+                    detail.item,
+                    action: nil,
+                    sentAnswers: nil,
+                    ownDraft: ownWords,
+                    effectiveDraftAnswers: effective
+                ) {
+                    if classified.deleteDraft {
+                        try? draftStore.delete(for: address, itemId: id)
+                        drafts.removeValue(forKey: id)
+                    }
+                    if questionModels[id]?.isVisible != true {
+                        questionModels.removeValue(forKey: id)
+                    }
+                    if case .sent = classified.outcome.kind {
+                        questionOutcomes[id] = NeedsQuestionOutcomeRecord(
+                            item: detail.item,
+                            outcome: classified.outcome
+                        )
+                    } else if classified.outcome.ownDraft != nil {
+                        questionOutcomes[id] = NeedsQuestionOutcomeRecord(
+                            item: detail.item,
+                            outcome: classified.outcome
+                        )
+                    }
+                }
+            } catch let error as PikaAPIError where error == .unauthorized {
+                retire()
+                onUnauthorized(sessionID)
+                return
+            } catch let error as PikaAPIError {
+                if case .http(let status, _, _, _, _, _) = error, status == 404 {
+                    if questionModels[id]?.isVisible != true {
+                        questionModels.removeValue(forKey: id)
+                    }
+                    if let ownWords = QuestionDraft.ownWordsOnly(from: raw) {
+                        let placeholder = AttentionItem(
+                            itemId: id,
+                            kind: AttentionKind.botQuestion,
+                            source: "conv",
+                            state: "closed",
+                            attentionSeq: 0,
+                            title: String(localized: "Saved answer"),
+                            createdAt: nowMs
+                        )
+                        questionOutcomes[id] = NeedsQuestionOutcomeRecord(
+                            item: placeholder,
+                            outcome: QuestionOutcome(kind: .gone(ownDraft: ownWords))
+                        )
+                    } else {
+                        try? draftStore.delete(for: address, itemId: id)
+                        drafts.removeValue(forKey: id)
+                    }
+                }
+            } catch {
+                // Network blip: keep the draft and retry on the next list load.
+            }
         }
     }
 
@@ -415,6 +681,7 @@ public final class NeedsModel {
             items = result.items
             for item in result.items {
                 approvalModels[item.itemId]?.mergeListItem(item)
+                questionModels[item.itemId]?.mergeListItem(item)
             }
             for model in approvalModels.values {
                 model.refreshClock()

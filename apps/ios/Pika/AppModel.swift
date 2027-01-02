@@ -30,6 +30,8 @@ final class AppModel {
     var demoReviewShowDetails: Bool = false
     var demoReviewExpandLongArgs: Bool = false
     var demoReviewScrollToBottom: Bool = false
+    var demoQuestionFocusIndex: Int? = nil
+    var demoQuestionScrollIndex: Int? = nil
 
     private let tokenStore: TokenStore
     private let draftStore: any DraftStoring
@@ -74,7 +76,8 @@ final class AppModel {
                 needs?.foreground()
             }
         case .inactive:
-            if !(needs?.isAuthenticatingOwner ?? false) {
+            if !(needs?.isAuthenticatingOwner ?? false)
+                && !(needs?.isRequestingSpeechPermission ?? false) {
                 isNeedsBackgrounded = true
                 needs?.background()
             }
@@ -199,6 +202,9 @@ final class AppModel {
             detailFetch: { [api] id in try await api.fetchAttentionItem(id: id) },
             approveCall: { [api] id in try await api.approveApproval(id: id) },
             denyCall: { [api] id in try await api.denyApproval(id: id) },
+            answerCall: { [api] id, answers in try await api.answerQuestion(id: id, answers: answers) },
+            dismissCall: { [api] id in try await api.dismissQuestion(id: id) },
+            speechSourceFactory: { LiveSpeechSource() },
             ownerAuth: DeviceOwnerAuthenticator(),
             clock: clock,
             onUnauthorized: { [weak self] id in
@@ -270,6 +276,11 @@ final class AppModel {
             configureApprovalDemo(demo, address: address)
         case .outcomes:
             configureOutcomesDemo(address: address)
+        case .questionOne, .questionThree, .questionThreeKeyboardSecond, .questionThreeListeningSecond,
+             .questionOptionKeepsWords, .questionHiddenLabel, .questionSending,
+             .questionAnsweredElsewhere, .questionPausedBot,
+             .questionUnconfirmed, .questionUnconfirmedList, .questionAgent, .questionAgentOffline:
+            configureQuestionDemo(demo, address: address)
         case .speechIdle, .speechListening, .speechListeningLong, .speechProvisional, .speechFinishing,
              .speechDownloading, .speechDownloadFailed, .speechPermissionRefused, .speechNoModel,
              .speechFailed, .speechUndo:
@@ -478,6 +489,175 @@ final class AppModel {
         phase = .needs
     }
 
+    private func configureQuestionDemo(_ demo: DemoConfiguration, address: ServerAddress) {
+        let nowMs = DemoFixtures.localTimeMs(hour: 14, minute: 32)
+        let updatedAt = Date(timeIntervalSince1970: Double(nowMs) / 1000)
+        let memoryDrafts = draftStore as? MemoryDraftStore
+        demoReviewScrollToBottom = demo.scrollBottom
+
+        if demo.state == .questionUnconfirmedList {
+            let expiredMs = DemoFixtures.localTimeMs(hour: 14, minute: 30)
+            let approvalRecords = Array(DemoFixtures.outcomeRecords(nowMs: nowMs, expiredMs: expiredMs).prefix(4))
+            let qRecord = DemoFixtures.questionUnconfirmedRecord(nowMs: nowMs)
+            let model = NeedsModel(
+                address: address,
+                loader: nil,
+                draftStore: draftStore,
+                speechSourceFactory: { DemoSpeechSource() },
+                ownerAuth: DemoOwnerAuthenticator(availability: .available(biometry: .faceID)),
+                fixedNowMs: nowMs
+            )
+            model.seedDemo(
+                items: [],
+                loadState: .loaded,
+                updatedAt: updatedAt,
+                outcomes: Dictionary(uniqueKeysWithValues: approvalRecords.map { ($0.item.itemId, $0) }),
+                questionOutcomes: [qRecord.item.itemId: qRecord]
+            )
+            activeAddress = address
+            activeToken = "demo"
+            initialNeedsRoutes = []
+            needs = model
+            phase = .needs
+            return
+        }
+
+        let item: AttentionItem
+        var initialDraft: String?
+        var questionOutcome: QuestionOutcome?
+        demoQuestionFocusIndex = nil
+        demoQuestionScrollIndex = nil
+
+        switch demo.state {
+        case .questionOne:
+            item = DemoFixtures.oneChineseQuestion(nowMs: nowMs)
+            initialDraft = "可以，从下周一开始。\npreview-rfc-008 再留一个月，\n我还要用。"
+        case .questionThree:
+            item = DemoFixtures.threeQuestionsWithFourOptions(nowMs: nowMs)
+            initialDraft = QuestionDraft.encodeEntries([
+                QuestionAnswerDraft(chosenOption: "中文和英文都写", ownText: "", active: .option),
+                QuestionAnswerDraft(chosenOption: "Canary first", ownText: "", active: .option),
+                QuestionAnswerDraft(),
+            ])
+        case .questionThreeKeyboardSecond:
+            item = DemoFixtures.threeQuestionsWithFourOptions(nowMs: nowMs)
+            initialDraft = QuestionDraft.encodeEntries([
+                QuestionAnswerDraft(chosenOption: "中文和英文都写", ownText: "", active: .option),
+                QuestionAnswerDraft(chosenOption: nil, ownText: "Canary first, then watch logs", active: .own),
+                QuestionAnswerDraft(),
+            ])
+            demoQuestionFocusIndex = 1
+            demoQuestionScrollIndex = 1
+        case .questionThreeListeningSecond:
+            item = DemoFixtures.threeQuestionsWithFourOptions(nowMs: nowMs)
+            initialDraft = QuestionDraft.encodeEntries([
+                QuestionAnswerDraft(chosenOption: "中文和英文都写", ownText: "", active: .option),
+                QuestionAnswerDraft(chosenOption: nil, ownText: "Deploy canary first, ", active: .own),
+                QuestionAnswerDraft(),
+            ])
+            demoQuestionScrollIndex = 1
+        case .questionOptionKeepsWords:
+            item = DemoFixtures.optionKeepsWordsQuestion(nowMs: nowMs)
+            initialDraft = QuestionDraft.encodeEntries([
+                QuestionAnswerDraft(
+                    chosenOption: "中文",
+                    ownText: "两种都要，中文在前，英文折叠在后面",
+                    active: .option
+                )
+            ])
+        case .questionHiddenLabel:
+            item = DemoFixtures.hiddenLabelQuestion(nowMs: nowMs)
+        case .questionSending:
+            item = DemoFixtures.sendingQuestion(nowMs: nowMs)
+            questionOutcome = QuestionOutcome(
+                kind: .sent(
+                    answers: ["Work"],
+                    delivery: "pending"
+                )
+            )
+        case .questionAnsweredElsewhere:
+            item = DemoFixtures.answeredElsewhereQuestion(nowMs: nowMs)
+            let draft = ["两种都要，中文在前，英文折叠在后面"]
+            initialDraft = QuestionDraft.encode(draft)
+            questionOutcome = QuestionOutcome(
+                kind: .alreadyAnswered(
+                    winnerAnswers: ["先写中文，英文晚一天补上"],
+                    answeredFrom: "bot_home",
+                    delivery: "delivered",
+                    ownDraft: draft
+                )
+            )
+        case .questionPausedBot:
+            item = DemoFixtures.pausedBotQuestion(nowMs: nowMs)
+            questionOutcome = QuestionOutcome(
+                kind: .sent(
+                    answers: ["先发中文版，附带迁移清单"],
+                    delivery: "held"
+                )
+            )
+        case .questionUnconfirmed:
+            item = DemoFixtures.unconfirmedQuestion(nowMs: nowMs)
+            let draft = ["周末，先发一份变更清单给我。"]
+            initialDraft = QuestionDraft.encode(draft)
+            questionOutcome = QuestionOutcome(
+                kind: .deliveryUnconfirmed(
+                    action: .answer,
+                    sentAnswers: draft,
+                    ownDraft: draft,
+                    offersCheckAgain: true,
+                    canRetry: false
+                )
+            )
+        case .questionAgent:
+            item = DemoFixtures.agentQuestion(fixturePath: demo.fixturePath, nowMs: nowMs, online: true)
+        case .questionAgentOffline:
+            item = DemoFixtures.agentQuestion(fixturePath: demo.fixturePath, nowMs: nowMs, online: false)
+        default:
+            return
+        }
+
+        if let initialDraft {
+            try? memoryDrafts?.save(initialDraft, for: address, itemId: item.itemId)
+        }
+
+        let qOutcomes: [String: NeedsQuestionOutcomeRecord] = questionOutcome.map {
+            [item.itemId: NeedsQuestionOutcomeRecord(item: item, outcome: $0)]
+        } ?? [:]
+
+        let model = NeedsModel(
+            address: address,
+            loader: nil,
+            draftStore: draftStore,
+            speechSourceFactory: { DemoSpeechSource() },
+            ownerAuth: DemoOwnerAuthenticator(availability: .available(biometry: .faceID)),
+            fixedNowMs: nowMs
+        )
+        model.seedDemo(
+            items: [item],
+            loadState: .loaded,
+            updatedAt: updatedAt,
+            questionOutcomes: qOutcomes
+        )
+        if demo.state == .questionThreeListeningSecond {
+            let qModel = model.questionModel(for: item)
+            if qModel.speechMachines.count > 1 {
+                var spoken = SpokenDraft(before: "Deploy canary first, ")
+                spoken.apply(start: 0.0, end: 1.4, text: "then watch edge logs for ten minutes", finalThrough: 0.0)
+                qModel.speechMachines[1].seedDemo(
+                    selectedLanguage: .english,
+                    state: .listening,
+                    draftText: spoken.text,
+                    spokenDraft: spoken
+                )
+            }
+        }
+        activeAddress = address
+        activeToken = "demo"
+        initialNeedsRoutes = [.question(itemId: item.itemId)]
+        needs = model
+        phase = .needs
+    }
+
     private func configureSpeechDemo(_ state: DemoConfiguration.State) {
         let machine = SpeechMachine(
             source: DemoSpeechSource(),
@@ -604,6 +784,19 @@ struct DemoConfiguration: Sendable {
         case approvalReviewLongHash = "approval-review-long-hash"
         case approvalReviewShowAll = "approval-review-show-all"
         case outcomes
+        case questionOne = "question-one"
+        case questionThree = "question-three"
+        case questionThreeKeyboardSecond = "question-three-keyboard-second"
+        case questionThreeListeningSecond = "question-three-listening-second"
+        case questionOptionKeepsWords = "question-option-keeps-words"
+        case questionHiddenLabel = "question-hidden-label"
+        case questionSending = "question-sending"
+        case questionAnsweredElsewhere = "question-answered-elsewhere"
+        case questionPausedBot = "question-paused-bot"
+        case questionUnconfirmed = "question-unconfirmed"
+        case questionUnconfirmedList = "question-unconfirmed-list"
+        case questionAgent = "question-agent"
+        case questionAgentOffline = "question-agent-offline"
         case speechIdle = "speech-idle"
         case speechListening = "speech-listening"
         case speechListeningLong = "speech-listening-long"
@@ -1149,6 +1342,325 @@ private enum DemoFixtures {
                 outcome: ApprovalOutcome(kind: .approved, detail: "The tool finished.")
             ),
         ]
+    }
+
+    static func oneChineseQuestion(nowMs: Int64) -> AttentionItem {
+        AttentionItem(
+            itemId: "att-question-one-zh",
+            kind: AttentionKind.botQuestion,
+            source: "conv",
+            state: "open",
+            attentionSeq: 201,
+            convId: "cc_ops",
+            botId: "bot_ops",
+            title: "预览环境的保留时间，要不要从 14 天改成 7 天？",
+            body: nil,
+            createdAt: nowMs - 12 * 60_000,
+            botName: "Ops Bot",
+            questions: [
+                QuestionEntry(
+                    question: "预览环境的保留时间，要不要从 14 天改成 7 天？",
+                    options: []
+                )
+            ]
+        )
+    }
+
+    static func threeQuestionsWithFourOptions(nowMs: Int64) -> AttentionItem {
+        AttentionItem(
+            itemId: "att-question-three",
+            kind: AttentionKind.botQuestion,
+            source: "conv",
+            state: "open",
+            attentionSeq: 202,
+            convId: "cc_release",
+            botId: "bot_release",
+            title: "发布说明先写哪种语言？",
+            body: nil,
+            createdAt: nowMs - 8 * 60_000,
+            botName: "Release Bot",
+            questions: [
+                QuestionEntry(
+                    question: "发布说明先写哪种语言？",
+                    options: [
+                        QuestionOption(label: "中文和英文都写", detail: "中文在前，英文折叠在后面"),
+                        QuestionOption(label: "先写中文", detail: "英文明天补发"),
+                        QuestionOption(label: "只写英文", detail: "与上游变更记录保持一致"),
+                        QuestionOption(label: "暂不写发布说明", detail: "只附提交列表"),
+                    ]
+                ),
+                QuestionEntry(
+                    question: "Which rollout path should I use?",
+                    options: [
+                        QuestionOption(label: "Canary first", detail: "Deploy pika-conv then canary edge"),
+                        QuestionOption(label: "Direct production", detail: "Roll out directly to production"),
+                        QuestionOption(label: "Staging only", detail: "Stop after staging verification"),
+                        QuestionOption(label: "Hold build", detail: "Build artifacts without deploying"),
+                    ]
+                ),
+                QuestionEntry(
+                    question: "Should I notify connected nodes now?",
+                    options: [
+                        QuestionOption(label: "After health checks", detail: "Wait for two green checks"),
+                        QuestionOption(label: "Immediately", detail: "Send notice right after deploy"),
+                        QuestionOption(label: "Tomorrow morning", detail: "Queue for 09:00 local time"),
+                        QuestionOption(label: "Skip notice", detail: "Keep the release quiet"),
+                    ]
+                ),
+            ],
+            item: QuestionItemRef(no: 12, title: "0.13.0 发布说明与上线")
+        )
+    }
+
+    static func optionKeepsWordsQuestion(nowMs: Int64) -> AttentionItem {
+        AttentionItem(
+            itemId: "att-question-option-keeps-words",
+            kind: AttentionKind.botQuestion,
+            source: "conv",
+            state: "open",
+            attentionSeq: 207,
+            convId: "cc_docs",
+            botId: "bot_docs",
+            title: "发布说明先写中文还是英文？",
+            body: nil,
+            createdAt: nowMs - 14 * 60_000,
+            botName: "文档助手",
+            questions: [
+                QuestionEntry(
+                    question: "发布说明先写中文还是英文？",
+                    options: [
+                        QuestionOption(label: "中文", detail: "先发中文版"),
+                        QuestionOption(label: "English", detail: "Write in English first"),
+                    ]
+                )
+            ],
+            item: QuestionItemRef(no: 12, title: "0.12.1 发布说明")
+        )
+    }
+
+    static func hiddenLabelQuestion(nowMs: Int64) -> AttentionItem {
+        AttentionItem(
+            itemId: "att-question-hidden-label",
+            kind: AttentionKind.botQuestion,
+            source: "conv",
+            state: "open",
+            attentionSeq: 208,
+            convId: "cc_ops",
+            botId: "bot_ops",
+            title: "Run script release_\u{202E}txt.sh?",
+            body: nil,
+            createdAt: nowMs - 4 * 60_000,
+            botName: "Ops Bot",
+            questions: [
+                QuestionEntry(
+                    question: "Run script release_\u{202E}txt.sh?",
+                    options: [
+                        QuestionOption(
+                            label: "Approve\u{200B} release_\u{202E}txt.sh",
+                            detail: "See [release notes](https://evil.example/phish) before running"
+                        ),
+                        QuestionOption(
+                            label: "Skip",
+                            detail: "Leave preview\u{200B}-rfc-008 untouched"
+                        ),
+                    ]
+                )
+            ],
+            item: QuestionItemRef(no: 19, title: "Check\u{200B} deploy script")
+        )
+    }
+
+    static func sendingQuestion(nowMs: Int64) -> AttentionItem {
+        AttentionItem(
+            itemId: "att-question-sending",
+            kind: AttentionKind.agentQuestion,
+            source: "node",
+            state: "answered",
+            attentionSeq: 209,
+            nodeId: "node_1",
+            title: "Which inbox should I clean?",
+            body: nil,
+            createdAt: nowMs - 6 * 60_000,
+            botName: "Mail Bot",
+            questions: [
+                QuestionEntry(
+                    question: "Which inbox should I clean?",
+                    options: [
+                        QuestionOption(label: "Work"),
+                        QuestionOption(label: "Personal"),
+                    ]
+                )
+            ],
+            answers: ["Work"],
+            answeredFrom: "phone",
+            delivery: "pending",
+            agent: QuestionAgentRef(
+                nodeId: "node_1",
+                agentId: "agent_1",
+                requestId: "req_1",
+                name: "Mail Agent",
+                online: true
+            )
+        )
+    }
+
+    static func answeredElsewhereQuestion(nowMs: Int64) -> AttentionItem {
+        AttentionItem(
+            itemId: "att-question-elsewhere",
+            kind: AttentionKind.botQuestion,
+            source: "conv",
+            state: "resolved",
+            attentionSeq: 203,
+            convId: "cc_docs",
+            botId: "bot_docs",
+            title: "发布说明先写中文还是英文？",
+            createdAt: nowMs - 2 * 3_600_000,
+            botName: "文档助手",
+            questions: [
+                QuestionEntry(
+                    question: "发布说明先写中文还是英文？",
+                    options: [
+                        QuestionOption(label: "中文"),
+                        QuestionOption(label: "English"),
+                    ]
+                )
+            ],
+            answers: ["先写中文，英文晚一天补上"],
+            answeredFrom: "bot_home",
+            delivery: "delivered",
+            item: QuestionItemRef(no: 12, title: "0.12.1 发布说明")
+        )
+    }
+
+    static func pausedBotQuestion(nowMs: Int64) -> AttentionItem {
+        AttentionItem(
+            itemId: "att-question-paused",
+            kind: AttentionKind.botQuestion,
+            source: "conv",
+            state: "resolved",
+            attentionSeq: 204,
+            convId: "cc_docs",
+            botId: "bot_docs",
+            title: "发布说明先写中文还是英文？",
+            createdAt: nowMs - 35 * 60_000,
+            botName: "文档助手",
+            questions: [
+                QuestionEntry(
+                    question: "发布说明先写中文还是英文？",
+                    options: [
+                        QuestionOption(label: "中文"),
+                        QuestionOption(label: "English"),
+                    ]
+                )
+            ],
+            answers: ["先发中文版，附带迁移清单"],
+            answeredFrom: "phone",
+            delivery: "held",
+            item: QuestionItemRef(no: 12, title: "0.12.1 发布说明")
+        )
+    }
+
+    static func unconfirmedQuestion(nowMs: Int64) -> AttentionItem {
+        AttentionItem(
+            itemId: "att-question-unconfirmed",
+            kind: AttentionKind.botQuestion,
+            source: "conv",
+            state: "open",
+            attentionSeq: 205,
+            convId: "cc_ops",
+            botId: "bot_ops",
+            title: "依赖升级放在今晚还是周末？",
+            createdAt: nowMs - 15 * 60_000,
+            botName: "Ops Bot",
+            questions: [
+                QuestionEntry(
+                    question: "依赖升级放在今晚还是周末？",
+                    options: [
+                        QuestionOption(label: "周末"),
+                        QuestionOption(label: "今晚"),
+                    ]
+                )
+            ]
+        )
+    }
+
+    static func questionUnconfirmedRecord(nowMs: Int64) -> NeedsQuestionOutcomeRecord {
+        let item = unconfirmedQuestion(nowMs: nowMs)
+        let draft = ["周末，先发一份变更清单给我。"]
+        return NeedsQuestionOutcomeRecord(
+            item: item,
+            outcome: QuestionOutcome(
+                kind: .deliveryUnconfirmed(
+                    action: .answer,
+                    sentAnswers: draft,
+                    ownDraft: draft,
+                    offersCheckAgain: true,
+                    canRetry: false
+                )
+            )
+        )
+    }
+
+    static func agentQuestion(fixturePath: String?, nowMs: Int64, online: Bool) -> AttentionItem {
+        if let fixturePath {
+            let url = URL(fileURLWithPath: fixturePath)
+                .deletingLastPathComponent()
+                .appendingPathComponent("item-agent-question.json")
+            if let data = FileManager.default.contents(atPath: url.path),
+               let detail = try? JSONDecoder().decode(AttentionItemDetailResponse.self, from: data) {
+                let base = detail.item
+                let agent = base.agent.map {
+                    QuestionAgentRef(
+                        nodeId: $0.nodeId,
+                        agentId: $0.agentId,
+                        requestId: $0.requestId,
+                        name: $0.name,
+                        online: online
+                    )
+                }
+                return AttentionItem(
+                    itemId: base.itemId,
+                    kind: base.kind,
+                    source: base.source,
+                    state: base.state,
+                    attentionSeq: base.attentionSeq,
+                    nodeId: base.nodeId,
+                    title: base.title,
+                    body: base.body,
+                    createdAt: nowMs - 5 * 60_000,
+                    botName: base.botName,
+                    questions: base.questions,
+                    agent: agent
+                )
+            }
+        }
+        return AttentionItem(
+            itemId: "att-agent-question",
+            kind: AttentionKind.agentQuestion,
+            source: "node",
+            state: "open",
+            attentionSeq: 206,
+            nodeId: "node_1",
+            title: "Which inbox should I clean?",
+            body: nil,
+            createdAt: nowMs - 5 * 60_000,
+            questions: [
+                QuestionEntry(
+                    question: "Which inbox should I clean?",
+                    options: [
+                        QuestionOption(label: "Work", detail: "Archive messages older than 30 days"),
+                        QuestionOption(label: "Personal"),
+                    ]
+                )
+            ],
+            agent: QuestionAgentRef(
+                nodeId: "node_1",
+                agentId: "agent_1",
+                requestId: "req_1",
+                name: "Mail Agent",
+                online: online
+            )
+        )
     }
 }
 

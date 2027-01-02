@@ -10,7 +10,8 @@ public enum PikaAPIError: Error, Equatable, Sendable {
         code: String?,
         state: String? = nil,
         reason: String? = nil,
-        message: String? = nil
+        message: String? = nil,
+        item: AttentionItem? = nil
     )
     case transport(Int)
 }
@@ -202,6 +203,64 @@ public struct PikaAPI: Sendable {
         throw Self.httpError(status: http.statusCode, data: data)
     }
 
+    /// `POST /api/v1/attention/:id/resolve` with `{"action": "answer", "answers": [...]}`.
+    /// Sends no `from` because Edge writes `"phone"` for phone tokens (section 7).
+    public func answerQuestion(id: String, answers: [String]) async throws -> AttentionResolveReply {
+        struct Body: Encodable {
+            let action: String
+            let answers: [String]
+        }
+        var request = URLRequest(
+            url: base.appending(pathSegments: ["api", "v1", "attention", id, "resolve"])
+        )
+        request.httpMethod = "POST"
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+        request.httpBody = try encoder.encode(Body(action: "answer", answers: answers))
+
+        let (data, http) = try await send(request)
+        guard (200..<300).contains(http.statusCode) else {
+            throw Self.httpError(status: http.statusCode, data: data)
+        }
+        do {
+            return try JSONDecoder().decode(AttentionResolveReply.self, from: data)
+        } catch {
+            throw PikaAPIError.invalidResponse
+        }
+    }
+
+    /// `POST /api/v1/attention/:id/resolve` with `{"action": "dismiss"}`.
+    public func dismissQuestion(id: String) async throws -> AttentionResolveReply {
+        struct Body: Encodable {
+            let action: String
+        }
+        var request = URLRequest(
+            url: base.appending(pathSegments: ["api", "v1", "attention", id, "resolve"])
+        )
+        request.httpMethod = "POST"
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+        request.httpBody = try encoder.encode(Body(action: "dismiss"))
+
+        let (data, http) = try await send(request)
+        guard (200..<300).contains(http.statusCode) else {
+            throw Self.httpError(status: http.statusCode, data: data)
+        }
+        do {
+            return try JSONDecoder().decode(AttentionResolveReply.self, from: data)
+        } catch {
+            throw PikaAPIError.invalidResponse
+        }
+    }
+
     /// `DELETE /api/v1/auth/clients/self`. A `401` means the token is already gone.
     public func revokeSelf() async throws {
         var request = URLRequest(url: base.appending(path: "api/v1/auth/clients/self"))
@@ -224,7 +283,8 @@ public struct PikaAPI: Sendable {
             code: body?.error,
             state: body?.resolvedState,
             reason: body?.resolvedReason,
-            message: body?.message
+            message: body?.message,
+            item: body?.resolvedItem
         )
     }
 

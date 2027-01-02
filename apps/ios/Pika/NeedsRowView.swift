@@ -19,9 +19,17 @@ struct NeedsRowView: View {
         item.expiresAt.flatMap { TimeText.timeLeft(expiresAtMs: $0, nowMs: nowMs) }
     }
 
+    private var hasInlineQuickChoices: Bool {
+        item.isQuestion && item.effectiveQuestions.count <= 1 && !item.firstQuestionOptionLabels.isEmpty
+    }
+
+    private var openHint: LocalizedStringKey {
+        item.isQuestion ? "Opens question" : "Opens approval summary"
+    }
+
     var body: some View {
         Group {
-            if let onOpen {
+            if let onOpen, !hasInlineQuickChoices {
                 Button(action: onOpen) {
                     rowContent
                         .frame(maxWidth: .infinity, alignment: .leading)
@@ -29,7 +37,7 @@ struct NeedsRowView: View {
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel(Text(accessibilityLabel))
-                .accessibilityHint(Text("Opens approval summary"))
+                .accessibilityHint(Text(openHint))
             } else {
                 rowContent
             }
@@ -55,9 +63,9 @@ struct NeedsRowView: View {
                 .frame(width: 22, height: 22, alignment: .center)
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 2) {
-                headerBlock
-                    .accessibilityElement(children: .ignore)
-                    .accessibilityLabel(Text(accessibilityLabel))
+                tappableHeader {
+                    headerBlock
+                }
                 questionSection
             }
         }
@@ -65,30 +73,49 @@ struct NeedsRowView: View {
 
     private var stackedLayout: some View {
         VStack(alignment: .leading, spacing: 4) {
-            VStack(alignment: .leading, spacing: 4) {
-                HStack(alignment: .center) {
-                    iconView
-                    Spacer(minLength: 8)
-                    ageText
+            tappableHeader {
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(alignment: .center) {
+                        iconView
+                        Spacer(minLength: 8)
+                        ageText
+                    }
+                    Text(verbatim: VisibleText.reveal(item.displayTitle))
+                        .font(.headline)
+                        .foregroundStyle(theme.ink)
+                        .multilineTextAlignment(.leading)
+                        .fixedSize(horizontal: false, vertical: true)
+                    metaRow
+                    bodyText
                 }
-                Text(item.displayTitle)
-                    .font(.headline)
-                    .foregroundStyle(theme.ink)
-                    .multilineTextAlignment(.leading)
-                    .fixedSize(horizontal: false, vertical: true)
-                metaRow
-                bodyText
             }
+            questionSection
+        }
+    }
+
+    @ViewBuilder
+    private func tappableHeader<Content: View>(@ViewBuilder content: () -> Content) -> some View {
+        if let onOpen, hasInlineQuickChoices {
+            Button(action: onOpen) {
+                content()
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
             .accessibilityElement(children: .ignore)
             .accessibilityLabel(Text(accessibilityLabel))
-            questionSection
+            .accessibilityHint(Text(openHint))
+        } else {
+            content()
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel(Text(accessibilityLabel))
         }
     }
 
     private var headerBlock: some View {
         VStack(alignment: .leading, spacing: 4) {
             HStack(alignment: .firstTextBaseline, spacing: 8) {
-                Text(item.displayTitle)
+                Text(verbatim: VisibleText.reveal(item.displayTitle))
                     .font(.headline)
                     .foregroundStyle(theme.ink)
                     .multilineTextAlignment(.leading)
@@ -131,7 +158,7 @@ struct NeedsRowView: View {
     private var bodyText: some View {
         if item.kind == AttentionKind.hostApproval || item.isQuestion,
            let body = cleaned(item.body) {
-            Text(body)
+            Text(verbatim: VisibleText.reveal(body))
                 .font(.subheadline)
                 .foregroundStyle(theme.muted)
                 .multilineTextAlignment(.leading)
@@ -146,10 +173,12 @@ struct NeedsRowView: View {
             return nil
         case AttentionKind.botQuestion:
             if let itemNo = item.item?.no { return ("Item \(itemNo)", false) }
+            if item.effectiveQuestions.count > 1 { return ("\(item.effectiveQuestions.count) questions", false) }
             if let timeLeft { return (timeLeft, true) }
             return nil
         case AttentionKind.agentQuestion:
             if item.agent?.online == false { return ("Machine offline", true) }
+            if item.effectiveQuestions.count > 1 { return ("\(item.effectiveQuestions.count) questions", false) }
             if let name = cleaned(item.agent?.name) { return (name, false) }
             return nil
         default:
@@ -162,7 +191,7 @@ struct NeedsRowView: View {
     private func metaAttributedString(bot: String?, extra: (text: String, amber: Bool)?) -> AttributedString {
         var result = AttributedString()
         if let bot {
-            var part = AttributedString(bot)
+            var part = AttributedString(VisibleText.reveal(bot))
             part.foregroundColor = theme.muted
             result += part
         }
@@ -172,7 +201,7 @@ struct NeedsRowView: View {
                 separator.foregroundColor = theme.muted
                 result += separator
             }
-            var part = AttributedString(extra.text)
+            var part = AttributedString(VisibleText.reveal(extra.text))
             part.foregroundColor = extra.amber ? theme.amberText : theme.muted
             result += part
         }
@@ -182,44 +211,36 @@ struct NeedsRowView: View {
     @ViewBuilder
     private var questionSection: some View {
         if item.isQuestion {
-            let options = item.firstQuestionOptionLabels
-            let draftText = cleaned(draft)
+            let options = item.effectiveQuestions.count <= 1 ? item.firstQuestionOptionLabels : []
+            let preview = QuestionDraft.listPreview(raw: draft)
+            let draftText = preview.ownPreview
             if !options.isEmpty || draftText != nil {
                 VStack(alignment: .leading, spacing: 10) {
                     if !options.isEmpty {
                         if stacked {
                             VStack(spacing: 10) {
                                 ForEach(options, id: \.self) { option in
-                                    choiceButton(option, fillWidth: true)
+                                    choiceButton(
+                                        option,
+                                        selected: preview.chosenOption == option,
+                                        fillWidth: true
+                                    )
                                 }
                             }
                         } else {
                             FlowLayout(spacing: 10, lineSpacing: 10) {
                                 ForEach(options, id: \.self) { option in
-                                    choiceButton(option, fillWidth: false)
+                                    choiceButton(
+                                        option,
+                                        selected: preview.chosenOption == option,
+                                        fillWidth: false
+                                    )
                                 }
                             }
                         }
                     }
                     if let draftText {
-                        Text(draftText)
-                            .font(.callout)
-                            .foregroundStyle(disabled ? theme.subtle : theme.ink)
-                            .multilineTextAlignment(.center)
-                            .frame(maxWidth: .infinity)
-                            .padding(.horizontal, 18)
-                            .padding(.vertical, 10)
-                            .background(
-                                RoundedRectangle(cornerRadius: 24, style: .continuous)
-                                    .fill(theme.softFill)
-                            )
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 24, style: .continuous)
-                                    .stroke(theme.softBorder, lineWidth: 1)
-                            )
-                            .fixedSize(horizontal: false, vertical: true)
-                            .accessibilityElement(children: .ignore)
-                            .accessibilityLabel(Text("Answer draft: \(draftText)"))
+                        draftPreviewView(draftText)
                     }
                 }
                 .padding(.top, 10)
@@ -227,24 +248,64 @@ struct NeedsRowView: View {
         }
     }
 
-    private func choiceButton(_ option: String, fillWidth: Bool) -> some View {
-        Button {
+    @ViewBuilder
+    private func draftPreviewView(_ draftText: String) -> some View {
+        let revealed = VisibleText.reveal(draftText)
+        let label = Text(verbatim: revealed)
+            .font(.callout)
+            .foregroundStyle(disabled ? theme.subtle : theme.ink)
+            .multilineTextAlignment(.center)
+            .frame(maxWidth: .infinity)
+            .padding(.horizontal, 18)
+            .padding(.vertical, 10)
+            .background(
+                RoundedRectangle(cornerRadius: 24, style: .continuous)
+                    .fill(theme.softFill)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 24, style: .continuous)
+                    .stroke(theme.softBorder, lineWidth: 1)
+            )
+            .fixedSize(horizontal: false, vertical: true)
+
+        if let onOpen, hasInlineQuickChoices {
+            Button(action: onOpen) {
+                label
+            }
+            .buttonStyle(.plain)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(Text(verbatim: String(localized: "Answer draft: \(revealed)")))
+            .accessibilityHint(Text(openHint))
+        } else {
+            label
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel(Text(verbatim: String(localized: "Answer draft: \(revealed)")))
+        }
+    }
+
+    private func choiceButton(_ option: String, selected: Bool, fillWidth: Bool) -> some View {
+        let revealed = VisibleText.reveal(option)
+        return Button {
             onChoose(option)
         } label: {
-            Text(option)
-                .font(.body)
+            Text(verbatim: revealed)
+                .font(.body.weight(selected ? .semibold : .regular))
                 .foregroundStyle(disabled ? theme.subtle : theme.ink)
                 .multilineTextAlignment(.center)
                 .padding(.horizontal, 15)
                 .padding(.vertical, 10)
                 .frame(maxWidth: fillWidth ? .infinity : nil, minHeight: 44)
-                .background(Capsule(style: .continuous).fill(theme.softFill))
-                .overlay(Capsule(style: .continuous).stroke(theme.softBorder, lineWidth: 1))
+                .background(Capsule(style: .continuous).fill(selected ? theme.raised : theme.softFill))
+                .overlay(
+                    Capsule(style: .continuous)
+                        .stroke(selected ? theme.accent : theme.softBorder, lineWidth: selected ? 1.5 : 1)
+                )
                 .contentShape(Capsule())
         }
         .buttonStyle(.plain)
         .disabled(disabled)
-        .accessibilityLabel(Text(option))
+        .accessibilityAddTraits(selected ? .isSelected : [])
+        .accessibilityLabel(Text(verbatim: revealed))
     }
 
     private var accessibilityLabel: String {

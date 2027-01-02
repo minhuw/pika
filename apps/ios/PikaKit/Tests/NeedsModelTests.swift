@@ -261,7 +261,8 @@ final class NeedsModelTests: XCTestCase {
         drafts.failSaves(nil)
         model.choose(option: "Yes", for: item)
         XCTAssertNil(model.draftError)
-        XCTAssertEqual(model.drafts[item.itemId], "Yes")
+        let decoded = QuestionDraft.decodeEntries(model.drafts[item.itemId], questionCount: 1)
+        XCTAssertEqual(decoded, [QuestionAnswerDraft(chosenOption: "Yes", ownText: "", active: .option)])
     }
 }
 

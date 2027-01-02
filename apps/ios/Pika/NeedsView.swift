@@ -3,6 +3,7 @@ import SwiftUI
 enum NeedsRoute: Hashable {
     case approvalSummary(itemId: String)
     case approvalReview(itemId: String)
+    case question(itemId: String)
 }
 
 struct NeedsView: View {
@@ -89,6 +90,24 @@ struct NeedsView: View {
                     initialShowDetails: app.demoReviewShowDetails,
                     initialExpandLongArgs: app.demoReviewExpandLongArgs,
                     scrollToBottomOnAppear: app.demoReviewScrollToBottom
+                )
+            } else {
+                missingApprovalView
+            }
+        case .question(let itemId):
+            if let question = model.questionModel(forID: itemId) {
+                QuestionView(
+                    model: question,
+                    nowMs: model.nowMs,
+                    isOffline: model.isOffline,
+                    onBack: { popRoute() },
+                    onRemoveOutcome: {
+                        model.removeQuestionOutcome(itemId: itemId)
+                        popRoute()
+                    },
+                    scrollToBottomOnAppear: app.demoReviewScrollToBottom,
+                    initialFocusedQuestionIndex: app.demoQuestionFocusIndex,
+                    initialScrollToQuestionIndex: app.demoQuestionScrollIndex
                 )
             } else {
                 missingApprovalView
@@ -267,10 +286,9 @@ struct NeedsView: View {
                                 disabled: model.isOffline,
                                 onChoose: { option in
                                     model.choose(option: option, for: item)
+                                    path.append(.question(itemId: item.itemId))
                                 },
-                                onOpen: item.kind == AttentionKind.hostApproval
-                                    ? { path.append(.approvalSummary(itemId: item.itemId)) }
-                                    : nil
+                                onOpen: openAction(for: item)
                             )
                         case .outcome(let record):
                             NeedsOutcomeCardView(
@@ -284,15 +302,48 @@ struct NeedsView: View {
                                     ? { path.append(.approvalReview(itemId: record.item.itemId)) }
                                     : nil
                             )
+                        case .questionOutcome(let record):
+                            NeedsQuestionOutcomeCardView(
+                                record: record,
+                                isChecking: model.checkingOutcomeIDs.contains(record.item.itemId),
+                                isOffline: model.isOffline,
+                                onCheckAgain: {
+                                    Task { await model.checkAgain(itemId: record.item.itemId) }
+                                },
+                                onOpen: (!record.outcome.isTerminal || record.outcome.ownDraft != nil)
+                                    ? { path.append(.question(itemId: record.item.itemId)) }
+                                    : nil,
+                                onRemove: record.outcome.keepsCardUntilRemoved
+                                    ? { model.removeQuestionOutcome(itemId: record.item.itemId) }
+                                    : nil
+                            )
                         }
                     }
                 }
-                .padding(.top, entries.first.map { if case .outcome = $0 { return 6 } else { return 0 } } ?? 0)
+                .padding(.top, firstEntryIsCard(entries) ? 6 : 0)
                 .padding(.bottom, 24)
             }
             .refreshable {
                 await model.pullToRefresh()
             }
+        }
+    }
+
+    private func openAction(for item: AttentionItem) -> (() -> Void)? {
+        if item.kind == AttentionKind.hostApproval {
+            return { path.append(.approvalSummary(itemId: item.itemId)) }
+        }
+        if item.isQuestion {
+            return { path.append(.question(itemId: item.itemId)) }
+        }
+        return nil
+    }
+
+    private func firstEntryIsCard(_ entries: [NeedsDisplayEntry]) -> Bool {
+        guard let first = entries.first else { return false }
+        switch first {
+        case .outcome, .questionOutcome: return true
+        case .open: return false
         }
     }
 }
