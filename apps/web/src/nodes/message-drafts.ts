@@ -262,10 +262,8 @@ export class AnswerDrafts {
 		this.#getHolder = getHolder;
 		this.#notify = notify;
 		this.all = {
-			get: () => {
-				this.#getHolder();
-				return this.#allSnapshot;
-			},
+			// Opens nothing: opening a holder notifies the listeners, and they read again. `subscribe` opens it once.
+			get: () => this.#allSnapshot,
 			subscribe: (listener) => {
 				this.#getHolder();
 				this.#listeners.add(listener);
