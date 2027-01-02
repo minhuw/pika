@@ -85,6 +85,8 @@ export interface BotItemDrawerProps {
 	onOpenDocument?: (docId: string) => void;
 	onOpenConversation?: (convId: string) => void;
 	onClose: () => void;
+	/** Target to focus when the drawer closes (`false` lets the caller restore focus itself). */
+	finalFocus?: boolean | (() => HTMLElement | null | boolean);
 }
 
 const CLEAN_FORM: BotItemFormGuard = { dirty: false, saving: false };
@@ -108,6 +110,7 @@ export function BotItemDrawer({
 	onOpenDocument,
 	onOpenConversation,
 	onClose,
+	finalFocus,
 }: BotItemDrawerProps) {
 	const phone = usePhoneViewport();
 	const toast = useToast();
@@ -485,6 +488,7 @@ export function BotItemDrawer({
 		>
 			<DrawerContent
 				aria-modal="true"
+				{...(finalFocus !== undefined ? { finalFocus } : {})}
 				className={phone ? "w-full border-l-0" : undefined}
 				data-bot-item-drawer={creating ? "new" : shownNo !== null ? String(shownNo) : undefined}
 			>

@@ -910,6 +910,7 @@ export function DesignPlayground() {
 	/** By Bot: the open conversation, or `new` for a new draft. A Bot without an entry shows its home chat. */
 	const [botChats, setBotChats] = useState<Readonly<Record<string, { convId?: string }>>>({});
 	const [botSwitcherOpen, setBotSwitcherOpen] = useState(false);
+	const [botBoardFor, setBotBoardFor] = useState<string>();
 	const [botDeliveries, setBotDeliveries] = useState<Map<string, BotWebhookDeliveryRecord[]>>(
 		() => new Map(Object.entries(initialBotsFixture.deliveriesByWebhook)),
 	);
@@ -1156,7 +1157,36 @@ export function DesignPlayground() {
 				refresh: asyncNoop,
 			};
 		}
-		const list = selectedBotId ? (botItemsByBot[selectedBotId] ?? []) : [];
+		const baseList = selectedBotId ? (botItemsByBot[selectedBotId] ?? []) : [];
+		const list =
+			initialParams.itemsState === "long" && selectedBotId
+				? [
+						...baseList,
+						...Array.from({ length: 24 }, (_, idx) => {
+							const no = 100 + idx;
+							const statuses = ["planned", "in_progress", "waiting", "done"] as const;
+							const status = statuses[idx % statuses.length]!;
+							const closedAt = status === "done" ? BASE_TIME - (idx + 1) * 3_600_000 : undefined;
+							return {
+								no,
+								title:
+									idx % 3 === 0
+										? `核对长列表滚动时的看板列头固定效果 #${no}`
+										: `Verify sticky Board column header and card contrast under long list #${no}`,
+								status,
+								links: [],
+								body: "",
+								notes:
+									status === "waiting"
+										? [{ at: BASE_TIME - idx * 600_000, by: "bot" as const, status, text: "Waiting on CI run" }]
+										: [],
+								createdAt: BASE_TIME - (idx + 2) * 3_600_000,
+								updatedAt: BASE_TIME - (idx + 1) * 1_800_000,
+								...(closedAt !== undefined ? { closedAt } : {}),
+							};
+						}),
+					]
+				: baseList;
 		const open = list
 			.filter((item) => !isClosedBotItemStatus(item.status))
 			.map(summarizeBotItem)
@@ -1286,10 +1316,12 @@ export function DesignPlayground() {
 		[initialBotsFixture],
 	);
 	const showBotChat = useCallback((botId: string, convId?: string) => {
+		setBotBoardFor(undefined);
 		setSelectedBotId(botId);
 		setBotChats((prev) => ({ ...prev, [botId]: convId ? { convId } : {} }));
 	}, []);
 	const showBotHomeChat = useCallback((botId: string) => {
+		setBotBoardFor(undefined);
 		setSelectedBotId(botId);
 		setBotChats(({ [botId]: _left, ...rest }) => rest);
 	}, []);
@@ -1795,11 +1827,15 @@ export function DesignPlayground() {
 								{...(selectedBotId ? { selectedBotId } : {})}
 								{...(botConversationId ? { selectedConversationId: botConversationId } : {})}
 								draftIntent={botDraftIntent}
-								onSelectBot={setSelectedBotId}
+								onSelectBot={(botId) => {
+									setBotBoardFor(undefined);
+									setSelectedBotId(botId);
+								}}
 								onOpenHomeChat={showBotHomeChat}
 								onSelectConversation={showBotChat}
 								onOpenAgent={() => setDomain("agents")}
 								onOpenSwitcher={(botId) => {
+									setBotBoardFor(undefined);
 									setSelectedBotId(botId);
 									setBotSwitcherOpen(true);
 								}}
@@ -1864,6 +1900,8 @@ export function DesignPlayground() {
 									onSelectConversation={showBotChat}
 									switcherOpen={botSwitcherOpen}
 									onSwitcherOpenChange={setBotSwitcherOpen}
+									boardOpen={Boolean(selectedBotId && botBoardFor === selectedBotId)}
+									onBoardOpenChange={(open) => setBotBoardFor(open && selectedBotId ? selectedBotId : undefined)}
 									onOpenAgent={() => setDomain("agents")}
 									onOpenDocument={noop}
 									deliveriesByWebhook={botDeliveries}

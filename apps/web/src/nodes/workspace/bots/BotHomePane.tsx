@@ -9,6 +9,7 @@ import {
 	CirclePause,
 	CircleStop,
 	CircleX,
+	Columns3,
 	Copy,
 	Ellipsis,
 	Eye,
@@ -91,6 +92,7 @@ export interface BotHomePaneProps {
 	items?: BotItemsFeed;
 	onOpenItem?: (no: number) => void;
 	onNewItem?: () => void;
+	onOpenBoard?: () => void;
 	conversations: readonly BotConversationSummary[];
 	runs: readonly BotRunRecord[];
 	automations: readonly CloudBotAutomation[];
@@ -301,6 +303,7 @@ export function BotHomePane({
 	items,
 	onOpenItem,
 	onNewItem,
+	onOpenBoard,
 	conversations,
 	runs,
 	automations,
@@ -413,12 +416,21 @@ export function BotHomePane({
 				density="compact"
 				title="In progress"
 				{...(inProgress > 0 ? { count: inProgress } : {})}
-				{...(onNewItem
+				{...(onOpenBoard || onNewItem
 					? {
 							actions: (
-								<IconButton type="button" label="New item" tooltip size="icon-xs" onClick={onNewItem} data-bot-home-new-item="">
-									<Plus {...uiIcon(14)} />
-								</IconButton>
+								<>
+									{onOpenBoard && (
+										<IconButton type="button" label="Board" tooltip size="icon-xs" onClick={onOpenBoard} data-bot-home-open-board="">
+											<Columns3 {...uiIcon(14)} />
+										</IconButton>
+									)}
+									{onNewItem && (
+										<IconButton type="button" label="New item" tooltip size="icon-xs" onClick={onNewItem} data-bot-home-new-item="">
+											<Plus {...uiIcon(14)} />
+										</IconButton>
+									)}
+								</>
 							),
 						}
 					: {})}

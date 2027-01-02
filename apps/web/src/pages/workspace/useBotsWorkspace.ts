@@ -196,6 +196,7 @@ export function useBotsWorkspace({
 	const [selections, setSelections] = useState<Readonly<Record<string, BotSelection>>>({});
 	const [settings, setSettings] = useState<{ botId: string; target: BotSettingsTarget } | null>(null);
 	const [switcherOpen, setSwitcherOpen] = useState(false);
+	const [boardFor, setBoardFor] = useState<string>();
 	const [details, setDetails] = useState<Readonly<Record<string, BotDetailData>>>({});
 	const [deliveriesByWebhook, setDeliveriesByWebhook] = useState<Map<string, CloudBotWebhookDelivery[]>>(() => new Map());
 	const [loadingList, setLoadingList] = useState(false);
@@ -227,6 +228,7 @@ export function useBotsWorkspace({
 		setBots([]);
 		setSelectedBotId(undefined);
 		setSelections({});
+		setBoardFor(undefined);
 		setDetails({});
 		setError(null);
 		linkedRef.current = undefined;
@@ -259,6 +261,7 @@ export function useBotsWorkspace({
 
 	const choose = useCallback((botId: string, selection: BotSelection) => {
 		choicesRef.current.set(botId, (choicesRef.current.get(botId) ?? 0) + 1);
+		setBoardFor(undefined);
 		setSelections((prev) => ({ ...prev, [botId]: selection }));
 	}, []);
 
@@ -306,6 +309,7 @@ export function useBotsWorkspace({
 			setError(null);
 			setSettings(null);
 			setSwitcherOpen(false);
+			setBoardFor(undefined);
 			if (botId && botId === selectedBotIdRef.current) choose(botId, HOME);
 			setSelectedBotId(botId);
 		},
@@ -360,12 +364,18 @@ export function useBotsWorkspace({
 
 	/** Opens the list of all conversations of a Bot, in its bar. */
 	const openSwitcher = useCallback((botId: string) => {
+		setBoardFor(undefined);
 		if (selectedBotIdRef.current !== botId) {
 			linkedRef.current = undefined;
 			setSettings(null);
 			setSelectedBotId(botId);
 		}
 		setSwitcherOpen(true);
+	}, []);
+
+	const setBoardOpen = useCallback((open: boolean) => {
+		const id = selectedBotIdRef.current;
+		setBoardFor(open && id ? id : undefined);
 	}, []);
 
 	const setSettingsTarget = useCallback((target: BotSettingsTarget | null) => {
@@ -924,6 +934,8 @@ export function useBotsWorkspace({
 		switcherOpen,
 		setSwitcherOpen,
 		openSwitcher,
+		boardOpen: Boolean(selectedBotId && boardFor === selectedBotId),
+		setBoardOpen,
 		settingsTarget: settings && settings.botId === selectedBotId ? settings.target : null,
 		setSettingsTarget,
 		detail: effectiveDetail,

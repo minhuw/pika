@@ -489,6 +489,7 @@ export function useStickyScroll({
 			el,
 			"scroll",
 			() => {
+				if (el.clientHeight === 0) return;
 				const now = nowMs();
 				if (
 					!scrollbarDragRef.current &&
@@ -530,6 +531,7 @@ export function useStickyScroll({
 			resizeObserver = new ResizeObserver(() => {
 				const nextHeight = el.scrollHeight;
 				const nextClientHeight = el.clientHeight;
+				if (nextClientHeight === 0) return;
 				const grew = nextHeight > lastScrollHeightRef.current;
 				// Viewport shrink (context tray mounts, composer wraps) raises maxScrollTop
 				// without scrollHeight growing; pinned mode must follow it or the last

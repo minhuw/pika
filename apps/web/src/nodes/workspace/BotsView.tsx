@@ -1,5 +1,5 @@
-import { PanelRight, Plus, SquarePen } from "lucide-react";
-import { type MutableRefObject, useCallback, useContext, useEffect, useId, useMemo, useRef, useState } from "react";
+import { ArrowLeft, PanelRight, Plus, SquarePen } from "lucide-react";
+import { type MutableRefObject, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { AgentFaceProps } from "../../components/AgentFace";
 import { uiIcon } from "../../components/icons";
 import { KubaiBotsEmptyHero } from "../../components/KubaiIcons";
@@ -54,6 +54,7 @@ import {
 } from "../contract";
 import type { PageCommands } from "../keys";
 import { liveAgentsFromNodes } from "../../rich/LiveLinks";
+import { BotBoard } from "./bots/BotBoard";
 import { type BotChatSpawnInput, BotChatTab } from "./bots/BotChatTab";
 import { BotConversationSwitcher } from "./bots/BotConversationSwitcher";
 import { BotHomePane } from "./bots/BotHomePane";
@@ -86,6 +87,9 @@ export type { BotDetailData, BotViewRecord, WebhookDeliveriesMap } from "./bots/
 
 /** The chat column of 760 px, 20 px on each side of it, and Bot Home of 312 px. */
 export const BOT_HOME_DOCK_MIN_WIDTH = 1112;
+
+/** Four columns of the Bot Board need at least 720 px of canvas. */
+export const BOT_BOARD_MIN_WIDTH = 720;
 
 const NO_CONVERSATIONS: readonly BotConversationSummary[] = [];
 const NO_BOTS: readonly string[] = [];
@@ -304,6 +308,9 @@ export interface BotsCanvasProps {
 	onConversationUpdated?: (botId: string, conv: BotConversationSummary) => void;
 	switcherOpen?: boolean;
 	onSwitcherOpenChange?: (open: boolean) => void;
+	/** Whether the four-column Board replaces the chat (when canvas width >= 720 px). */
+	boardOpen?: boolean;
+	onBoardOpenChange?: (open: boolean) => void;
 	/** Whether Bot Home stands beside the chat where there is room, as the owner chose. */
 	botHomeOpen?: boolean;
 	onBotHomeOpenChange?: (open: boolean) => void;
@@ -386,6 +393,8 @@ export function BotsCanvas({
 	onConversationUpdated,
 	switcherOpen,
 	onSwitcherOpenChange,
+	boardOpen: controlledBoardOpen,
+	onBoardOpenChange,
 	botHomeOpen,
 	onBotHomeOpenChange,
 	settingsTarget,
@@ -435,15 +444,23 @@ export function BotsCanvas({
 	// Without a layout engine the width is 0, and the pane stands in its dock.
 	const width = useElementWidth(canvasElement, BOT_HOME_DOCK_MIN_WIDTH, BOT_HOME_DOCK_MIN_WIDTH);
 	const docked = width >= BOT_HOME_DOCK_MIN_WIDTH;
+	const canOpenBoard = width >= BOT_BOARD_MIN_WIDTH;
 	const [ownHomeOpen, setOwnHomeOpen] = useState(true);
 	const [ownSwitcherOpen, setOwnSwitcherOpen] = useState(false);
 	const [ownSettings, setOwnSettings] = useState<BotSettingsTarget | null>(null);
 	/** The Sheet of a narrow canvas. It is no choice for the dock, so it is never kept. */
 	const [sheetFor, setSheetFor] = useState<string>();
+	/** Uncontrolled fallback when the caller does not own `boardOpen`. */
+	const [ownBoardFor, setOwnBoardFor] = useState<string>();
 	const [openItemFor, setOpenItemFor] = useState<
 		{ botId: string; mode: "view"; no: number } | { botId: string; mode: "create"; key: number } | null
 	>(null);
 	const createKeyRef = useRef(0);
+	const boardOpenerRef = useRef<HTMLElement | null>(null);
+	const savedChatScrollRef = useRef<{ top: number; atBottom: boolean } | null>(null);
+	const drawerOpenerRef = useRef<HTMLElement | null>(null);
+	const wasBoardOpenRef = useRef(false);
+	const wasDrawerOpenRef = useRef(false);
 	const [actionError, setActionError] = useState<string | null>(null);
 
 	// Load `/api/v1/cloud/models` when the caller did not supply `cloudProviders`.
@@ -465,6 +482,81 @@ export function BotsCanvas({
 
 	const rawBot = detail?.bot ?? null;
 	const botId = rawBot?.id;
+
+	const settings = settingsTarget === undefined ? ownSettings : settingsTarget;
+	const requestedBoardOpen = Boolean(botId) && (controlledBoardOpen ?? ownBoardFor === botId);
+	const boardOpen = canOpenBoard && requestedBoardOpen;
+	const activeItemDrawer = botId && openItemFor && openItemFor.botId === botId ? openItemFor : null;
+
+	const closeBoard = useCallback(() => {
+		if (onBoardOpenChange) onBoardOpenChange(false);
+		else setOwnBoardFor(undefined);
+	}, [onBoardOpenChange]);
+
+	// Switching Bots clears uncontrolled board state and per-bot scroll/focus anchors.
+	// biome-ignore lint/correctness/useExhaustiveDependencies: intentional reset when switching Bots.
+	useEffect(() => {
+		setOwnBoardFor(undefined);
+		savedChatScrollRef.current = null;
+		boardOpenerRef.current = null;
+		drawerOpenerRef.current = null;
+	}, [botId]);
+
+	// Leaving the Board restores the chat's reading place and returns focus to the button that opened it.
+	useLayoutEffect(() => {
+		const wasOpen = wasBoardOpenRef.current;
+		wasBoardOpenRef.current = boardOpen;
+		if (!wasOpen || boardOpen) return;
+		const saved = savedChatScrollRef.current;
+		savedChatScrollRef.current = null;
+		if (saved !== null) {
+			const scroller = canvasElement?.querySelector<HTMLElement>("[data-bot-chat-transcript]");
+			if (scroller) {
+				scroller.scrollTop = saved.atBottom ? Math.max(0, scroller.scrollHeight - scroller.clientHeight) : saved.top;
+			}
+		}
+		const opener = boardOpenerRef.current;
+		boardOpenerRef.current = null;
+		const target =
+			(opener?.isConnected ? opener : null) ??
+			canvasElement?.querySelector<HTMLElement>("[data-bot-home-open-board]") ??
+			canvasElement?.querySelector<HTMLElement>("[data-bot-home-toggle]") ??
+			null;
+		if (target?.isConnected) target.focus({ preventScroll: true });
+	}, [boardOpen, canvasElement]);
+
+	// Escape leaves the Board when no drawer, dialog or menu stands over it.
+	useEffect(() => {
+		if (!boardOpen || activeItemDrawer || settings || createOpen) return;
+		const onKeyDown = (event: KeyboardEvent) => {
+			if (event.key !== "Escape" || event.defaultPrevented) return;
+			if (document.querySelector('[role="dialog"], [role="alertdialog"], [role="menu"], [data-slot="drawer-content"]')) return;
+			event.preventDefault();
+			event.stopPropagation();
+			closeBoard();
+		};
+		window.addEventListener("keydown", onKeyDown, true);
+		return () => window.removeEventListener("keydown", onKeyDown, true);
+	}, [activeItemDrawer, boardOpen, closeBoard, createOpen, settings]);
+
+	const resolveDrawerFinalFocus = useCallback((): HTMLElement | null => {
+		const opener = drawerOpenerRef.current;
+		if (opener?.isConnected) return opener;
+		if (boardOpen) return canvasElement?.querySelector<HTMLElement>("[data-bot-board]") ?? null;
+		return canvasElement?.querySelector<HTMLElement>("[data-bot-home-toggle]") ?? null;
+	}, [boardOpen, canvasElement]);
+
+	// After the item drawer closes, return focus to the card or button that opened it.
+	useLayoutEffect(() => {
+		const wasOpen = wasDrawerOpenRef.current;
+		wasDrawerOpenRef.current = Boolean(activeItemDrawer);
+		if (!wasOpen || activeItemDrawer) return;
+		const target = resolveDrawerFinalFocus();
+		drawerOpenerRef.current = null;
+		if (target?.isConnected && document.activeElement !== target) {
+			target.focus({ preventScroll: true });
+		}
+	}, [activeItemDrawer, resolveDrawerFinalFocus]);
 
 	const override = botId ? overridesByBot[botId] : undefined;
 	const bot = useMemo<CloudBotRecord | null>(() => {
@@ -714,10 +806,22 @@ export function BotsCanvas({
 		(selected !== undefined && isWorkingConversation(selected)) || agentsOfConversation(agents, selectedConversationId).length > 0;
 	const chatOpen = switcherOpen ?? ownSwitcherOpen;
 	const setChatOpen = onSwitcherOpenChange ?? setOwnSwitcherOpen;
-	const settings = settingsTarget === undefined ? ownSettings : settingsTarget;
-	const sheetOpen = !docked && sheetFor === bot.id;
+	const sheetOpen = !docked && !boardOpen && sheetFor === bot.id;
 	const homeOpen = docked ? (botHomeOpen ?? ownHomeOpen) : sheetOpen;
 	const closeSheet = () => setSheetFor(undefined);
+	const openBoard = () => {
+		boardOpenerRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+		const scroller = canvasElement?.querySelector<HTMLElement>("[data-bot-chat-transcript]");
+		if (scroller && scroller.clientHeight > 0) {
+			savedChatScrollRef.current = {
+				top: scroller.scrollTop,
+				atBottom: scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight <= 4,
+			};
+		}
+		closeSheet();
+		if (onBoardOpenChange) onBoardOpenChange(true);
+		else setOwnBoardFor(bot.id);
+	};
 	const toggleHome = () => {
 		if (docked) (onBotHomeOpenChange ?? setOwnHomeOpen)(!homeOpen);
 		else setSheetFor(sheetOpen ? undefined : bot.id);
@@ -728,6 +832,7 @@ export function BotsCanvas({
 	};
 	const openConversation = (convId: string | undefined) => {
 		closeSheet();
+		closeBoard();
 		onSelectConversation?.(bot.id, convId);
 	};
 	const openAgent = onOpenAgent
@@ -743,7 +848,6 @@ export function BotsCanvas({
 		void handleResumeBot().catch((failure: unknown) => setActionError(errorText(failure)));
 	};
 
-	const activeItemDrawer = openItemFor && openItemFor.botId === bot.id ? openItemFor : null;
 	const openItemNo = activeItemDrawer?.mode === "view" ? activeItemDrawer.no : null;
 	const creatingItem = activeItemDrawer?.mode === "create";
 	const createItemKey = activeItemDrawer?.mode === "create" ? activeItemDrawer.key : 0;
@@ -752,10 +856,12 @@ export function BotsCanvas({
 			? (items?.items.find((item) => item.no === openItemNo) ?? items?.closed.find((item) => item.no === openItemNo))
 			: undefined;
 	const openItem = (no: number) => {
+		drawerOpenerRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
 		closeSheet();
 		setOpenItemFor({ botId: bot.id, mode: "view", no });
 	};
 	const openNewItem = () => {
+		drawerOpenerRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
 		closeSheet();
 		createKeyRef.current += 1;
 		setOpenItemFor({ botId: bot.id, mode: "create", key: createKeyRef.current });
@@ -773,6 +879,7 @@ export function BotsCanvas({
 			{...(items ? { items } : {})}
 			onOpenItem={openItem}
 			onNewItem={openNewItem}
+			{...(canOpenBoard ? { onOpenBoard: openBoard } : {})}
 			conversations={conversations}
 			runs={detail?.runs ?? []}
 			automations={automations ?? []}
@@ -809,81 +916,100 @@ export function BotsCanvas({
 				leading={<ShowSidebarButton />}
 				title={<span data-bot-title="">{sanitize(bot.name)}</span>}
 				actions={
-					<>
-						{!bot.enabled ? (
-							<>
-								<StatusLabel tone="yellow" data-bot-state-label="disabled">
-									Disabled
-								</StatusLabel>
-								<Button type="button" variant="ghost" size="xs" onClick={() => openSettings({ panel: "identity" })} data-bot-enable="">
-									Enable in settings
-								</Button>
-							</>
-						) : isBotPaused(bot) ? (
-							<>
-								<StatusLabel tone="yellow" data-bot-state-label="paused">
-									Paused
-								</StatusLabel>
-								{canResume && (
-									<Button type="button" variant="ghost" size="xs" onClick={resume} data-bot-resume="">
-										Resume
+					boardOpen ? (
+						<>
+							<Button type="button" variant="ghost" size="sm" onClick={closeBoard} data-bot-board-back="">
+								<ArrowLeft {...uiIcon(14)} />
+								<span>Back to chat</span>
+							</Button>
+							<Button type="button" variant="secondary" size="sm" onClick={openNewItem} data-bot-board-new-item="">
+								<Plus {...uiIcon(14)} />
+								<span>New item</span>
+							</Button>
+						</>
+					) : (
+						<>
+							{!bot.enabled ? (
+								<>
+									<StatusLabel tone="yellow" data-bot-state-label="disabled">
+										Disabled
+									</StatusLabel>
+									<Button type="button" variant="ghost" size="xs" onClick={() => openSettings({ panel: "identity" })} data-bot-enable="">
+										Enable in settings
 									</Button>
-								)}
-							</>
-						) : (
-							working && (
-								<StatusLabel
-									tone="blue"
-									icon={<WorkingRing size={14} />}
-									className="h-6 rounded-sm bg-blue-soft px-2 max-sm:gap-0"
-									data-bot-state-label="working"
-								>
-									{/* On a phone the ring says it, and the name of the Bot gets the room. */}
-									<span className="max-sm:sr-only">Working</span>
-								</StatusLabel>
-							)
-						)}
-						<IconButton type="button" label="New chat" tooltip onClick={() => openConversation(undefined)} data-bot-new-chat="">
-							<SquarePen {...uiIcon()} />
-						</IconButton>
-						<span className="h-4 w-px bg-line-strong" aria-hidden="true" />
-						<IconButton
-							type="button"
-							label={!homeOpen && needs.count > 0 ? `Bot Home, ${needYou(needs.count)}` : "Bot Home"}
-							tooltip="Bot Home"
-							aria-expanded={homeOpen}
-							onClick={toggleHome}
-							className={cn("relative", homeOpen && "bg-soft text-ink")}
-							data-bot-home-toggle=""
-						>
-							<PanelRight {...uiIcon()} />
-							{!homeOpen && needs.count > 0 && (
-								<StatusDot tone="yellow" size="sm" className="absolute top-1 right-1" data-bot-home-waiting="" />
+								</>
+							) : isBotPaused(bot) ? (
+								<>
+									<StatusLabel tone="yellow" data-bot-state-label="paused">
+										Paused
+									</StatusLabel>
+									{canResume && (
+										<Button type="button" variant="ghost" size="xs" onClick={resume} data-bot-resume="">
+											Resume
+										</Button>
+									)}
+								</>
+							) : (
+								working && (
+									<StatusLabel
+										tone="blue"
+										icon={<WorkingRing size={14} />}
+										className="h-6 rounded-sm bg-blue-soft px-2 max-sm:gap-0"
+										data-bot-state-label="working"
+									>
+										{/* On a phone the ring says it, and the name of the Bot gets the room. */}
+										<span className="max-sm:sr-only">Working</span>
+									</StatusLabel>
+								)
 							)}
-						</IconButton>
-					</>
+							<IconButton type="button" label="New chat" tooltip onClick={() => openConversation(undefined)} data-bot-new-chat="">
+								<SquarePen {...uiIcon()} />
+							</IconButton>
+							<span className="h-4 w-px bg-line-strong" aria-hidden="true" />
+							<IconButton
+								type="button"
+								label={!homeOpen && needs.count > 0 ? `Bot Home, ${needYou(needs.count)}` : "Bot Home"}
+								tooltip="Bot Home"
+								aria-expanded={homeOpen}
+								onClick={toggleHome}
+								className={cn("relative", homeOpen && "bg-soft text-ink")}
+								data-bot-home-toggle=""
+							>
+								<PanelRight {...uiIcon()} />
+								{!homeOpen && needs.count > 0 && (
+									<StatusDot tone="yellow" size="sm" className="absolute top-1 right-1" data-bot-home-waiting="" />
+								)}
+							</IconButton>
+						</>
+					)
 				}
 			>
-				{/* On a phone the title of the conversation gives way before the name of the Bot. */}
-				<div className="contents max-sm:flex max-sm:min-w-0 max-sm:flex-1">
-					<BotConversationSwitcher
-						key={bot.id}
-						conversations={conversations}
-						selectedId={selectedConversationId}
-						homeId={homeId}
-						draftIntent={draftIntent}
-						projects={projects}
-						open={chatOpen}
-						onOpenChange={setChatOpen}
-						onSelect={openConversation}
-					/>
-				</div>
+				{boardOpen ? (
+					<span className="text-meta text-muted" data-bot-board-heading="">
+						Board
+					</span>
+				) : (
+					/* On a phone the title of the conversation gives way before the name of the Bot. */
+					<div className="contents max-sm:flex max-sm:min-w-0 max-sm:flex-1">
+						<BotConversationSwitcher
+							key={bot.id}
+							conversations={conversations}
+							selectedId={selectedConversationId}
+							homeId={homeId}
+							draftIntent={draftIntent}
+							projects={projects}
+							open={chatOpen}
+							onOpenChange={setChatOpen}
+							onSelect={openConversation}
+						/>
+					</div>
+				)}
 			</PaneHeader>
 
 			{errorBar}
 
 			<div className="flex min-h-0 min-w-0 flex-1">
-				<div className="flex min-h-0 min-w-0 flex-1 flex-col">
+				<div className={cn("flex min-h-0 min-w-0 flex-1 flex-col", boardOpen && "hidden")} data-bot-chat-wrapper="">
 					<BotChatTab
 						key={bot.id}
 						bot={bot}
@@ -909,7 +1035,10 @@ export function BotsCanvas({
 						onSpawnChat={onSpawnBotChat ? (input) => onSpawnBotChat(hostNode?.info.id ?? "cloud", bot.id, input) : undefined}
 					/>
 				</div>
-				{docked && homeOpen && (
+				{boardOpen && (
+					<BotBoard botId={bot.id} botName={bot.name} items={items} activity={activity} onOpenItem={openItem} onNewItem={openNewItem} />
+				)}
+				{!boardOpen && docked && homeOpen && (
 					<aside className="flex min-h-0 w-[312px] shrink-0 flex-col border-l border-line" aria-label="Bot Home" data-bot-home-dock="">
 						{home}
 					</aside>
@@ -941,6 +1070,7 @@ export function BotsCanvas({
 				{...(openAgent ? { onOpenAgent: openAgent } : {})}
 				{...(onOpenDocument ? { onOpenDocument } : {})}
 				{...(onSelectConversation ? { onOpenConversation: (convId) => openConversation(convId) } : {})}
+				finalFocus={false}
 				onClose={() => setOpenItemFor(null)}
 			/>
 

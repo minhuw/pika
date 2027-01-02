@@ -761,6 +761,8 @@ function MainCanvas(props: WorkspaceMainCanvasProps) {
 					onConversationUpdated={botsCtrl.handleConversationUpdated}
 					switcherOpen={botsCtrl.switcherOpen}
 					onSwitcherOpenChange={botsCtrl.setSwitcherOpen}
+					boardOpen={botsCtrl.boardOpen}
+					onBoardOpenChange={botsCtrl.setBoardOpen}
 					botHomeOpen={layout.botHomeOpen}
 					onBotHomeOpenChange={(botHomeOpen) => shell.setLayout({ botHomeOpen })}
 					settingsTarget={botsCtrl.settingsTarget}
