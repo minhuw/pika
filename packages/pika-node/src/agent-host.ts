@@ -3417,16 +3417,19 @@ async function runWorkerMain(): Promise<void> {
 			void (async () => {
 				try {
 					let settledTurn: Promise<void> | undefined;
-					await runPromptCommand(
-						{
-							message: init.initialPrompt!.message,
-							...(init.initialPrompt!.images ? { images: init.initialPrompt!.images } : {}),
-						},
-						{
-							onTurnPromise: (turnPromise) => {
-								settledTurn = turnPromise;
+					await enqueuePrompt((slot) =>
+						runPromptCommand(
+							{
+								message: init.initialPrompt!.message,
+								...(init.initialPrompt!.images ? { images: init.initialPrompt!.images } : {}),
 							},
-						},
+							{
+								onTurnPromise: (turnPromise) => {
+									settledTurn = turnPromise;
+								},
+								slot,
+							},
+						),
 					);
 					resolveBootstrap();
 					if (settledTurn) {
@@ -3475,9 +3478,99 @@ async function runWorkerMain(): Promise<void> {
 		};
 	};
 
+	// Serialize prompt/steer/follow_up acceptance so concurrent commands arriving together (e.g. while
+	// a hibernated worker wakes up) cannot pass `session.isStreaming` concurrently before the first run starts.
+	// Commands that do not start a run via this path (`/compact` and extension slash commands) release their slot
+	// as soon as they are recognised. Commands queued behind a prompt waiting on owner UI (`waiting_ui`, e.g.
+	// project trust confirmation) are acknowledged immediately as `waiting_ui` so `agentCommandTimeoutMs` never
+	// rejects a message that will still run once the dialog settles.
+	type PromptSlot = {
+		markAccepted: () => void;
+		markWaitingUi: () => void;
+	};
+	let promptAcceptTail: Promise<void> = Promise.resolve();
+	let activeSlotWaitingUi = false;
+	const waitingUiHolders = new Set<() => void>();
+	const enqueuePrompt = <T extends Record<string, unknown> | undefined>(
+		fn: (slot: PromptSlot) => Promise<T>,
+	): Promise<T> => {
+		const prev = promptAcceptTail;
+		let release!: () => void;
+		promptAcceptTail = new Promise<void>((resolve) => {
+			release = resolve;
+		});
+		let settled = false;
+		let waitingUiForThisSlot = false;
+		const markAccepted = () => {
+			if (settled) return;
+			settled = true;
+			if (waitingUiForThisSlot) {
+				waitingUiForThisSlot = false;
+				activeSlotWaitingUi = false;
+			}
+			release();
+		};
+		const markWaitingUi = () => {
+			if (settled || waitingUiForThisSlot) return;
+			waitingUiForThisSlot = true;
+			activeSlotWaitingUi = true;
+			for (const notify of [...waitingUiHolders]) {
+				waitingUiHolders.delete(notify);
+				notify();
+			}
+		};
+
+		return new Promise<T>((resolveRpc, rejectRpc) => {
+			let rpcSettled = false;
+			const ackRpcOk = (data: T) => {
+				if (rpcSettled) return;
+				rpcSettled = true;
+				resolveRpc(data);
+			};
+			const ackRpcErr = (error: unknown) => {
+				if (rpcSettled) return;
+				rpcSettled = true;
+				rejectRpc(error);
+			};
+			const notifyHeldByUi = () => {
+				const leafId = runtime?.session.sessionManager.getLeafId() ?? null;
+				ackRpcOk({ leafId, disposition: "waiting_ui" } as unknown as T);
+			};
+
+			if (activeSlotWaitingUi) {
+				notifyHeldByUi();
+			} else {
+				waitingUiHolders.add(notifyHeldByUi);
+			}
+
+			void (async () => {
+				await prev;
+				waitingUiHolders.delete(notifyHeldByUi);
+				try {
+					const result = await fn({ markAccepted, markWaitingUi });
+					ackRpcOk(result);
+				} catch (error) {
+					markAccepted();
+					if (!rpcSettled) {
+						ackRpcErr(error);
+					} else {
+						process.stderr.write(
+							`agent-host queued prompt error: ${error instanceof Error ? (error.stack ?? error.message) : String(error)}\n`,
+						);
+					}
+				}
+			})();
+		});
+	};
+
 	const runPromptCommand = (
 		command: { message: string; images?: AgentImage[]; streamingBehavior?: "steer" | "followUp" },
-		options?: { onTurnPromise?: (promise: Promise<void>) => void; dataOnly?: boolean; resetMaxTurns?: boolean },
+		options?: {
+			onTurnPromise?: (promise: Promise<void>) => void;
+			slot?: PromptSlot;
+			dataOnly?: boolean;
+			resetMaxTurns?: boolean;
+		},
 	): Promise<Record<string, unknown>> => {
 		if (!runtime) return Promise.reject(new Error("worker not initialized"));
 		const session = runtime.session;
@@ -3499,13 +3592,19 @@ async function runWorkerMain(): Promise<void> {
 			const spaceIdx = trimmed.indexOf(" ");
 			const cmdName = (spaceIdx === -1 ? trimmed.slice(1) : trimmed.slice(1, spaceIdx)).trim();
 			const cmdArgs = spaceIdx === -1 ? "" : trimmed.slice(spaceIdx + 1).trim();
-			if (!session.extensionRunner?.getCommand?.(cmdName)) {
-				if (cmdName === "compact") {
-					return compactSession(session, cmdArgs || undefined).then((r) => ({ handledCommand: "compact", ...r }));
-				}
-				if (cmdName === "new") {
-					return startNewSession().then((r) => ({ handledCommand: "new", ...r }));
-				}
+			if (session.extensionRunner?.getCommand?.(cmdName)) {
+				// Extension slash commands do not start a run via this path; release the slot immediately.
+				options?.slot?.markAccepted();
+			} else if (cmdName === "compact") {
+				// Compaction does not start a run via this path; release the slot immediately so prompts
+				// arriving during compaction are refused at once by Pi instead of timing out and running later.
+				options?.slot?.markAccepted();
+				return compactSession(session, cmdArgs || undefined).then((r) => ({ handledCommand: "compact", ...r }));
+			} else if (cmdName === "new") {
+				// Keep the slot across session rotation so the next message runs on the new session.
+				return startNewSession()
+					.then((r) => ({ handledCommand: "new", ...r }))
+					.finally(() => options?.slot?.markAccepted());
 			}
 		}
 
@@ -3523,9 +3622,14 @@ async function runWorkerMain(): Promise<void> {
 				rejectAck(error instanceof Error ? error : new Error(String(error)));
 			};
 
-			// If an extension slash command awaits a UI dialog before returning,
+			// If a prompt or extension slash command awaits a UI dialog before returning,
 			// acknowledge the prompt RPC immediately so the caller never times out while the user decides.
-			const onUi = () => replyOk({ disposition: "waiting_ui" });
+			// For a prompt holding the acceptance slot (e.g. project trust), mark the slot as waiting on UI
+			// so messages behind it are also answered as `waiting_ui` instead of timing out.
+			const onUi = () => {
+				replyOk({ disposition: "waiting_ui" });
+				options?.slot?.markWaitingUi();
+			};
 			promptUiListeners.add(onUi);
 
 			const turnPromise = (async () => {
@@ -3540,6 +3644,7 @@ async function runWorkerMain(): Promise<void> {
 					streamingBehavior: command.streamingBehavior ?? (options?.dataOnly ? "followUp" : "steer"),
 					source: "rpc",
 					preflightResult: (disposition) => {
+						promptUiListeners.delete(onUi);
 						if (disposition === "started") {
 							isBusy = true;
 							clearIdleTimer();
@@ -3552,6 +3657,7 @@ async function runWorkerMain(): Promise<void> {
 							settleIdleIfReady(session);
 						}
 						replyOk({ disposition });
+						options?.slot?.markAccepted();
 					},
 				});
 			})()
@@ -3577,6 +3683,7 @@ async function runWorkerMain(): Promise<void> {
 				})
 				.finally(() => {
 					promptUiListeners.delete(onUi);
+					options?.slot?.markAccepted();
 				});
 
 			options?.onTurnPromise?.(turnPromise);
@@ -3655,41 +3762,49 @@ async function runWorkerMain(): Promise<void> {
 					return;
 				}
 				case "prompt":
-					replyOk(await runPromptCommand(command, cloudTurn));
+					replyOk(await enqueuePrompt((slot) => runPromptCommand(command, { ...cloudTurn, slot })));
 					return;
 				case "steer":
-					if (session.isStreaming) {
-						await session.steer(command.message, command.images);
-						replyOk();
-					} else {
-						replyOk(
-							await runPromptCommand(
+					replyOk(
+						await enqueuePrompt(async (slot) => {
+							const current = runtime?.session;
+							if (!current) throw new Error("worker not initialized");
+							if (current.isStreaming) {
+								await current.steer(command.message, command.images);
+								slot.markAccepted();
+								return undefined;
+							}
+							return await runPromptCommand(
 								{
 									message: command.message,
 									...(command.images ? { images: command.images } : {}),
 									streamingBehavior: "steer",
 								},
-								cloudTurn,
-							),
-						);
-					}
+								{ ...cloudTurn, slot },
+							);
+						}),
+					);
 					return;
 				case "follow_up":
-					if (session.isStreaming) {
-						await session.followUp(command.message, command.images);
-						replyOk();
-					} else {
-						replyOk(
-							await runPromptCommand(
+					replyOk(
+						await enqueuePrompt(async (slot) => {
+							const current = runtime?.session;
+							if (!current) throw new Error("worker not initialized");
+							if (current.isStreaming) {
+								await current.followUp(command.message, command.images);
+								slot.markAccepted();
+								return undefined;
+							}
+							return await runPromptCommand(
 								{
 									message: command.message,
 									...(command.images ? { images: command.images } : {}),
 									streamingBehavior: "followUp",
 								},
-								cloudTurn,
-							),
-						);
-					}
+								{ ...cloudTurn, slot },
+							);
+						}),
+					);
 					return;
 				case "abort":
 					await session.abort();

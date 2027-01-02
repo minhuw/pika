@@ -9,7 +9,7 @@
  * 3. A late-attaching browser receives replayed cached `processes_state` AND `orchestration_state`.
  * 4. Worker crash/exit, hibernation, and linked-session rotation clear both cached snapshots.
  */
-import { writeFileSync } from "node:fs";
+import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { createEventBus } from "@earendil-works/pi-coding-agent";
 import { createAgentHostContext } from "@pika/agent-modules/host-context";
@@ -17,6 +17,7 @@ import {
 	isOrchestrationStateSnapshot,
 	parseNodeMessage,
 	producerJsonBudgetForFrame,
+	timing,
 	type AgentEventPayload,
 	type AgentInfo,
 	type AgentProcessesStateEvent,
@@ -199,6 +200,43 @@ manifest.AGENT_MODULE_FACTORIES["./pika/index.ts"] = (host) => {
 				);
 			}
 			return undefined;
+		});
+		let releaseCompact = null;
+		let compactReleasedEarly = false;
+		pi.registerCommand("release-compact", {
+			description: "Release held compaction hook",
+			handler: async () => {
+				if (releaseCompact) {
+					const fn = releaseCompact;
+					releaseCompact = null;
+					fn();
+				} else {
+					compactReleasedEarly = true;
+				}
+			},
+		});
+		pi.registerCommand("hold-ext", {
+			description: "Open a confirmation dialog without starting a turn",
+			handler: async (_args, ctx) => {
+				await ctx.ui.confirm("Hold Extension", "Continue?");
+			},
+		});
+		pi.on("session_before_compact", async (event, ctx) => {
+			ctx.ui.notify("COMPACT_HELD", "info");
+			if (compactReleasedEarly) {
+				compactReleasedEarly = false;
+			} else {
+				await new Promise((resolve) => {
+					releaseCompact = resolve;
+				});
+			}
+			return {
+				compaction: {
+					summary: "test compaction",
+					firstKeptEntryId: event.preparation.firstKeptEntryId,
+					tokensBefore: event.preparation.tokensBefore,
+				},
+			};
 		});
 	};
 };
@@ -1485,6 +1523,369 @@ const timer = setInterval(() => {
 		expect(
 			attached.entries.some((e) => e.type === "message" && e.message?.role === "toolResult" && e.message?.toolName === "steer_probe"),
 		).toBe(true);
+	}, 60_000);
+
+	it("runs both prompts once in order when two messages arrive together while a sleeping agent wakes up", async () => {
+		const env = makeEnv({
+			server: null,
+			config: { sandbox: { enabled: false } },
+			agentOptions: {
+				workerPath: REAL_AGENT_WORKER,
+				injectFauxProvider: true,
+				skipAgentModules: false,
+				idleHibernateMs: 250,
+			},
+		});
+		const client = env.connect("admin");
+		const { agent } = await client.request<{ agent: AgentInfo }>("agent.spawn", {
+			profile: { kind: "coding", cwd: env.workspace.dir },
+			name: "Wake Concurrent Prompts",
+		});
+		await client.request("agent.attach", { agentId: agent.agentId });
+
+		await until(
+			async () => {
+				const { agents } = await client.request<{ agents: AgentInfo[] }>("agent.list", {});
+				const info = agents.find((item) => item.agentId === agent.agentId);
+				return info?.runState === "hibernated" && info.pid === undefined;
+			},
+			10_000,
+			"agent hibernated before concurrent wake prompts",
+		);
+
+		const firstText = "first message while sleeping agent wakes";
+		const secondText = "second message while sleeping agent wakes";
+		const beforeWake = client.inbox.messages.length;
+		const [firstRes, secondRes] = await Promise.all([
+			client.request<{ response: { data?: Record<string, unknown> } }>("agent.command", {
+				agentId: agent.agentId,
+				command: { type: "prompt", message: firstText },
+			}),
+			client.request<{ response: { data?: Record<string, unknown> } }>("agent.command", {
+				agentId: agent.agentId,
+				command: { type: "prompt", message: secondText },
+			}),
+		]);
+		expect(firstRes.response.data?.disposition).toBe("started");
+		expect(["queued", "started"]).toContain(secondRes.response.data?.disposition);
+
+		await until(
+			() => {
+				const slice = client.inbox.messages.slice(beforeWake);
+				const secondAppendedIdx = slice.findIndex((m) => {
+					if (m.type !== "agent.event" || m.agentId !== agent.agentId) return false;
+					const ev = m.event as { type?: string; entry?: { type?: string; message?: { role?: string; content?: Array<{ type?: string; text?: string }> } } };
+					if (ev.type !== "entry_appended" || ev.entry?.type !== "message" || ev.entry.message?.role !== "user") return false;
+					const text = (ev.entry.message.content ?? []).filter((b) => b.type === "text").map((b) => b.text).join("");
+					return text === secondText;
+				});
+				if (secondAppendedIdx === -1) return false;
+				const assistantAfterSecondIdx = slice.findIndex((m, idx) => {
+					if (idx <= secondAppendedIdx || m.type !== "agent.event" || m.agentId !== agent.agentId) return false;
+					const ev = m.event as { type?: string; entry?: { type?: string; message?: { role?: string } } };
+					return ev.type === "entry_appended" && ev.entry?.type === "message" && ev.entry.message?.role === "assistant";
+				});
+				if (assistantAfterSecondIdx === -1) return false;
+				const statuses = slice
+					.filter((m) => m.type === "agent.status" && (m.agent as AgentInfo).agentId === agent.agentId)
+					.map((m) => (m.agent as AgentInfo).runState);
+				const lastState = statuses.at(-1);
+				return statuses.includes("running") && (lastState === "idle" || lastState === "hibernated");
+			},
+			15_000,
+			"agent settled to idle after both waking prompts ran",
+		);
+
+		const inspector = env.connect("admin");
+		const attached = await inspector.request<{
+			entries: Array<{ type: string; message?: { role?: string; content?: Array<{ type?: string; text?: string }> } }>;
+		}>("agent.attach", { agentId: agent.agentId });
+		const textOf = (entry: (typeof attached.entries)[number]): string =>
+			Array.isArray(entry.message?.content)
+				? entry.message.content.filter((b) => b.type === "text" && typeof b.text === "string").map((b) => b.text).join("")
+				: "";
+		const userEntries = attached.entries
+			.map((entry, index) => (entry.type === "message" && entry.message?.role === "user" ? { index, text: textOf(entry) } : null))
+			.filter((item): item is { index: number; text: string } => item !== null);
+		expect(userEntries.map((item) => item.text)).toEqual([firstText, secondText]);
+		const secondIndex = userEntries[1]!.index;
+		const replyAfterSecond = attached.entries
+			.slice(secondIndex + 1)
+			.find((e) => e.type === "message" && e.message?.role === "assistant");
+		expect(replyAfterSecond).toBeDefined();
+		expect(textOf(replyAfterSecond!)).toContain("faux reply");
+	}, 60_000);
+
+	it("refuses a message during /compact immediately without running it afterwards, and does not block behind an extension command dialog", async () => {
+		const savedTimeout = timing.agentCommandTimeoutMs;
+		try {
+			const env = makeEnv({
+				server: null,
+				config: { sandbox: { enabled: false } },
+				agentOptions: { workerPath: REAL_AGENT_WORKER, injectFauxProvider: true, skipAgentModules: false },
+			});
+			env.restart({ agentOptions: { workerPath: writeNoticeGateWorker(env.workspace.dir) } });
+			const client = env.connect("admin");
+			const { agent } = await client.request<{ agent: AgentInfo }>("agent.spawn", {
+				profile: { kind: "coding", cwd: env.workspace.dir },
+				name: "Compact And Ext Command Slot",
+			});
+			await client.request("agent.attach", { agentId: agent.agentId });
+
+			// Seed enough history so prepareCompaction finds a cut point (> 20k keepRecentTokens in turn-two alone).
+			await promptAndCollect(client, agent.agentId, `turn-one ${"a".repeat(100_000)}`);
+			await promptAndCollect(client, agent.agentId, `turn-two ${"b".repeat(100_000)}`);
+
+			const compactHeld = client.inbox.waitFor(
+				(m) =>
+					m.type === "agent.event" &&
+					m.agentId === agent.agentId &&
+					(m.event as { type?: string; message?: string }).type === "notify" &&
+					(m.event as { message?: string }).message === "COMPACT_HELD",
+				15_000,
+				"compaction held in session_before_compact",
+			);
+			const compactPromise = client.request<{ response: { data?: Record<string, unknown> } }>("agent.command", {
+				agentId: agent.agentId,
+				command: { type: "prompt", message: "/compact" },
+			});
+			compactPromise.catch(() => {});
+			await compactHeld;
+
+			// Short command timeout: a prompt sent during /compact must be refused immediately,
+			// never wait behind /compact until agentCommandTimeoutMs expires and run afterwards.
+			timing.agentCommandTimeoutMs = 1_500;
+			const blockedText = "message during active compaction";
+			const err = await client.requestError("agent.command", {
+				agentId: agent.agentId,
+				command: { type: "prompt", message: blockedText },
+			});
+			expect(err.message).toContain("Cannot submit a prompt while compaction is in progress");
+			expect(err.message).not.toContain("timed out");
+
+			// Release compaction via extension command (which must also not be stuck behind /compact).
+			const releaseRes = await client.request<{ response: { data?: Record<string, unknown> } }>("agent.command", {
+				agentId: agent.agentId,
+				command: { type: "prompt", message: "/release-compact" },
+			});
+			expect(releaseRes.response.data?.disposition).toBe("handled");
+			const compactRes = await compactPromise;
+			expect(compactRes.response.data?.handledCommand).toBe("compact");
+
+			// Verify /compact succeeded and the refused prompt did not run afterwards.
+			const inspector = env.connect("admin");
+			const attachedAfterCompact = await inspector.request<{
+				entries: Array<{ type: string; message?: { role?: string; content?: Array<{ type?: string; text?: string }> } }>;
+			}>("agent.attach", { agentId: agent.agentId });
+			const textOf = (entry: (typeof attachedAfterCompact.entries)[number]): string =>
+				Array.isArray(entry.message?.content)
+					? entry.message.content.filter((b) => b.type === "text" && typeof b.text === "string").map((b) => b.text).join("")
+					: "";
+			expect(attachedAfterCompact.entries.some((e) => e.type === "compaction")).toBe(true);
+			expect(attachedAfterCompact.entries.some((e) => e.type === "message" && e.message?.role === "user" && textOf(e) === blockedText)).toBe(false);
+
+			// Extension command opening a dialog must also release the slot immediately so a follow-up prompt does not time out.
+			const extUiWait = client.inbox.waitFor(
+				(m) =>
+					m.type === "agent.status" &&
+					(m.agent as AgentInfo).agentId === agent.agentId &&
+					(m.agent as AgentInfo).pendingRequests.some((r) => r.title === "Hold Extension"),
+				10_000,
+				"Hold Extension dialog open",
+			);
+			const extRes = await client.request<{ response: { data?: Record<string, unknown> } }>("agent.command", {
+				agentId: agent.agentId,
+				command: { type: "prompt", message: "/hold-ext" },
+			});
+			expect(extRes.response.data?.disposition).toBe("waiting_ui");
+			const extStatus = await extUiWait;
+			const extReqId = (extStatus.agent as AgentInfo).pendingRequests.find((r) => r.title === "Hold Extension")!.id;
+
+			const duringExtText = "prompt while extension dialog is open";
+			const reply = await promptAndCollect(client, agent.agentId, duringExtText);
+			expect(reply).toContain("faux reply");
+
+			await client.request("agent.respond", {
+				agentId: agent.agentId,
+				requestId: extReqId,
+				response: { confirmed: true },
+			});
+		} finally {
+			timing.agentCommandTimeoutMs = savedTimeout;
+		}
+	}, 60_000);
+
+	it("answers a message behind an open project-trust dialog as waiting_ui without timing out and runs it once afterwards", async () => {
+		const savedTimeout = timing.agentCommandTimeoutMs;
+		try {
+			const env = realWorkerEnv();
+			mkdirSync(join(env.workspace.dir, ".agents", "skills"), { recursive: true });
+			const client = env.connect("admin");
+			const { agent } = await client.request<{ agent: AgentInfo }>("agent.spawn", {
+				profile: { kind: "coding", cwd: env.workspace.dir },
+				name: "Held Behind Trust Dialog",
+			});
+			await client.request("agent.attach", { agentId: agent.agentId });
+
+			timing.agentCommandTimeoutMs = 1_500;
+			const trustWait = client.inbox.waitFor(
+				(m) =>
+					m.type === "agent.status" &&
+					(m.agent as AgentInfo).agentId === agent.agentId &&
+					(m.agent as AgentInfo).pendingRequests.some((r) => r.method === "confirm" && r.title === "Trust project resources?"),
+				10_000,
+				"project trust confirm card",
+			);
+			const firstText = "first prompt opening project trust";
+			const firstRes = await client.request<{ response: { data?: Record<string, unknown> } }>("agent.command", {
+				agentId: agent.agentId,
+				command: { type: "prompt", message: firstText },
+			});
+			expect(firstRes.response.data?.disposition).toBe("waiting_ui");
+			const trustStatus = await trustWait;
+			const trustReqId = (trustStatus.agent as AgentInfo).pendingRequests.find((r) => r.title === "Trust project resources?")!.id;
+
+			// Second prompt arrives while the owner has not yet answered the trust dialog:
+			// it must be answered immediately as waiting_ui (never timing out after agentCommandTimeoutMs)
+			// and run once in order after the dialog is approved.
+			const secondText = "second prompt behind project trust";
+			const secondRes = await client.request<{ response: { data?: Record<string, unknown> } }>("agent.command", {
+				agentId: agent.agentId,
+				command: { type: "prompt", message: secondText },
+			});
+			expect(secondRes.response.data?.disposition).toBe("waiting_ui");
+
+			const beforeApprove = client.inbox.messages.length;
+			await client.request("agent.respond", {
+				agentId: agent.agentId,
+				requestId: trustReqId,
+				response: { confirmed: true },
+			});
+			await until(
+				() => {
+					const slice = client.inbox.messages.slice(beforeApprove);
+					const secondIdx = slice.findIndex((m) => {
+						if (m.type !== "agent.event" || m.agentId !== agent.agentId) return false;
+						const ev = m.event as { type?: string; entry?: { type?: string; message?: { role?: string; content?: Array<{ type?: string; text?: string }> } } };
+						if (ev.type !== "entry_appended" || ev.entry?.type !== "message" || ev.entry.message?.role !== "user") return false;
+						return (ev.entry.message.content ?? []).filter((b) => b.type === "text").map((b) => b.text).join("") === secondText;
+					});
+					if (secondIdx === -1) return false;
+					const hasReply = slice.slice(secondIdx + 1).some((m) => {
+						if (m.type !== "agent.event" || m.agentId !== agent.agentId) return false;
+						const ev = m.event as { type?: string; entry?: { type?: string; message?: { role?: string } } };
+						return ev.type === "entry_appended" && ev.entry?.type === "message" && ev.entry.message?.role === "assistant";
+					});
+					if (!hasReply) return false;
+					const statuses = slice
+						.filter((m) => m.type === "agent.status" && (m.agent as AgentInfo).agentId === agent.agentId)
+						.map((m) => (m.agent as AgentInfo).runState);
+					return statuses.at(-1) === "idle";
+				},
+				15_000,
+				"both prompts ran and settled to idle after trust approval",
+			);
+
+			const inspector = env.connect("admin");
+			const attached = await inspector.request<{
+				entries: Array<{ type: string; message?: { role?: string; content?: Array<{ type?: string; text?: string }> } }>;
+			}>("agent.attach", { agentId: agent.agentId });
+			const textOf = (entry: (typeof attached.entries)[number]): string =>
+				Array.isArray(entry.message?.content)
+					? entry.message.content.filter((b) => b.type === "text" && typeof b.text === "string").map((b) => b.text).join("")
+					: "";
+			const userTexts = attached.entries
+				.filter((e) => e.type === "message" && e.message?.role === "user")
+				.map(textOf);
+			expect(userTexts).toEqual([firstText, secondText]);
+		} finally {
+			timing.agentCommandTimeoutMs = savedTimeout;
+		}
+	}, 60_000);
+
+	it("holds a message behind initialPrompt project-trust dialog as waiting_ui and runs both once in order", async () => {
+		const savedTimeout = timing.agentCommandTimeoutMs;
+		try {
+			const env = realWorkerEnv();
+			mkdirSync(join(env.workspace.dir, ".agents", "skills"), { recursive: true });
+			const client = env.connect("admin");
+
+			timing.agentCommandTimeoutMs = 1_500;
+			const firstText = "initial prompt opening project trust";
+			const { agent } = await client.request<{ agent: AgentInfo }>("agent.spawn", {
+				profile: { kind: "coding", cwd: env.workspace.dir },
+				name: "InitialPrompt Trust Race",
+				initialPrompt: { message: firstText },
+			});
+			await client.request("agent.attach", { agentId: agent.agentId });
+
+			let trustReqId = "";
+			await until(
+				async () => {
+					const { agents } = await client.request<{ agents: AgentInfo[] }>("agent.list", {});
+					const req = agents
+						.find((item) => item.agentId === agent.agentId)
+						?.pendingRequests.find((r) => r.method === "confirm" && r.title === "Trust project resources?");
+					if (req) trustReqId = req.id;
+					return Boolean(req);
+				},
+				10_000,
+				"initialPrompt project trust confirm card",
+			);
+
+			const secondText = "second prompt during initialPrompt trust dialog";
+			const secondRes = await client.request<{ response: { data?: Record<string, unknown> } }>("agent.command", {
+				agentId: agent.agentId,
+				command: { type: "prompt", message: secondText },
+			});
+			expect(secondRes.response.data?.disposition).toBe("waiting_ui");
+
+			const beforeApprove = client.inbox.messages.length;
+			await client.request("agent.respond", {
+				agentId: agent.agentId,
+				requestId: trustReqId,
+				response: { confirmed: true },
+			});
+			await until(
+				() => {
+					const slice = client.inbox.messages.slice(beforeApprove);
+					const secondIdx = slice.findIndex((m) => {
+						if (m.type !== "agent.event" || m.agentId !== agent.agentId) return false;
+						const ev = m.event as { type?: string; entry?: { type?: string; message?: { role?: string; content?: Array<{ type?: string; text?: string }> } } };
+						if (ev.type !== "entry_appended" || ev.entry?.type !== "message" || ev.entry.message?.role !== "user") return false;
+						return (ev.entry.message.content ?? []).filter((b) => b.type === "text").map((b) => b.text).join("") === secondText;
+					});
+					if (secondIdx === -1) return false;
+					const hasReply = slice.slice(secondIdx + 1).some((m) => {
+						if (m.type !== "agent.event" || m.agentId !== agent.agentId) return false;
+						const ev = m.event as { type?: string; entry?: { type?: string; message?: { role?: string } } };
+						return ev.type === "entry_appended" && ev.entry?.type === "message" && ev.entry.message?.role === "assistant";
+					});
+					if (!hasReply) return false;
+					const statuses = slice
+						.filter((m) => m.type === "agent.status" && (m.agent as AgentInfo).agentId === agent.agentId)
+						.map((m) => (m.agent as AgentInfo).runState);
+					return statuses.at(-1) === "idle";
+				},
+				15_000,
+				"initialPrompt and follow-up prompt settled to idle after trust approval",
+			);
+
+			const inspector = env.connect("admin");
+			const attached = await inspector.request<{
+				entries: Array<{ type: string; message?: { role?: string; content?: Array<{ type?: string; text?: string }> } }>;
+			}>("agent.attach", { agentId: agent.agentId });
+			const textOf = (entry: (typeof attached.entries)[number]): string =>
+				Array.isArray(entry.message?.content)
+					? entry.message.content.filter((b) => b.type === "text" && typeof b.text === "string").map((b) => b.text).join("")
+					: "";
+			const userTexts = attached.entries
+				.filter((e) => e.type === "message" && e.message?.role === "user")
+				.map(textOf);
+			expect(userTexts).toEqual([firstText, secondText]);
+		} finally {
+			timing.agentCommandTimeoutMs = savedTimeout;
+		}
 	}, 60_000);
 });
 

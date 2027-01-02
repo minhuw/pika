@@ -2522,12 +2522,12 @@ export class AgentManager {
 		if (session.evictPromise) {
 			await session.evictPromise;
 		}
+		if (session.hydrating) {
+			return session.hydrating;
+		}
 		if (isWorkerActive(session.worker)) {
 			await session.worker.readyPromise;
 			return;
-		}
-		if (session.hydrating) {
-			return session.hydrating;
 		}
 		const releaseHydrateLease = this.#acquireUseLeases(this.#sessionLeasePaths(session));
 		let handedOffToQueue = false;
