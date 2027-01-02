@@ -122,24 +122,25 @@ async function readSegment(
 	getTimeoutMs: number,
 ): Promise<Uint8Array> {
 	if (!bucket) throw new HistoryUnavailableError("no history bucket is bound");
+	const key = segmentKey(prefix, s);
 	let bytes: Uint8Array;
 	try {
 		bytes = await withTimeout(
 			(async () => {
-				const object = await bucket.get(segmentKey(prefix, s));
-				if (!object) throw new HistoryUnavailableError(`segment ${s.first_id} is missing`);
+				const object = await bucket.get(key);
+				if (!object) throw new HistoryUnavailableError(`segment ${key} is missing`);
 				return new Uint8Array(await object.arrayBuffer());
 			})(),
 			getTimeoutMs,
-			() => new HistoryUnavailableError(`segment ${s.first_id} GET timed out`, { transient: true }),
+			() => new HistoryUnavailableError(`segment ${key} GET timed out`, { transient: true }),
 		);
 	} catch (err) {
 		if (err instanceof HistoryUnavailableError) throw err;
 		const msg = err instanceof Error ? err.message : String(err);
-		throw new HistoryUnavailableError(`segment ${s.first_id} GET failed: ${msg}`, { transient: true });
+		throw new HistoryUnavailableError(`segment ${key} GET failed: ${msg}`, { transient: true });
 	}
 	if (bytes.byteLength !== s.bytes || (await sha256Hex(bytes)) !== s.sha256) {
-		throw new HistoryUnavailableError(`segment ${s.first_id} is damaged`);
+		throw new HistoryUnavailableError(`segment ${key} is damaged`);
 	}
 	return bytes;
 }
@@ -288,11 +289,12 @@ export class HistoryReader {
 	/** Keeps the last segment: the projector takes four entries at a time and would fetch the object for each four. */
 	async #lines(s: Segment) {
 		if (this.#kept?.last !== s.last_id) {
+			const key = segmentKey(this.#prefix, s);
 			const bytes = await readSegment(this.#bucket, this.#prefix, s, this.#getTimeoutMs);
 			const lines: { entry: EntryRecord; size: number }[] = [];
 			for (let at = 0; at < bytes.length; ) {
 				const nl = bytes.indexOf(10, at);
-				if (nl === -1) throw new HistoryUnavailableError(`segment ${s.first_id} is damaged`);
+				if (nl === -1) throw new HistoryUnavailableError(`segment ${key} is damaged`);
 				const end = nl + 1;
 				let entry: EntryRecord;
 				try {
@@ -302,7 +304,7 @@ export class HistoryReader {
 					}
 					entry = parsed.entry;
 				} catch {
-					throw new HistoryUnavailableError(`segment ${s.first_id} is damaged`);
+					throw new HistoryUnavailableError(`segment ${key} is damaged`);
 				}
 				lines.push({ entry, size: end - at });
 				at = end;
@@ -313,7 +315,7 @@ export class HistoryReader {
 				Number(lines[0]!.entry.id) !== s.first_id ||
 				Number(lines[lines.length - 1]!.entry.id) !== s.last_id
 			) {
-				throw new HistoryUnavailableError(`segment ${s.first_id} is damaged`);
+				throw new HistoryUnavailableError(`segment ${key} is damaged`);
 			}
 			this.#kept = { last: s.last_id, lines };
 		}
@@ -427,15 +429,74 @@ export interface PassOptions {
 	maxSegments?: number;
 	target?: number;
 	putTimeoutMs?: number;
+	/** Current database size in bytes; when given, the pass also marks and deletes old history. */
+	size?: () => number;
+	/** Half of the database limit: history_evicting is set at or above this size. */
+	high?: number;
+	/** Quarter of the database limit: deletion stops once the size is at or below it. */
+	low?: number;
+	/** True while a seal waits or runs, or the object is purged. */
+	busy?: () => boolean;
+	/** Called after each deleted segment, with its key, row count and time (never content). */
+	onDeleted?: (key: string, rows: number, at: number) => Promise<void> | void;
+}
+
+type NextSegment = Segment & { evicted_to: number; closed: number };
+
+const nextSegment = (db: SqliteReader) =>
+	db.get<NextSegment>(
+		`SELECT s.*, m.history_evicted_to AS evicted_to, m.sealed + m.released AS closed
+		 FROM host_meta m JOIN host_history_segments s ON s.last_id > m.history_evicted_to
+		 WHERE m.singleton = 1 ORDER BY s.last_id LIMIT 1`,
+	);
+
+/**
+ * Deletes the oldest segment that is still in the database. `"busy"` means try again later and `"none"` means nothing
+ * is copied; anything that does not match throws. In all three cases the database is unchanged.
+ * `busy()` is the state only the object knows: purged, or a seal that waits or runs.
+ */
+export async function evictNextSegment(
+	db: SqliteDatabase,
+	bucket: HistoryBucket | undefined,
+	prefix: string,
+	busy: () => boolean,
+): Promise<Segment | "busy" | "none"> {
+	const s = await nextSegment(db);
+	if (!s) return "none";
+	const key = segmentKey(prefix, s);
+	const copy = decoder.decode(await readSegment(bucket, prefix, s, HISTORY_GET_TIMEOUT_MS));
+	// Only `tx` inside: a call on `db`, R2 or the harness would wait for this transaction for ever.
+	return db.transaction(async (tx) => {
+		if (busy() || s.closed !== 0 || JSON.stringify(await nextSegment(tx)) !== JSON.stringify(s)) return "busy";
+		const live = await tx.get(`SELECT 1 FROM pi_tasks WHERE status <> 'terminal' LIMIT 1`);
+		if (live || s.last_id >= (await historyCut(tx))) return "busy";
+		const other = await tx.get(`SELECT 1 FROM pi_conversations WHERE id <> 1 LIMIT 1`);
+		if (other) throw new HistoryUnavailableError("more than one conversation");
+		const rows = await tx.all<{ record: string }>(
+			`SELECT record FROM pi_entries WHERE id > ? AND id <= ? ORDER BY id`,
+			s.evicted_to,
+			s.last_id,
+		);
+		// The stored text itself, not a parsed copy: what is deleted comes back byte for byte.
+		if (s.after_id !== s.evicted_to || rows.map((r) => LINE_START + r.record + LINE_END).join("") !== copy) {
+			throw new HistoryUnavailableError(`segment ${key} is not the rows it stands for`);
+		}
+		const deleted = await tx.runCounted(`DELETE FROM pi_entries WHERE id > ? AND id <= ?`, s.evicted_to, s.last_id);
+		if (deleted !== s.entry_count) throw new HistoryUnavailableError(`segment ${key} has a wrong count`);
+		await tx.run(`UPDATE host_meta SET history_evicted_to = ? WHERE singleton = 1`, s.last_id);
+		return s;
+	});
 }
 
 /** One background pass. `"again"`: more to do now. `"busy"`: retry later. `"rest"`: wait for the next compaction or open. */
 export async function historyPass(o: PassOptions): Promise<"again" | "busy" | "rest"> {
 	const max = o.maxSegments ?? 8;
+	const busy = o.busy ?? (() => false);
 	let copied = 0;
+	let putBusy = false;
 	for (;;) {
 		if (o.stopped()) return "rest";
-		if (copied >= max) return "again";
+		if (copied >= max) break;
 		const result = await o.writer.copyNext(
 			o.db,
 			o.bucket,
@@ -445,10 +506,43 @@ export async function historyPass(o: PassOptions): Promise<"again" | "busy" | "r
 			o.target,
 			o.putTimeoutMs,
 		);
-		if (result === "busy") return "busy";
-		if (result === "none") return "rest";
+		if (result === "busy") {
+			putBusy = true;
+			break;
+		}
+		if (result === "none") break;
 		copied++;
 	}
+	if (o.size !== undefined) {
+		const size = o.size;
+		const high = o.high ?? Number.POSITIVE_INFINITY;
+		const low = o.low ?? 0;
+		const row = await o.db.get<{ on: number }>(`SELECT history_evicting AS "on" FROM host_meta WHERE singleton = 1`);
+		const mark = (on: number) => o.db.run(`UPDATE host_meta SET history_evicting = ? WHERE singleton = 1`, on);
+		if (row?.on !== 1) {
+			if (size() < high) {
+				if (putBusy) return "busy";
+				return copied === max ? "again" : "rest";
+			}
+			await mark(1);
+		}
+		for (let n = 0; size() > low; n++) {
+			if (n === max) return "again";
+			const r = o.stopped() ? "none" : await evictNextSegment(o.db, o.bucket, o.prefix, busy);
+			if (r === "busy") return "busy";
+			if (r !== "none") {
+				await o.onDeleted?.(segmentKey(o.prefix, r), r.entry_count, o.now());
+			}
+			// Nothing left to delete: the mark stays, and the next compaction goes on from here.
+			if (r === "none") {
+				if (putBusy) return "busy";
+				return copied === max ? "again" : "rest";
+			}
+		}
+		await mark(0);
+	}
+	if (putBusy) return "busy";
+	return copied === max ? "again" : "rest";
 }
 // #endregion
 

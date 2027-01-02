@@ -84,6 +84,7 @@ import {
 } from "./destination.ts";
 import { DOCUMENT_TOOL_NAMES, documentsAvailable, executeApprovedDocumentTool } from "./documents.ts";
 import {
+	evictedTo,
 	HISTORY_COLUMNS,
 	HISTORY_DDL,
 	HISTORY_GET_TIMEOUT_MS,
@@ -632,7 +633,7 @@ export class ConversationDO extends DurableObject<Env> {
 			| null;
 		simulateEvictBeforeReceiptForTest?: ((approvalId: string) => boolean) | null;
 		simulateEvictAfterReceiptForTest?: ((approvalId: string) => boolean) | null;
-		historyBucket?: HistoryBucket | null;
+		historyBucket?: HistoryBucket | null | "env";
 		historyGetTimeoutMs?: number;
 		historyTargetBytes?: number;
 		historyPutTimeoutMs?: number;
@@ -692,7 +693,7 @@ export class ConversationDO extends DurableObject<Env> {
 			this.#simulateEvictAfterReceiptForTest = opts.simulateEvictAfterReceiptForTest ?? undefined;
 		}
 		if (opts.historyBucket !== undefined) {
-			this.#historyBucketForTest = opts.historyBucket;
+			this.#historyBucketForTest = opts.historyBucket === "env" ? undefined : opts.historyBucket;
 			this.#historyReader = undefined;
 		}
 		if (opts.historyGetTimeoutMs !== undefined) {
@@ -889,6 +890,16 @@ export class ConversationDO extends DurableObject<Env> {
 		this.ctx.waitUntil(run);
 	}
 
+	/** Capacity follows the live size: report meta once after a deletion so the storage notice clears. */
+	async #reportHistoryCapacity(db: DurableObjectSqliteDatabase): Promise<void> {
+		await db
+			.transaction(async (tx) => {
+				await tx.run(`UPDATE host_meta SET meta_dirty = 1, meta_dirty_gen = meta_dirty_gen + 1 WHERE singleton = 1`);
+			})
+			.catch(() => {});
+		await this.#syncMetaToEdge(this.#currentServiceBindingBudget()).catch(() => {});
+	}
+
 	async #runHistoryPass(gen: number): Promise<void> {
 		if (this.#purged || this.#lifecycleGen !== gen) return;
 		const db = this.#ensureDb();
@@ -901,6 +912,7 @@ export class ConversationDO extends DurableObject<Env> {
 			this.#historyNextAt = null;
 			return;
 		}
+		const borderBefore = await evictedTo(db);
 		let result: "again" | "busy" | "rest";
 		try {
 			result = await historyPass({
@@ -913,6 +925,20 @@ export class ConversationDO extends DurableObject<Env> {
 				maxSegments: this.#historyMaxSegments,
 				target: this.#historyTargetBytes,
 				putTimeoutMs: this.#historyPutTimeoutMs,
+				size: () => this.#storageCapacity().storageBytes,
+				high: Math.floor(this.#maxDbBytes() / 2),
+				low: Math.floor(this.#maxDbBytes() / 4),
+				busy: () =>
+					this.#purged ||
+					this.#lifecycleGen !== gen ||
+					this.#historyHalted ||
+					this.#sealPendingCount > 0 ||
+					this.#sealInFlight,
+				onDeleted: async (key, rows, at) => {
+					console.log(`history segment deleted key=${key} rows=${rows} at=${at}`);
+					// The live event hub reads the border synchronously from #metaCache.
+					await this.#readHostMeta();
+				},
 			});
 		} catch (err) {
 			// Errors here are logged once and never set #storageFullDetected. Five in a row rest until the next open or compaction.
@@ -934,12 +960,18 @@ export class ConversationDO extends DurableObject<Env> {
 			}
 			this.#historyNextAt =
 				failures >= HISTORY_MAX_CONSECUTIVE_FAILURES ? null : this.#now() + computeBackoffMs(failures - 1);
+			if (!this.#purged && (await evictedTo(db).catch(() => borderBefore)) > borderBefore) {
+				await this.#reportHistoryCapacity(db);
+			}
 			return;
 		}
 		if (this.#purged || this.#lifecycleGen !== gen) return;
 		this.#historyLastResult = result;
 		if (meta.history_failures !== 0) {
 			await db.run(`UPDATE host_meta SET history_failures = 0 WHERE singleton = 1`).catch(() => {});
+		}
+		if ((await evictedTo(db)) > borderBefore) {
+			await this.#reportHistoryCapacity(db);
 		}
 		if (result === "again") {
 			this.#historyAttempts = 0;
@@ -951,6 +983,17 @@ export class ConversationDO extends DurableObject<Env> {
 			this.#historyAttempts = 0;
 			this.#historyNextAt = null;
 		}
+	}
+
+	/** Test helper: start one history pass in the background. */
+	_kickHistoryForTest(): void {
+		this.#kickHistory(this.#lifecycleGen);
+	}
+
+	/** Test helper: join an in-flight pass if any and return its result without starting another. */
+	async _historyPassResultForTest(): Promise<string | undefined> {
+		if (this.#historyPassInFlight) await this.#historyPassInFlight;
+		return this.#historyLastResult;
 	}
 
 	/** Test helper: run one history pass to completion (joining an in-flight pass) and return its result. */

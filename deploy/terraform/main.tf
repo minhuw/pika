@@ -14,7 +14,8 @@ resource "cloudflare_r2_bucket" "objects" {
   location   = local.r2_bucket_location
 
   lifecycle {
-    ignore_changes = [location]
+    prevent_destroy = true
+    ignore_changes  = [location]
 
     precondition {
       condition     = var.enable_cloud_conv || !(local.effective_cloud_emergency_drain || var.pika_cloud_conv_insecure)
