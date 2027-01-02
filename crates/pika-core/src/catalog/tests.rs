@@ -2152,6 +2152,58 @@ fn migration_adds_last_attempt_at_to_delivery_queues_on_012_schema() {
 }
 
 #[test]
+fn tool_revision_rises_once_and_only_for_direct_chats() {
+    let meta = RusqliteMeta::in_memory().unwrap();
+    meta.tx(|tx| init_schema(tx)).unwrap();
+    // Simulate an existing 0.12.0 database that has not seen the new tool revision.
+    meta.tx(|tx| {
+        set_u64_setting(tx, SETTING_BOT_TOOLS_REV, 0)?;
+        tx.execute_batch(
+            "INSERT INTO cloud_conversations (id, init_nonce, session_id, config_revision, created_at, updated_at, owner_kind, bot_id, lifecycle_state, logical_key) \
+             VALUES ('c_null', 'n1', 's1', 3, 1, 1, 'bot_persistent', 'bot_1', 'active', NULL), \
+                    ('c_direct', 'n2', 's2', 5, 1, 1, 'bot_persistent', 'bot_1', 'active', 'direct:bot_1:proj_1'), \
+                    ('c_room', 'n3', 's3', 2, 1, 1, 'bot_persistent', 'bot_1', 'active', 'room:ops'), \
+                    ('c_auto', 'n4', 's4', 2, 1, 1, 'bot_persistent', 'bot_1', 'active', 'auto:auto_1'), \
+                    ('c_human', 'n5', 's5', 4, 1, 1, 'human', NULL, 'active', NULL), \
+                    ('c_automated', 'n6', 's6', 7, 1, 1, 'bot_automated', 'bot_1', 'active', NULL); \
+             INSERT INTO cloud_conversations (id, init_nonce, session_id, config_revision, created_at, updated_at, owner_kind, bot_id, lifecycle_state, logical_key, sealed_entry_id, sealed_entry_count, sealed_inbox_count, sealed_sha256) \
+             VALUES ('c_sealed', 'n7', 's7', 6, 1, 1, 'bot_persistent', 'bot_1', 'sealed', NULL, 1, 0, 0, '00');",
+        )?;
+        Ok(())
+    })
+    .unwrap();
+
+    meta.tx(|tx| init_schema(tx)).unwrap();
+    let rev = |id: &str| -> i64 {
+        meta.read(|r| {
+            r.query_scalar(
+                "SELECT config_revision FROM cloud_conversations WHERE id = ?1",
+                sql_params!(id),
+            )
+        })
+        .unwrap()
+        .unwrap()
+    };
+    assert_eq!(rev("c_null"), 4);
+    assert_eq!(rev("c_direct"), 6);
+    assert_eq!(rev("c_room"), 2);
+    assert_eq!(rev("c_auto"), 2);
+    assert_eq!(rev("c_human"), 4);
+    assert_eq!(rev("c_automated"), 7);
+    assert_eq!(rev("c_sealed"), 6);
+    assert_eq!(
+        meta.read(|r| get_u64_setting(r, SETTING_BOT_TOOLS_REV)).unwrap(),
+        Some(BOT_TOOLS_REV)
+    );
+
+    // A second start at the same revision changes nothing.
+    meta.tx(|tx| init_schema(tx)).unwrap();
+    assert_eq!(rev("c_null"), 4);
+    assert_eq!(rev("c_direct"), 6);
+    assert_eq!(rev("c_room"), 2);
+}
+
+#[test]
 fn migration_adds_event_type_and_agent_id_to_cloud_agent_inbox_on_012_schema() {
     let meta = RusqliteMeta::in_memory().unwrap();
     meta.tx(|tx| {

@@ -2390,10 +2390,6 @@ export function createRemoteMcpTool(host: CloudToolHost): ToolRegistration<any, 
 	});
 }
 
-export const BOT_NEED_TOOL_KINDS = ["question", "proposal", "suggestion", "approval"] as const;
-export type BotNeedToolKind = (typeof BOT_NEED_TOOL_KINDS)[number];
-const BOT_NEED_TOOL_KIND_SET: ReadonlySet<string> = new Set(BOT_NEED_TOOL_KINDS);
-
 function extractAttentionDedupKey(api: unknown): string {
 	if (api && typeof api === "object") {
 		const obj = api as { taskId?: unknown; toolCallId?: unknown; callId?: unknown };
@@ -2497,26 +2493,43 @@ async function emitBotAttentionProjection(opts: {
 	};
 }
 
-export function createBotReportNeedTool(host: CloudToolHost): ToolRegistration<any, any, any> {
+export function createBotAskTool(host: CloudToolHost): ToolRegistration<any, any, any> {
 	return defineTool({
-		name: "bot_report_need",
+		name: "bot_ask",
 		description:
-			"Surface an item to the owner's Needs-you queue (question, proposal, suggestion, or approval request). Available only in Bot conversations.",
+			"Ask the owner up to three questions and go on or end the turn; the answer arrives later as a message in this conversation. This is the only way to ask. Put the option you recommend first. The owner can always answer in their own words.",
 		parameters: {
 			type: "object",
 			properties: {
-				kind: {
-					type: "string",
-					enum: [...BOT_NEED_TOOL_KINDS],
-					description: 'Category of need ("question" | "proposal" | "suggestion" | "approval").',
+				questions: {
+					type: "array",
+					minItems: 1,
+					maxItems: 3,
+					items: {
+						type: "object",
+						properties: {
+							question: { type: "string" },
+							options: {
+								type: "array",
+								minItems: 2,
+								maxItems: 4,
+								items: {
+									type: "object",
+									properties: {
+										label: { type: "string" },
+										detail: { type: "string" },
+									},
+									required: ["label"],
+									additionalProperties: false,
+								},
+							},
+						},
+						required: ["question", "options"],
+						additionalProperties: false,
+					},
 				},
-				title: { type: "string", description: "Short summary title for the owner (<= 256 chars)." },
-				body: { type: "string", description: "Detailed explanation or question for the owner." },
-				url: { type: "string", description: "Optional related URL." },
-				workerBranch: { type: "string", description: "Optional related git branch name." },
-				metadata: { type: "object", description: "Optional structured metadata object." },
 			},
-			required: ["kind", "title", "body"],
+			required: ["questions"],
 			additionalProperties: false,
 		},
 		replay: "safe",
@@ -2527,147 +2540,42 @@ export function createBotReportNeedTool(host: CloudToolHost): ToolRegistration<a
 			if (ownerKind === "human") {
 				return {
 					isError: true,
-					output: [{ type: "text", text: 'policy_denied: "bot_report_need" is only available in Bot conversations.' }],
+					output: [{ type: "text", text: 'policy_denied: "bot_ask" is only available in Bot conversations.' }],
 				};
 			}
-
-			const rawKind = typeof args.kind === "string" ? args.kind.trim() : "";
-			if (!BOT_NEED_TOOL_KIND_SET.has(rawKind)) {
+			const rawQuestions = Array.isArray(args.questions) ? args.questions : [];
+			const questions = rawQuestions.map((entry) => {
+				const q = entry && typeof entry === "object" && !Array.isArray(entry) ? (entry as Record<string, unknown>) : {};
+				const rawOptions = Array.isArray(q.options) ? q.options : [];
+				const options = rawOptions.map((option) => {
+					const o = option && typeof option === "object" && !Array.isArray(option) ? (option as Record<string, unknown>) : {};
+					const label = typeof o.label === "string" ? sanitizeWellFormed(o.label) : "";
+					const detail = typeof o.detail === "string" ? sanitizeWellFormed(o.detail) : undefined;
+					return { label, ...(detail !== undefined ? { detail } : {}) };
+				});
 				return {
-					isError: true,
-					output: [
-						{
-							type: "text",
-							text: 'invalid_argument: kind must be one of "question", "proposal", "suggestion", or "approval".',
-						},
-					],
+					question: typeof q.question === "string" ? sanitizeWellFormed(q.question) : "",
+					options,
 				};
-			}
-			const needKind = rawKind as BotNeedToolKind;
-
-			const title = typeof args.title === "string" ? sanitizeWellFormed(args.title).trim().slice(0, 256) : "";
-			if (!title) {
-				return {
-					isError: true,
-					output: [{ type: "text", text: "invalid_argument: title must be a non-empty string." }],
-				};
-			}
-
-			const body = typeof args.body === "string" ? sanitizeWellFormed(args.body).trim() : "";
-			if (!body) {
-				return {
-					isError: true,
-					output: [{ type: "text", text: "invalid_argument: body must be a non-empty string." }],
-				};
-			}
-			if (utf8ByteLength(body) > 32 * 1024) {
-				return {
-					isError: true,
-					output: [{ type: "text", text: "invalid_argument: body exceeds 32 KiB limit." }],
-				};
-			}
-
-			let url: string | undefined;
-			if (args.url !== undefined) {
-				if (typeof args.url !== "string" || args.url.trim().length === 0 || args.url.trim().length > 2048) {
-					return {
-						isError: true,
-						output: [{ type: "text", text: "invalid_argument: url must be a non-empty string <= 2048 chars." }],
-					};
-				}
-				url = sanitizeWellFormed(args.url.trim());
-			}
-
-			let workerBranch: string | undefined;
-			if (args.workerBranch !== undefined) {
-				if (
-					typeof args.workerBranch !== "string" ||
-					args.workerBranch.trim().length === 0 ||
-					args.workerBranch.trim().length > 255
-				) {
-					return {
-						isError: true,
-						output: [{ type: "text", text: "invalid_argument: workerBranch must be a non-empty string <= 255 chars." }],
-					};
-				}
-				workerBranch = sanitizeWellFormed(args.workerBranch.trim());
-			}
-
-			let extraMetadata: Record<string, unknown> | undefined;
-			if (args.metadata !== undefined) {
-				if (!args.metadata || typeof args.metadata !== "object" || Array.isArray(args.metadata)) {
-					return {
-						isError: true,
-						output: [{ type: "text", text: "invalid_argument: metadata must be a JSON object." }],
-					};
-				}
-				const serialized = JSON.stringify(args.metadata);
-				if (utf8ByteLength(serialized) > 32 * 1024) {
-					return {
-						isError: true,
-						output: [{ type: "text", text: "invalid_argument: metadata exceeds 32 KiB limit." }],
-					};
-				}
-				extraMetadata = sanitizeWellFormed(args.metadata) as Record<string, unknown>;
-			}
-
-			const normalizedArgs: Record<string, unknown> = {
-				kind: needKind,
-				title,
-				body,
-				...(url !== undefined ? { url } : {}),
-				...(workerBranch !== undefined ? { workerBranch } : {}),
-				...(extraMetadata !== undefined ? { metadata: extraMetadata } : {}),
-			};
-
+			});
+			const normalizedArgs: Record<string, unknown> = { questions };
+			const firstQuestion = questions[0]?.question.trim() ?? "";
 			const botGate = await resolveBotToolPolicy({
 				host,
-				toolName: "bot_report_need",
+				toolName: "bot_ask",
 				replaySafety: "safe",
 				normalizedArgs,
-				frozenPolicyTarget: { toolName: "bot_report_need", needKind },
-				targetSummary: `Report ${needKind}: ${title.slice(0, 80)}`,
+				frozenPolicyTarget: { toolName: "bot_ask" },
+				targetSummary: `Ask you a question: ${Array.from(firstQuestion).slice(0, 80).join("")}`,
 				api,
 				context,
 			});
 			if (botGate.kind === "park") return botGate.value;
 			if (botGate.kind === "return") return botGate.value;
-
-			const dedupKey = extractAttentionDedupKey(api);
-			const itemId = await computeDeterministicAttentionItemId(
-				"need",
-				host.conversationId,
-				dedupKey,
-				"bot_report_need",
-			);
-			const attentionKind = needKind === "question" ? "bot_question" : "bot_need";
-			const metadata: Record<string, unknown> = {
-				...(extraMetadata ?? {}),
-				needKind,
-				...(url !== undefined ? { url } : {}),
-				...(workerBranch !== undefined ? { workerBranch } : {}),
-			};
-
-			const emitted = await emitBotAttentionProjection({
-				host,
-				toolName: "bot_report_need",
-				projection: {
-					itemId,
-					kind: attentionKind,
-					source: "conv",
-					state: "open",
-					toolName: "bot_report_need",
-					title,
-					body,
-					targetSummary: title,
-					metadata,
-					projRev: 1,
-				},
-				api,
-				context,
-			});
-			if (emitted.kind === "park") return emitted.value;
-			return emitted.value;
+			const res = await callCloudConvTool({ host, tool: "bot_ask", args: normalizedArgs, api, context });
+			if (res.kind === "park") return res.value;
+			if (res.kind === "return") return res.value;
+			return { output: [{ type: "text", text: res.text }] };
 		},
 	});
 }
@@ -2857,7 +2765,7 @@ export function createBotProposeMemoryTool(host: CloudToolHost): ToolRegistratio
  * Builds the Pika Cloud Conversation Pi Durable extension:
  * - Static `pika_cloud` system prompt section + fixed pinned `language` section (preserving prompt prefix caches!)
  * - `GenerationTask.beforeRequest` hook enforcing the `4 MiB` active context byte ceiling before EVERY LLM request
- * - Strictly gated tools (`memory_read`, `memory_save`, `mcp__magpie_web_search__web_search`, `cloud_mcp_list_tools`, `cloud_mcp_call`, `bot_report_need`, `bot_propose_memory`, document & cloud agent tools)
+ * - Strictly gated tools (`memory_read`, `memory_save`, `mcp__magpie_web_search__web_search`, `cloud_mcp_list_tools`, `cloud_mcp_call`, `bot_ask`, `bot_propose_memory`, document & cloud agent tools)
  */
 export function createPikaCloudExtension(host: CloudAgentToolHost): Extension {
 	return defineExtension({
@@ -2868,7 +2776,7 @@ export function createPikaCloudExtension(host: CloudAgentToolHost): Extension {
 			createMagpieWebSearchTool(host),
 			createRemoteMcpListToolsTool(host),
 			createRemoteMcpTool(host),
-			createBotReportNeedTool(host),
+			createBotAskTool(host),
 			createBotProposeMemoryTool(host),
 			createRoomReadTool(host),
 			createRoomPostTool(host),

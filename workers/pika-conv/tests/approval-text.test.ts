@@ -216,7 +216,7 @@ describe("describeApproval", () => {
 		for (const address of addresses) {
 			for (const [toolName, summary] of [
 				["memory_save", `Save memory note "${address}" (user)`],
-				["bot_report_need", `Report question: Why does ${address} fail`],
+				["bot_ask", `Ask you a question: Why does ${address} fail`],
 				["relay_send", `Send relay message to ${address}`],
 				["cloud_mcp_call", `Call remote MCP ${address}/x`],
 				["some_future_tool", address],

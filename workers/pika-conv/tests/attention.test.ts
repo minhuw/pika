@@ -14,7 +14,7 @@ import {
 	computeDeterministicAttentionItemId,
 	computeEnabledCloudToolNames,
 	createBotProposeMemoryTool,
-	createBotReportNeedTool,
+	createBotAskTool,
 	MAX_PROPOSED_MEMORY_BODY_BYTES,
 	MAX_PROPOSED_MEMORY_HOOK_CHARS,
 	MAX_PROPOSED_MEMORY_TITLE_CHARS,
@@ -309,7 +309,7 @@ describe("Commit 2: Unified AttentionItem projections & Bot need/memory proposal
 		const uid = "alice";
 		const baseNow = 1_750_000_000_000;
 
-		expect(getToolReplaySafety("bot_report_need")).toBe("safe");
+		expect(getToolReplaySafety("bot_ask")).toBe("safe");
 		expect(getToolReplaySafety("bot_propose_memory")).toBe("safe");
 
 		// 1. Approve & Deny paths
@@ -751,7 +751,7 @@ describe("Commit 2: Unified AttentionItem projections & Bot need/memory proposal
 		expect(JSON.stringify(proj)).not.toContain("tiger-lily");
 	});
 
-	it("registers bot_report_need and bot_propose_memory for Bots (including untrusted_external), excludes Human, and deduplicates retries deterministically", async () => {
+	it("registers bot_ask and bot_propose_memory for Bots (including untrusted_external), excludes Human, and sends only named fields", async () => {
 		// 1. Human conversations exclude both tools in computeEnabledCloudToolNames and refuse direct execution
 		const humanEnabled = computeEnabledCloudToolNames(
 			{ memory: true, web: true, mcp: true, browser: true, nodes: true, waits: true },
@@ -759,7 +759,7 @@ describe("Commit 2: Unified AttentionItem projections & Bot need/memory proposal
 			true,
 			{ ownerKind: "human" },
 		);
-		expect(humanEnabled).not.toContain("bot_report_need");
+		expect(humanEnabled).not.toContain("bot_ask");
 		expect(humanEnabled).not.toContain("bot_propose_memory");
 
 		const botEnabled = computeEnabledCloudToolNames(
@@ -768,23 +768,32 @@ describe("Commit 2: Unified AttentionItem projections & Bot need/memory proposal
 			false,
 			{
 				ownerKind: "bot_automated",
-				toolEffects: { bot_report_need: "allow", bot_propose_memory: "allow" },
+				toolEffects: { bot_ask: "allow", bot_propose_memory: "allow" },
 			},
 		);
-		expect(botEnabled).toContain("bot_report_need");
+		expect(botEnabled).toContain("bot_ask");
 		expect(botEnabled).toContain("bot_propose_memory");
 
-		// Deterministic replay: "safe" itemId derivation
-		const idA = await computeDeterministicAttentionItemId("need", "cc_1", "task:7", "bot_report_need");
-		const idB = await computeDeterministicAttentionItemId("need", "cc_1", "task:7", "bot_report_need");
-		const idC = await computeDeterministicAttentionItemId("need", "cc_1", "task:8", "bot_report_need");
+		// Deterministic replay id derivation still backs bot_propose_memory.
+		const idA = await computeDeterministicAttentionItemId("need", "cc_1", "task:7", "bot_propose_memory");
+		const idB = await computeDeterministicAttentionItemId("need", "cc_1", "task:7", "bot_propose_memory");
 		expect(idA).toBe(idB);
-		expect(idA).not.toBe(idC);
 		expect(idA).toMatch(/^need_[0-9a-f]{64}$/);
 
-		// Direct unit test of Human refusal + Bot retry determinism (including toolCallId fallback)
+		const calls: Array<{ url: string; body: Record<string, unknown> }> = [];
 		const makeUnitHost = (ownerKind: CloudOwnerKind, effect: PolicyEffect = "allow"): CloudToolHost => ({
-			env: typedEnv,
+			env: {
+				...typedEnv,
+				PIKA_EDGE: {
+					fetch: async (input: unknown, init?: { body?: unknown }) => {
+						calls.push({ url: String(input), body: JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown> });
+						return new Response(JSON.stringify({ ok: true, itemId: "ask_unit_1", state: "open" }), {
+							status: 200,
+							headers: { "content-type": "application/json" },
+						});
+					},
+				},
+			} as unknown as Env,
 			uid: "alice",
 			conversationId: "cc_unit_att_1",
 			now: () => 1_750_000_000_000,
@@ -801,14 +810,15 @@ describe("Commit 2: Unified AttentionItem projections & Bot need/memory proposal
 			getToolEffect: () => effect,
 		});
 
-		const humanNeed = createBotReportNeedTool(makeUnitHost("human"));
-		const humanNeedRes = await humanNeed.execute(
-			{ kind: "question", title: "Need input", body: "Should I proceed?" },
+		const humanAsk = createBotAskTool(makeUnitHost("human"));
+		const humanAskRes = await humanAsk.execute(
+			{ questions: [{ question: "Proceed?", options: [{ label: "yes" }, { label: "no" }] }] },
 			{ taskId: 1 } as never,
 			{} as never,
 		);
-		expect(humanNeedRes).toMatchObject({ isError: true });
-		expect((humanNeedRes as { output: Array<{ text: string }> }).output[0]?.text).toContain("policy_denied");
+		expect(humanAskRes).toMatchObject({ isError: true });
+		expect((humanAskRes as { output: Array<{ text: string }> }).output[0]?.text).toContain("policy_denied");
+		expect(calls).toHaveLength(0);
 
 		const humanMem = createBotProposeMemoryTool(makeUnitHost("human"));
 		const humanMemRes = await humanMem.execute(
@@ -819,42 +829,49 @@ describe("Commit 2: Unified AttentionItem projections & Bot need/memory proposal
 		expect(humanMemRes).toMatchObject({ isError: true });
 		expect((humanMemRes as { output: Array<{ text: string }> }).output[0]?.text).toContain("policy_denied");
 
-		// Retrying with the exact same taskId/toolCallId emits identical itemId
-		const botNeed = createBotReportNeedTool(makeUnitHost("bot_persistent", "allow"));
-		const r1 = (await botNeed.execute(
+		// bot_ask sends only its named fields, ignoring a trigger or other extra keys in the arguments.
+		const botAsk = createBotAskTool(makeUnitHost("bot_persistent", "allow"));
+		const asked = (await botAsk.execute(
 			{
-				kind: "suggestion",
-				title: "Merge PR #42",
-				body: "Tests are green on branch feat/42.",
-				url: "https://github.com/org/repo/pull/42",
-				workerBranch: "feat/42",
-				metadata: { pr: 42 },
-			},
-			{ toolCallId: "tc_retry_1" } as never,
+				questions: [
+					{
+						question: "Which branch?",
+						options: [
+							{ label: "main", detail: "only main", badge: "ignored" },
+							{ label: "feature", extra: true },
+						],
+						header: "ignored",
+					},
+				],
+				item: 3,
+				triggerKind: "look_around",
+				kind: "question",
+				title: "ignored",
+				metadata: { needKind: "proposal" },
+			} as never,
+			{ taskId: 7 } as never,
 			{} as never,
 		)) as { isError?: boolean; output: Array<{ text: string }> };
-		const r2 = (await botNeed.execute(
-			{
-				kind: "suggestion",
-				title: "Merge PR #42",
-				body: "Tests are green on branch feat/42.",
-				url: "https://github.com/org/repo/pull/42",
-				workerBranch: "feat/42",
-				metadata: { pr: 42 },
-			},
-			{ toolCallId: "tc_retry_1" } as never,
-			{} as never,
-		)) as { isError?: boolean; output: Array<{ text: string }> };
-		expect(r1.isError).not.toBe(true);
-		expect(r2.isError).not.toBe(true);
-		const p1 = JSON.parse(r1.output[0]!.text) as { ok: boolean; itemId: string; attentionSeq: number };
-		const p2 = JSON.parse(r2.output[0]!.text) as { ok: boolean; itemId: string; attentionSeq: number };
-		expect(p1.ok).toBe(true);
-		expect(p1.itemId).toBe(p2.itemId);
-		expect(typeof p1.attentionSeq).toBe("number");
+		expect(asked.isError).not.toBe(true);
+		expect(calls).toHaveLength(1);
+		expect(calls[0]!.url).toContain("/__internal/cloud-conv/tools");
+		expect(calls[0]!.body.tool).toBe("bot_ask");
+		expect(calls[0]!.body.taskId).toBe("7");
+		expect(calls[0]!.body.args).toEqual({
+			questions: [
+				{
+					question: "Which branch?",
+					options: [{ label: "main", detail: "only main" }, { label: "feature" }],
+				},
+			],
+		});
+		expect(asked.output[0]?.text).toContain("ask_unit_1");
 
-		// 2. End-to-end untrusted_external Bot turn calling bot_report_need (question & suggestion) and bot_propose_memory
+		// 2. End-to-end untrusted_external Bot turn calling bot_ask and bot_propose_memory
 		await resetMockEdge();
+		await configureMockEdge({
+			cloudConvToolResponse: { status: 200, body: { ok: true, itemId: "ask_ext_1", state: "open" } },
+		});
 		const uid = "alice";
 		const convId = "cc_att_untrusted_bot_1";
 		await initConv(uid, convId, {
@@ -863,7 +880,7 @@ describe("Commit 2: Unified AttentionItem projections & Bot need/memory proposal
 			trustClass: "untrusted_external",
 			botEpoch: 1,
 			toolEffects: {
-				bot_report_need: "allow",
+				bot_ask: "allow",
 				bot_propose_memory: "allow",
 			},
 		});
@@ -889,18 +906,13 @@ describe("Commit 2: Unified AttentionItem projections & Bot need/memory proposal
 					const msg = makeAssistant(
 						model,
 						[
-							toolCall("tc_q1", "bot_report_need", {
-								kind: "question",
-								title: "Which target branch?",
-								body: "Webhook came from release-v2; should I open the PR against main or release-v2?",
-							}),
-							toolCall("tc_s1", "bot_report_need", {
-								kind: "suggestion",
-								title: "Review hotfix branch",
-								body: "Prepared minimal patch on hotfix/webhook-parse.",
-								workerBranch: "hotfix/webhook-parse",
-								url: "https://example.com/diff/1",
-								metadata: { severity: "low" },
+							toolCall("tc_q1", "bot_ask", {
+								questions: [
+									{
+										question: "Which target branch?",
+										options: [{ label: "main" }, { label: "release-v2" }],
+									},
+								],
 							}),
 							toolCall("tc_m1", "bot_propose_memory", {
 								title: "Release branch convention",
@@ -914,7 +926,7 @@ describe("Commit 2: Unified AttentionItem projections & Bot need/memory proposal
 					s.push({ type: "done", reason: "toolUse", message: msg });
 					s.end(msg);
 				} else {
-					const msg = makeAssistant(model, [{ type: "text", text: "Reported all needs to owner." }]);
+					const msg = makeAssistant(model, [{ type: "text", text: "Asked the owner and proposed memory." }]);
 					s.push({ type: "done", reason: "stop", message: msg });
 					s.end(msg);
 				}
@@ -932,7 +944,7 @@ describe("Commit 2: Unified AttentionItem projections & Bot need/memory proposal
 				botEpoch: 1,
 				message: "External webhook payload arrived",
 				toolEffects: {
-					bot_report_need: "allow",
+					bot_ask: "allow",
 					bot_propose_memory: "allow",
 				},
 			},
@@ -940,41 +952,9 @@ describe("Commit 2: Unified AttentionItem projections & Bot need/memory proposal
 		expect(admitResp.status).toBe(200);
 		await waitForStatus(uid, convId, "idle");
 
-		await waitUntil(async () => (await getProjectionRequests()).length >= 3, "3 bot attention projections");
+		await waitUntil(async () => (await getProjectionRequests()).length >= 1, "bot memory projection");
 		const projs = await getProjectionRequests();
-
-		expect(projs).toContainEqual(
-			expect.objectContaining({
-				kind: "bot_question",
-				convId,
-				botId: "bot_ext_1",
-				source: "conv",
-				state: "open",
-				toolName: "bot_report_need",
-				title: "Which target branch?",
-				body: "Webhook came from release-v2; should I open the PR against main or release-v2?",
-				projRev: 1,
-				metadata: expect.objectContaining({ needKind: "question" }),
-			}),
-		);
-		expect(projs).toContainEqual(
-			expect.objectContaining({
-				kind: "bot_need",
-				convId,
-				botId: "bot_ext_1",
-				source: "conv",
-				state: "open",
-				toolName: "bot_report_need",
-				title: "Review hotfix branch",
-				projRev: 1,
-				metadata: expect.objectContaining({
-					needKind: "suggestion",
-					workerBranch: "hotfix/webhook-parse",
-					url: "https://example.com/diff/1",
-					severity: "low",
-				}),
-			}),
-		);
+		expect(projs.some((p) => p.kind === "bot_question")).toBe(false);
 		const memProj = projs.find((p) => p.kind === "bot_memory_proposal");
 		expect(memProj).toEqual(
 			expect.objectContaining({
@@ -997,16 +977,92 @@ describe("Commit 2: Unified AttentionItem projections & Bot need/memory proposal
 		);
 		expect(memProj?.metadata).not.toHaveProperty("body");
 
-		// Verify tool outputs returned { ok: true, itemId, attentionSeq }
-		expect(seenToolResults.length).toBe(3);
-		for (const tr of seenToolResults) {
-			expect(tr.isError).not.toBe(true);
-			const parsed = JSON.parse(tr.text) as { ok: boolean; itemId: string; attentionSeq: number };
-			expect(parsed.ok).toBe(true);
-			expect(typeof parsed.itemId).toBe("string");
-			expect(parsed.itemId.length).toBeGreaterThan(10);
-			expect(typeof parsed.attentionSeq).toBe("number");
-		}
+		expect(seenToolResults.length).toBe(2);
+		const askResult = seenToolResults.find((tr) => tr.toolName === "bot_ask");
+		expect(askResult?.isError).not.toBe(true);
+		expect(JSON.parse(askResult?.text ?? "{}")).toMatchObject({ ok: true, itemId: "ask_ext_1", state: "open" });
+		const memResult = seenToolResults.find((tr) => tr.toolName === "bot_propose_memory");
+		expect(memResult?.isError).not.toBe(true);
+
+		// The untrusted Bot's bot_ask reached PikaDO with only its named fields.
+		const requestsResp = await typedEnv.PIKA_EDGE.fetch("https://pika-edge.internal/__test/requests");
+		const recorded = (await requestsResp.json()) as {
+			requests: Array<{ method: string; url: string; body: string }>;
+		};
+		const toolReq = recorded.requests.find((req) => req.url.includes("/__internal/cloud-conv/tools"));
+		expect(toolReq).toBeDefined();
+		const toolBody = JSON.parse(toolReq!.body) as { tool: string; args: Record<string, unknown> };
+		expect(toolBody.tool).toBe("bot_ask");
+		expect(toolBody.args).toEqual({
+			questions: [{ question: "Which target branch?", options: [{ label: "main" }, { label: "release-v2" }] }],
+		});
+	});
+
+	it("bot_ask sends only its named fields", async () => {
+		const calls: Array<{ url: string; body: Record<string, unknown> }> = [];
+		const host: CloudToolHost = {
+			env: {
+				...typedEnv,
+				PIKA_EDGE: {
+					fetch: async (input: unknown, init?: { body?: unknown }) => {
+						calls.push({ url: String(input), body: JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown> });
+						return new Response(JSON.stringify({ ok: true, itemId: "ask_named_fields", state: "open" }), {
+							status: 200,
+							headers: { "content-type": "application/json" },
+						});
+					},
+				} as unknown as Env,
+			} as unknown as Env,
+			uid: "alice",
+			conversationId: "cc_unit_att_named_fields",
+			now: () => 1_750_000_000_000,
+			getDataAccessMode: () => "unrestricted",
+			setDataAccessMode: async () => {},
+			getToolsConfig: () => ({ memory: true, web: false, mcp: false, browser: false }),
+			getPinnedLanguage: () => null,
+			getServiceBindingBudget: () => new ServiceBindingBudget(),
+			getProjectedContextBytes: async () => 0,
+			resolveMagpieCloud: async () => null,
+			resolveRemoteMcpServers: async () => [],
+			getOwnerKind: () => "bot_persistent",
+			getBotId: () => "bot_unit_1",
+			getToolEffect: () => "allow",
+		};
+		const botAsk = createBotAskTool(host);
+		const asked = (await botAsk.execute(
+			{
+				questions: [
+					{
+						question: "Which branch?",
+						options: [
+							{ label: "main", detail: "only main", badge: "ignored" },
+							{ label: "feature", extra: true },
+						],
+						header: "ignored",
+					},
+				],
+				triggerKind: "look_around",
+				kind: "question",
+				title: "ignored",
+				metadata: { needKind: "proposal" },
+			} as never,
+			{ taskId: 7 } as never,
+			{} as never,
+		)) as { isError?: boolean; output: Array<{ text: string }> };
+		expect(asked.isError).not.toBe(true);
+		expect(calls).toHaveLength(1);
+		expect(calls[0]!.url).toContain("/__internal/cloud-conv/tools");
+		expect(calls[0]!.body.tool).toBe("bot_ask");
+		expect(calls[0]!.body.taskId).toBe("7");
+		expect(calls[0]!.body.args).toEqual({
+			questions: [
+				{
+					question: "Which branch?",
+					options: [{ label: "main", detail: "only main" }, { label: "feature" }],
+				},
+			],
+		});
+		expect(asked.output[0]?.text).toContain("ask_named_fields");
 	});
 
 	it("enforces exact memory_notes caps (120-char title, 150-char hook, 8192-byte body) on bot_propose_memory with zero silent truncation", async () => {

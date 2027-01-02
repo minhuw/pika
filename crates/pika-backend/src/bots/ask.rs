@@ -1,0 +1,221 @@
+//! `bot_ask`: ask the owner 1-3 questions in one `bot_question` row.
+
+use std::collections::BTreeSet;
+
+use pika_core::catalog::{self, AttentionItemRow, CloudConversationRow};
+use pika_core::traits::{Clock, Meta};
+use pika_core::util::sha256_hex;
+use serde_json::{Value, json};
+
+use crate::ws_hub::{WsTransport, broadcast_attention_item};
+
+use super::BotError;
+
+const MAX_QUESTIONS: usize = 3;
+const MIN_OPTIONS: usize = 2;
+const MAX_OPTIONS: usize = 4;
+const MAX_QUESTION_CHARS: usize = 1_000;
+const MAX_LABEL_CHARS: usize = 80;
+const MAX_DETAIL_CHARS: usize = 160;
+const MAX_TITLE_CHARS: usize = 256;
+
+fn bad_request(message: impl Into<String>) -> BotError {
+    BotError::with_msg(400, "bad_request", message)
+}
+
+fn clean_text<'a>(
+    value: Option<&'a Value>,
+    field: &str,
+    max_chars: usize,
+) -> Result<&'a str, BotError> {
+    let Some(value) = value else {
+        return Err(bad_request(format!("{field} is required")));
+    };
+    let Some(raw) = value.as_str() else {
+        return Err(bad_request(format!("{field} must be a string")));
+    };
+    let text = raw.trim();
+    if text.is_empty() {
+        return Err(bad_request(format!("{field} must not be empty")));
+    }
+    if text.chars().count() > max_chars {
+        return Err(bad_request(format!(
+            "{field} must be at most {max_chars} characters"
+        )));
+    }
+    Ok(text)
+}
+
+/// Validates `args.questions` and returns the canonical question objects stored in metadata.
+fn parse_questions(args: &Value) -> Result<Vec<Value>, BotError> {
+    let list = args
+        .get("questions")
+        .and_then(Value::as_array)
+        .ok_or_else(|| bad_request("questions are required"))?;
+    if list.is_empty() || list.len() > MAX_QUESTIONS {
+        return Err(bad_request(format!(
+            "questions must have 1 to {MAX_QUESTIONS} entries"
+        )));
+    }
+    let mut questions = Vec::with_capacity(list.len());
+    for (q_idx, question) in list.iter().enumerate() {
+        let obj = question
+            .as_object()
+            .ok_or_else(|| bad_request("each question must be an object"))?;
+        let text = clean_text(obj.get("question"), "question", MAX_QUESTION_CHARS)?;
+        let options = obj
+            .get("options")
+            .and_then(Value::as_array)
+            .ok_or_else(|| bad_request("options are required"))?;
+        if options.len() < MIN_OPTIONS || options.len() > MAX_OPTIONS {
+            return Err(bad_request(format!(
+                "each question needs {MIN_OPTIONS} to {MAX_OPTIONS} options"
+            )));
+        }
+        let mut seen = BTreeSet::new();
+        let mut clean_options = Vec::with_capacity(options.len());
+        for option in options {
+            let opt = option
+                .as_object()
+                .ok_or_else(|| bad_request("each option must be an object"))?;
+            let label = clean_text(opt.get("label"), "label", MAX_LABEL_CHARS)?;
+            if !seen.insert(label.to_owned()) {
+                return Err(bad_request(format!(
+                    "the labels of question {} must differ",
+                    q_idx + 1
+                )));
+            }
+            let mut entry = serde_json::Map::new();
+            entry.insert("label".to_owned(), Value::String(label.to_owned()));
+            if let Some(detail_value) = opt.get("detail")
+                && !detail_value.is_null()
+            {
+                let Some(raw) = detail_value.as_str() else {
+                    return Err(bad_request("detail must be a string"));
+                };
+                let detail = raw.trim();
+                if detail.chars().count() > MAX_DETAIL_CHARS {
+                    return Err(bad_request(format!(
+                        "detail must be at most {MAX_DETAIL_CHARS} characters"
+                    )));
+                }
+                if !detail.is_empty() {
+                    entry.insert("detail".to_owned(), Value::String(detail.to_owned()));
+                }
+            }
+            clean_options.push(Value::Object(entry));
+        }
+        questions.push(json!({
+            "question": text,
+            "options": clean_options,
+        }));
+    }
+    Ok(questions)
+}
+
+/// Creates (or returns) the `bot_question` row of one task and closes the older open question of
+/// this chat as `cancelled` with resolution `replaced`.
+pub fn ask_owner<M: Meta>(
+    meta: &M,
+    ws_transport: &dyn WsTransport,
+    clock: &dyn Clock,
+    conv: &CloudConversationRow,
+    task_id: &str,
+    args: &Value,
+) -> Result<Value, BotError> {
+    let Some(bot_id) = conv
+        .bot_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|b| !b.is_empty())
+    else {
+        return Err(BotError::with_msg(
+            403,
+            "policy_denied",
+            "bot_ask is only available in Bot conversations",
+        ));
+    };
+    let task_id = task_id.trim();
+    if task_id.is_empty() || task_id == "0" {
+        return Err(BotError::new(400, "missing_task_id"));
+    }
+    let questions = parse_questions(args)?;
+    let item_id = format!(
+        "ask_{}",
+        sha256_hex(format!("{}\n{}", conv.id, task_id).as_bytes())
+    );
+    let first_question = questions[0]
+        .get("question")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let title: String = first_question.chars().take(MAX_TITLE_CHARS).collect();
+    let metadata_json = json!({ "questions": questions }).to_string();
+    let now_ms = clock.now_ms();
+
+    let outcome = meta
+        .tx(|tx| -> anyhow::Result<(AttentionItemRow, Vec<AttentionItemRow>, bool)> {
+            if let Some(existing) = catalog::get_attention_item(tx, &item_id)? {
+                return Ok((existing, Vec::new(), true));
+            }
+            let mut closed = Vec::new();
+            for older in catalog::list_open_bot_questions(tx, bot_id)? {
+                if older.item_id == item_id
+                    || older.conv_id.as_deref() != Some(conv.id.as_str())
+                {
+                    continue;
+                }
+                match catalog::resolve_local_attention_item_tx(
+                    tx,
+                    &older.item_id,
+                    "cancelled",
+                    Some("replaced"),
+                    now_ms,
+                )? {
+                    Ok(updated) => closed.push(updated),
+                    Err(catalog::LocalAttentionResolveError::AlreadyTerminal { item }) => {
+                        closed.push(*item)
+                    }
+                    Err(_) => {}
+                }
+            }
+            let row = AttentionItemRow {
+                item_id: item_id.clone(),
+                kind: "bot_question".to_owned(),
+                conv_id: Some(conv.id.clone()),
+                bot_id: Some(bot_id.to_owned()),
+                state: "open".to_owned(),
+                tool_name: Some("bot_ask".to_owned()),
+                frozen_policy_target_json: None,
+                target_summary: None,
+                expires_at: None,
+                proj_rev: 1,
+                created_at: now_ms,
+                updated_at: now_ms,
+                source: "conv".to_owned(),
+                title: Some(title),
+                body: None,
+                metadata_json: Some(metadata_json),
+                resolution: None,
+                resolved_at: None,
+                node_id: None,
+                doc_id: None,
+                priority: "normal".to_owned(),
+                attention_seq: 0,
+            };
+            let inserted = catalog::upsert_attention_item_monotone_tx(tx, &row)?.item;
+            Ok((inserted, closed, false))
+        })
+        .map_err(BotError::internal)?;
+    let (item, closed, replayed) = outcome;
+    if !replayed {
+        for old in &closed {
+            broadcast_attention_item(ws_transport, old);
+        }
+        broadcast_attention_item(ws_transport, &item);
+    }
+    Ok(json!({
+        "ok": true,
+        "itemId": item.item_id,
+        "state": item.state,
+    }))
+}

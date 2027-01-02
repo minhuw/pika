@@ -79,6 +79,7 @@ pub use bots::{
     get_cloud_agent_turn_binding, get_cloud_agent_turn_binding_by_admission,
     get_cloud_agent_turn_binding_by_node_and_admission, get_latest_cloud_agent_turn_binding,
     get_pending_cloud_agent_turn_binding, get_relay_cloud_delivery, get_revoked_node_token,
+    list_open_bot_questions,
     get_wait, grant_bot_project, has_active_or_waking_waits_for_conv, ingest_cloud_agent_event_tx,
     insert_bot, insert_bot_automation, insert_bot_webhook, insert_bot_webhook_outbox_idempotent,
     insert_owner_answer_wake_tx,
@@ -208,7 +209,8 @@ pub use retention::{
     run_retention_tx,
 };
 pub use schema::{
-    PatchProject, ProjectRepoRow, ProjectRow, SCHEMA_USER_VERSION, SETTING_ATTENTION_ACKED_SEQ,
+    BOT_TOOLS_REV, PatchProject, ProjectRepoRow, ProjectRow, SCHEMA_USER_VERSION,
+    SETTING_ATTENTION_ACKED_SEQ, SETTING_BOT_TOOLS_REV,
     SETTING_ATTENTION_SEQ, SETTING_ATTENTION_V2_COLS_ADDED, SETTING_CATALOG_REV,
     SETTING_DERIVED_GENERATION, SETTING_FLUSHED_HOT_SEQ, SETTING_MIGRATION_BOTS_V2_CUTOVER,
     SETTING_MIGRATION_CLOUD_CONV_CAPACITY_COLUMNS,

@@ -1533,7 +1533,7 @@ fn every_rfc014_section_7_tool_maps_accurately_and_unknown_tools_fail_closed() {
     }
 
     // Bot Control & Wait (strictly timer | node_online)
-    assert_eq!(tool_to_capability("bot_report_need", None).unwrap().capabilities(), &[BotReportNeed]);
+    assert_eq!(tool_to_capability("bot_ask", None).unwrap().capabilities(), &[BotReportNeed]);
     assert_eq!(tool_to_capability("bot_propose_memory", None).unwrap().capabilities(), &[BotReportNeed]);
     assert_eq!(
         tool_to_capability(
@@ -1841,7 +1841,7 @@ fn resolve_conversation_tool_effects_matches_policy_and_isolates_node_ceiling() 
         "memory_read",
         "memory_save",
         "recall_search",
-        "bot_report_need",
+        "bot_ask",
         "wait_create",
         "room_post",
         "relay_send",

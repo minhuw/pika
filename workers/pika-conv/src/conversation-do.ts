@@ -3461,7 +3461,7 @@ export class ConversationDO extends DurableObject<Env> {
 			return { externalReceipt: true, result: { isError: res.isError, text: res.text } };
 		}
 
-		if (row.tool_name === "bot_report_need" || row.tool_name === "bot_propose_memory") {
+		if (row.tool_name === "bot_ask" || row.tool_name === "bot_propose_memory") {
 			const isMemoryProposal = row.tool_name === "bot_propose_memory";
 			const needKind = typeof args.kind === "string" ? args.kind.trim() : "suggestion";
 			const title =

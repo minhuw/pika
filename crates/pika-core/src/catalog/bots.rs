@@ -3570,6 +3570,21 @@ pub fn open_or_coalesce_incident_attention_tx(
     })
 }
 
+/// The open `bot_question` rows of a Bot, newest first.
+pub fn list_open_bot_questions(r: &dyn MetaRead, bot_id: &str) -> Result<Vec<AttentionItemRow>> {
+    r.query_map(
+        &format!(
+            "SELECT {} FROM {} \
+             WHERE bot_id = ?1 AND kind = 'bot_question' AND state = 'open' \
+             ORDER BY attention_seq DESC, item_id DESC",
+            AttentionItemRow::COLS,
+            AttentionItemRow::TABLE,
+        ),
+        sql_params!(bot_id),
+        AttentionItemRow::from_row,
+    )
+}
+
 /// Resolves or dismisses a `PikaDO`-owned `AttentionItem` inside a single transaction, bumping
 /// `proj_rev` & `attention_seq` and writing a tombstone to `attention_closed`.
 ///
@@ -3583,7 +3598,7 @@ pub fn resolve_local_attention_item_tx(
     resolution: Option<&str>,
     now_ms: i64,
 ) -> Result<std::result::Result<AttentionItemRow, LocalAttentionResolveError>> {
-    if !matches!(next_state, "resolved" | "dismissed") {
+    if !matches!(next_state, "resolved" | "dismissed" | "cancelled") {
         return Ok(Err(LocalAttentionResolveError::InvalidState(
             next_state.to_owned(),
         )));

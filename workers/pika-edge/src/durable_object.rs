@@ -481,7 +481,7 @@ pub use pika_backend::ws_hub::{
 };
 
 /// Narrows a Bot's resolved `OwnerDocBatch` tool-effect map to the document-batch tool subset
-/// (`document_*`, `memory_read`, `memory_save`, `bot_report_need`, `bot_propose_memory`) so that
+/// (`document_*`, `memory_read`, `memory_save`, `bot_ask`, `bot_propose_memory`) so that
 /// first-turn document comment batches stay safely inside `ConversationDO`'s `4,096`-token fixed
 /// system prompt budget (`RFC-014` §4.1) when `PIKA_DOCS` is bound, while preserving exact
 /// `PRESET × OwnerDocBatch` policy verdicts (`allow` / `ask` / `deny`) for every kept tool.
@@ -494,7 +494,7 @@ fn scope_doc_batch_tool_effects(
             let keep = tool.starts_with("document_")
                 || matches!(
                     tool.as_str(),
-                    "memory_read" | "memory_save" | "bot_report_need" | "bot_propose_memory"
+                    "memory_read" | "memory_save" | "bot_ask" | "bot_propose_memory"
                 );
             let next = if keep {
                 effect

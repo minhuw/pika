@@ -163,7 +163,7 @@ export const TOOL_TITLES: Record<string, string> = {
 	agent_status: "Read the status of an agent",
 	agent_stop: "Stop an agent",
 	bot_propose_memory: "Propose a memory note",
-	bot_report_need: "Report something to you",
+	bot_ask: "Ask you a question",
 	cloud_mcp_list_tools: "List the tools of remote MCP servers",
 	document_comments: "Read the comments of a document",
 	document_create: "Create a document",

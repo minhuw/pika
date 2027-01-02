@@ -73,7 +73,7 @@ const SAFE_REPLAY_TOOLS = new Set([
 	"mcp__magpie_web_search__web_search",
 	"cloud_mcp_list_tools",
 	"node_list",
-	"bot_report_need",
+	"bot_ask",
 	"bot_propose_memory",
 	"wait_create",
 	"wait_cancel",
@@ -992,7 +992,7 @@ export interface AttentionProjectionResult {
 
 /**
  * Posts a signed `Conv -> Edge` attention projection to `POST /__internal/cloud-conv/approval-projection`
- * (`bot_report_need`, `bot_propose_memory`, or explicit host approval projection).
+ * (`bot_ask`, `bot_propose_memory`, or explicit host approval projection).
  */
 export async function postAttentionProjectionToEdge(opts: {
 	env: Env;

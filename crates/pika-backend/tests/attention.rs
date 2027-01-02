@@ -30,9 +30,10 @@ use pika_backend::route_table::{RouteId, RouteMatch, match_route};
 use pika_backend::split_rpc::{
     AttentionLookupRpcReq, CloudConvActivateRpcReq, CloudConvApprovalProjectionRpcReq,
     CloudConvApprovalSnapshotRpcReq, CloudConvCreateRpcReq, CloudConvCreateRpcResp,
-    CloudConvDeleteRpcReq, CloudConvMetaRpcReq,
+    CloudConvDeleteRpcReq, CloudConvMetaRpcReq, CloudConvToolRpcReq,
     NoObjects, do_attention_lookup, do_cloud_conv_activate, do_cloud_conv_approval_projection,
-    do_cloud_conv_approval_snapshot, do_cloud_conv_create_with_ws, do_cloud_conv_delete_with_ws, do_cloud_conv_meta,
+    do_cloud_conv_approval_snapshot, do_cloud_conv_create_with_ws, do_cloud_conv_delete_with_ws,
+    do_cloud_conv_meta, do_cloud_conv_tool,
 };
 use pika_backend::vault::{PutMagpieSettingsRequest, put_magpie_settings};
 use pika_backend::ws_hub::{
@@ -3333,4 +3334,379 @@ fn old_question_is_shown_as_one_without_options() {
     assert_eq!(old_open.question.questions.len(), 1);
     let old_answered = list.items.iter().find(|i| i.item_id == "ask_old_answered").unwrap();
     assert_eq!(old_answered.question.answers, Some(vec!["yes".to_owned()]));
+}
+
+
+// ============================================================================
+// Bot Board commit 7: bot_ask for bot_report_need
+// ============================================================================
+
+fn ask_questions() -> Value {
+    json!({
+        "questions": [
+            {
+                "question": "Which branch?",
+                "options": [
+                    { "label": "main", "detail": "only main" },
+                    { "label": "feature" }
+                ]
+            },
+            {
+                "question": "When?",
+                "options": [{ "label": "now" }, { "label": "later" }]
+            }
+        ]
+    })
+}
+
+fn ask_tool(
+    meta: &RusqliteMeta,
+    transport: &RecordingTransport,
+    clock: &TestClock,
+    ids: &SeqIds,
+    conv_id: &str,
+    task_id: &str,
+    args: Value,
+) -> Result<Value, pika_backend::api_error::ApiError> {
+    do_cloud_conv_tool(
+        meta,
+        transport,
+        clock,
+        ids,
+        &CloudConvToolRpcReq {
+            conversation_id: conv_id.into(),
+            task_id: task_id.into(),
+            tool: "bot_ask".into(),
+            args,
+            owner_approved: false,
+            hops: 0,
+        },
+    )
+    .into_result()
+}
+
+#[test]
+fn bot_ask_makes_one_row_for_one_task() {
+    let meta = new_meta();
+    let clock = TestClock::new(150_000);
+    let ids = SeqIds::new();
+    let cfg = test_cfg();
+    let transport = RecordingTransport::default();
+    setup_magpie(&meta, &cfg, &clock);
+    transport.register(mk_browser_att("nb", WsKind::NodeBrowser, clock.now_ms()));
+    transport.register(mk_browser_att("cb", WsKind::CloudBrowser, clock.now_ms()));
+    let bot_id = create_bot(
+        &meta,
+        &clock,
+        &ids,
+        &transport,
+        CreateBotRequest {
+            name: "Ask Bot".into(),
+            slug: Some("askbot".into()),
+            description: None,
+            avatar: None,
+            soul_md: None,
+            preset: Some("proposer".into()),
+            default_model: None,
+            default_thinking: None,
+            budget_cap_usd_micros: None,
+            budget_cap_tokens: None,
+            budget_period: None,
+            block_unpriced_models: None,
+            enabled: Some(true),
+            project_ids: None,
+        },
+    )
+    .unwrap()["bot"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let conv_id = create_active_bot_conv(
+        &meta,
+        &cfg,
+        &clock,
+        &ids,
+        &bot_id,
+        CloudOwnerKind::BotPersistent,
+        CloudTrustClass::OwnerTrusted,
+        "Ask Chat",
+    );
+    transport.clear_sent();
+
+    let result = ask_tool(&meta, &transport, &clock, &ids, &conv_id, "task_1", ask_questions()).unwrap();
+    let expected_id = format!(
+        "ask_{}",
+        sha256_hex(format!("{conv_id}\ntask_1").as_bytes())
+    );
+    assert_eq!(result["ok"], true);
+    assert_eq!(result["itemId"], expected_id);
+    assert_eq!(result["state"], "open");
+
+    let row = meta
+        .read(|r| catalog::get_attention_item(r, &expected_id))
+        .unwrap()
+        .expect("question row");
+    assert_eq!(row.kind, "bot_question");
+    assert_eq!(row.source, "conv");
+    assert_eq!(row.state, "open");
+    assert_eq!(row.conv_id.as_deref(), Some(conv_id.as_str()));
+    assert_eq!(row.bot_id.as_deref(), Some(bot_id.as_str()));
+    assert_eq!(row.title.as_deref(), Some("Which branch?"));
+    assert_eq!(row.resolution, None);
+    assert_eq!(row.proj_rev, 1);
+    let metadata: Value = serde_json::from_str(row.metadata_json.as_deref().unwrap()).unwrap();
+    assert_eq!(metadata.as_object().unwrap().len(), 1);
+    assert_eq!(metadata["questions"].as_array().unwrap().len(), 2);
+    assert_eq!(metadata["questions"][0]["question"], "Which branch?");
+    assert_eq!(metadata["questions"][0]["options"][0], json!({"label": "main", "detail": "only main"}));
+    assert_eq!(metadata["questions"][0]["options"][1], json!({"label": "feature"}));
+    assert_eq!(metadata["questions"][1]["options"].as_array().unwrap().len(), 2);
+
+    for conn in ["nb", "cb"] {
+        let frames = transport.sent_frames_for(conn);
+        assert_eq!(frames.len(), 1, "{conn}");
+        assert_eq!(frames[0]["type"], "attention_updated");
+        assert_eq!(frames[0]["itemId"], expected_id);
+        assert_eq!(frames[0]["kind"], "bot_question");
+        assert_eq!(frames[0]["state"], "open");
+    }
+
+    // The same task id replays the row as it is, with no new broadcast.
+    clock.advance(1_000);
+    transport.clear_sent();
+    let replay = ask_tool(
+        &meta,
+        &transport,
+        &clock,
+        &ids,
+        &conv_id,
+        "task_1",
+        json!({"questions":[{"question":"A different question?","options":[{"label":"a"},{"label":"b"}]}]}),
+    )
+    .unwrap();
+    assert_eq!(replay["itemId"], expected_id);
+    assert_eq!(replay["state"], "open");
+    let unchanged = meta
+        .read(|r| catalog::get_attention_item(r, &expected_id))
+        .unwrap()
+        .unwrap();
+    assert_eq!(unchanged.title.as_deref(), Some("Which branch?"));
+    assert!(transport.sent.lock().unwrap().is_empty());
+
+    // Limits at the edge.
+    let bad = |args: Value| ask_tool(&meta, &transport, &clock, &ids, &conv_id, "task_bad", args).unwrap_err();
+    assert_eq!(bad(json!({"questions": []})).code, "bad_request");
+    assert_eq!(bad(json!({})).code, "bad_request");
+    assert_eq!(
+        bad(json!({"questions":[
+            {"question":"Q1","options":[{"label":"a"},{"label":"b"}]},
+            {"question":"Q2","options":[{"label":"a"},{"label":"b"}]},
+            {"question":"Q3","options":[{"label":"a"},{"label":"b"}]},
+            {"question":"Q4","options":[{"label":"a"},{"label":"b"}]}
+        ]})).code,
+        "bad_request"
+    );
+    assert_eq!(
+        bad(json!({"questions":[{"question":"Q","options":[{"label":"a"}]}]})).code,
+        "bad_request"
+    );
+    assert_eq!(
+        bad(json!({"questions":[{"question":"Q","options":[{"label":"a"},{"label":"a"}]}]})).code,
+        "bad_request"
+    );
+    assert_eq!(
+        bad(json!({"questions":[{"question":"","options":[{"label":"a"},{"label":"b"}]}]})).code,
+        "bad_request"
+    );
+    assert_eq!(
+        bad(json!({"questions":[{"question":"Q","options":[{"label":"a"},{"label":"b"},{"label":"c"},{"label":"d"},{"label":"e"}]}]})).code,
+        "bad_request"
+    );
+    assert_eq!(
+        bad(json!({"questions":[{"question":"x".repeat(1_001),"options":[{"label":"a"},{"label":"b"}]}]})).code,
+        "bad_request"
+    );
+    assert_eq!(
+        bad(json!({"questions":[{"question":"Q","options":[{"label":"x".repeat(81)},{"label":"b"}]}]})).code,
+        "bad_request"
+    );
+    assert_eq!(
+        bad(json!({"questions":[{"question":"Q","options":[{"label":"a","detail":"x".repeat(161)},{"label":"b"}]}]})).code,
+        "bad_request"
+    );
+    // A long first question is cut to 256 characters in the title.
+    let long_question = "q".repeat(1_000);
+    let ok = ask_tool(
+        &meta,
+        &transport,
+        &clock,
+        &ids,
+        &conv_id,
+        "task_long",
+        json!({"questions":[{"question":long_question,"options":[{"label":"a"},{"label":"b"}]}]}),
+    )
+    .unwrap();
+    let long_row = meta
+        .read(|r| catalog::get_attention_item(r, ok["itemId"].as_str().unwrap()))
+        .unwrap()
+        .unwrap();
+    assert_eq!(long_row.title.as_deref().unwrap().chars().count(), 256);
+}
+
+#[test]
+fn a_new_ask_cancels_the_open_one_of_this_chat() {
+    let meta = new_meta();
+    let clock = TestClock::new(160_000);
+    let ids = SeqIds::new();
+    let cfg = test_cfg();
+    let transport = RecordingTransport::default();
+    setup_magpie(&meta, &cfg, &clock);
+    transport.register(mk_browser_att("cb", WsKind::CloudBrowser, clock.now_ms()));
+    let bot_id = create_bot(
+        &meta,
+        &clock,
+        &ids,
+        &transport,
+        CreateBotRequest {
+            name: "Cancel Bot".into(),
+            slug: Some("cancelbot".into()),
+            description: None,
+            avatar: None,
+            soul_md: None,
+            preset: Some("proposer".into()),
+            default_model: None,
+            default_thinking: None,
+            budget_cap_usd_micros: None,
+            budget_cap_tokens: None,
+            budget_period: None,
+            block_unpriced_models: None,
+            enabled: Some(true),
+            project_ids: None,
+        },
+    )
+    .unwrap()["bot"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let conv_id = create_active_bot_conv(
+        &meta,
+        &cfg,
+        &clock,
+        &ids,
+        &bot_id,
+        CloudOwnerKind::BotPersistent,
+        CloudTrustClass::OwnerTrusted,
+        "Cancel Chat",
+    );
+    let other_conv = create_active_bot_conv(
+        &meta,
+        &cfg,
+        &clock,
+        &ids,
+        &bot_id,
+        CloudOwnerKind::BotPersistent,
+        CloudTrustClass::OwnerTrusted,
+        "Other Chat",
+    );
+
+    let first = ask_tool(&meta, &transport, &clock, &ids, &conv_id, "task_1", ask_questions()).unwrap();
+    let first_id = first["itemId"].as_str().unwrap().to_owned();
+    let other = ask_tool(&meta, &transport, &clock, &ids, &other_conv, "task_1", ask_questions()).unwrap();
+    let other_id = other["itemId"].as_str().unwrap().to_owned();
+    transport.clear_sent();
+    clock.advance(10);
+
+    let second = ask_tool(&meta, &transport, &clock, &ids, &conv_id, "task_2", ask_questions()).unwrap();
+    let second_id = second["itemId"].as_str().unwrap().to_owned();
+    assert_ne!(first_id, second_id);
+    let closed = meta
+        .read(|r| catalog::get_attention_item(r, &first_id))
+        .unwrap()
+        .unwrap();
+    assert_eq!(closed.state, "cancelled");
+    assert_eq!(closed.resolution.as_deref(), Some("replaced"));
+    assert_eq!(closed.resolved_at, Some(160_010));
+    let open = meta
+        .read(|r| catalog::get_attention_item(r, &second_id))
+        .unwrap()
+        .unwrap();
+    assert_eq!(open.state, "open");
+    // The other chat's question is untouched.
+    let untouched = meta
+        .read(|r| catalog::get_attention_item(r, &other_id))
+        .unwrap()
+        .unwrap();
+    assert_eq!(untouched.state, "open");
+    // Both the cancelled row and the new row are broadcast.
+    let frames = transport.sent_frames_for("cb");
+    assert_eq!(frames.len(), 2);
+    assert!(frames.iter().any(|f| f["itemId"] == first_id && f["state"] == "cancelled"));
+    assert!(frames.iter().any(|f| f["itemId"] == second_id && f["state"] == "open"));
+    // The cancelled row is a tombstone in attention_closed.
+    let tombstone = meta
+        .read(|r| catalog::list_attention_closed_since(r, 0, 20))
+        .unwrap()
+        .into_iter()
+        .find(|c| c.item_id == first_id)
+        .expect("cancelled tombstone");
+    assert_eq!(tombstone.closed_state, "cancelled");
+    // Replaying the old task id returns its cancelled state and changes nothing.
+    let replay = ask_tool(&meta, &transport, &clock, &ids, &conv_id, "task_1", ask_questions()).unwrap();
+    assert_eq!(replay["itemId"], first_id);
+    assert_eq!(replay["state"], "cancelled");
+}
+
+#[test]
+fn bot_ask_without_task_id_is_refused() {
+    let meta = new_meta();
+    let clock = TestClock::new(170_000);
+    let ids = SeqIds::new();
+    let cfg = test_cfg();
+    let transport = RecordingTransport::default();
+    setup_magpie(&meta, &cfg, &clock);
+    let bot_id = create_bot(
+        &meta,
+        &clock,
+        &ids,
+        &transport,
+        CreateBotRequest {
+            name: "No Task Bot".into(),
+            slug: Some("notaskbot".into()),
+            description: None,
+            avatar: None,
+            soul_md: None,
+            preset: Some("proposer".into()),
+            default_model: None,
+            default_thinking: None,
+            budget_cap_usd_micros: None,
+            budget_cap_tokens: None,
+            budget_period: None,
+            block_unpriced_models: None,
+            enabled: Some(true),
+            project_ids: None,
+        },
+    )
+    .unwrap()["bot"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let conv_id = create_active_bot_conv(
+        &meta,
+        &cfg,
+        &clock,
+        &ids,
+        &bot_id,
+        CloudOwnerKind::BotPersistent,
+        CloudTrustClass::OwnerTrusted,
+        "No Task Chat",
+    );
+    for task_id in ["", "   ", "0", " 0 "] {
+        let err = ask_tool(&meta, &transport, &clock, &ids, &conv_id, task_id, ask_questions()).unwrap_err();
+        assert_eq!((err.status, err.code.as_str()), (400, "missing_task_id"), "task id {task_id:?}");
+    }
+    let count: i64 = meta
+        .read(|r| r.query_scalar("SELECT COUNT(*) FROM attention_items", &[]))
+        .unwrap()
+        .unwrap_or(0);
+    assert_eq!(count, 0);
 }

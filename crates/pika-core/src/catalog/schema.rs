@@ -83,6 +83,11 @@ pub const SETTING_MIGRATION_CLOUD_CONV_CAPACITY_COLUMNS: &str =
 pub const SETTING_MIGRATION_CLOUD_CONV_CONTINUED_FROM: &str =
     "migration:cloud_conv_continued_from";
 
+/// Revision of the Bot tool list; a rise bumps `config_revision` of existing direct Bot chats once.
+pub const SETTING_BOT_TOOLS_REV: &str = "bot_tools_rev";
+/// Current Bot tool revision (`1` adds `bot_ask`).
+pub const BOT_TOOLS_REV: u64 = 1;
+
 /// Index and trigger of `streams.seal_due_ms`, the time from which maintenance seals the tail of a
 /// stream; `NULL` means at once. A build that does not know the column leaves it as it is when it
 /// appends, while every append of this one changes it, so an unchanged value is out of date and the
@@ -471,6 +476,19 @@ pub fn init_schema(tx: &mut dyn MetaTx) -> Result<()> {
         set_u64_setting(tx, SETTING_MIGRATION_CLOUD_CONV_CONTINUED_FROM, 1)?;
     }
     tx.execute_batch(CLOUD_CONVERSATIONS_V2_SCHEMA_SQL)?;
+
+    // Raise `config_revision` once for each `BOT_TOOLS_REV` on existing direct Bot chats so they
+    // refresh their tool list; schedule, room, webhook and document runs get theirs with each
+    // admission.
+    if get_u64_setting(tx, SETTING_BOT_TOOLS_REV)?.unwrap_or(0) < BOT_TOOLS_REV {
+        tx.execute_batch(
+            "UPDATE cloud_conversations SET config_revision = config_revision + 1 \
+             WHERE bot_id IS NOT NULL AND lifecycle_state = 'active' \
+               AND owner_kind = 'bot_persistent' \
+               AND (logical_key IS NULL OR logical_key LIKE 'direct:%')",
+        )?;
+        set_u64_setting(tx, SETTING_BOT_TOOLS_REV, BOT_TOOLS_REV)?;
+    }
 
     // Migration 4 (`migration:rooms_drop_project_key_unique`): drop legacy UNIQUE index on
     // `relay_rooms(project_key)` and recreate it as a non-unique index so N logical `#room`s

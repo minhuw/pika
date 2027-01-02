@@ -8318,7 +8318,7 @@ pub fn do_cloud_conv_tool<M: Meta>(
     let tool = req.tool.trim();
     const KNOWN_TOOLS: &[&str] = &[
         "room_read", "room_post", "relay_room", "relay_list", "relay_status", "relay_send",
-        "recall_search", "recall_read", "recall_herder", "memory_forget",
+        "recall_search", "recall_read", "recall_herder", "memory_forget", "bot_ask",
     ];
     if !KNOWN_TOOLS.contains(&tool) {
         return CloudDoRpcResult::err(
@@ -8866,6 +8866,13 @@ pub fn do_cloud_conv_tool<M: Meta>(
                 .map_err(|e| CloudDoRpcError::from_api(e.error))
             }
         }
+        "bot_ask" => crate::bots::ask_owner(meta, ws_transport, clock, &conv, &req.task_id, args)
+            .map_err(|err| CloudDoRpcError {
+                status: err.status,
+                code: err.code.to_owned(),
+                message: err.message,
+                details: err.details.map(Box::new),
+            }),
         _ => Err(CloudDoRpcError::new(400, "bad_request").with_message("unknown tool")),
     };
     match result {

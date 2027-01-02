@@ -8,6 +8,7 @@
 //! - Needs-you projection (`attention_items`)
 //! - Clean retirement of legacy `< 0.11.0` node-hosted Bot v1 sync endpoints
 
+mod ask;
 mod crud;
 mod items;
 #[cfg(test)]
@@ -26,6 +27,7 @@ use pika_core::util::format_iso_ms;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
+pub use ask::ask_owner;
 pub use crud::{
     BotProjectGrantRequest, CreateAutomationRequest, CreateBotRequest, MoveBotRequest,
     PatchAutomationRequest, PatchBotRequest, RecordBotUsageRequest, ResolveNeedRequest,
