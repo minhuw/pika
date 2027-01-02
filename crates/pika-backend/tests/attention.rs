@@ -13,7 +13,8 @@ use pika_backend::bots::{
     resolve_bot_need, resume_bot_with_transport, stop_bot,
 };
 use pika_backend::handlers::attention_routes::{
-    AttentionResolveRequest, ack_attention, list_attention, resolve_attention_item,
+    AttentionResolveRequest, ack_attention, get_attention_item, list_attention,
+    resolve_attention_item,
 };
 use pika_backend::handlers::{HandlerContext, HttpRequest, handle_http_request_with_ctx};
 use pika_backend::maintenance::{
@@ -617,8 +618,6 @@ async fn attention_ws_welcome_broadcasts_delta_sync_ack_and_resolves() {
     .unwrap();
     assert_eq!(lookup.kind, "bot_question");
     assert_eq!(lookup.conv_id.as_deref(), Some(conv_id.as_str()));
-    assert_eq!(lookup.bot_epoch, Some(1));
-    assert_eq!(lookup.conv_trust_class, Some(CloudTrustClass::OwnerTrusted));
 
     let res_q = resolve_attention_item(
         &meta,
@@ -628,13 +627,16 @@ async fn attention_ws_welcome_broadcasts_delta_sync_ack_and_resolves() {
         "q_1",
         &AttentionResolveRequest {
             action: "answer".into(),
-            answer: Some("us-east".into()),
+            answers: Some(vec!["us-east".into()]),
+            from: Some("chat".into()),
             ..Default::default()
         },
     )
     .unwrap();
     assert_eq!(res_q.item.state, "resolved");
-    assert_eq!(res_q.item.resolution.as_deref(), Some("us-east"));
+    assert_eq!(res_q.item.question.answers, Some(vec!["us-east".to_owned()]));
+    assert_eq!(res_q.item.question.answered_from.as_deref(), Some("chat"));
+    assert!(res_q.item.resolution.is_none());
     assert_eq!(res_q.attention_seq, 5);
 
     // 4. `GET /api/v1/attention?sinceSeq=2` delta sync returns exact items + closed tombstones.
@@ -2719,7 +2721,8 @@ fn list_names_the_bot() {
         &AttentionResolveRequest {
             action: "answer".into(),
             reason: None,
-            answer: Some("Work".into()),
+            answers: Some(vec!["Work".into()]),
+            from: Some("chat".into()),
             resolution: None,
         },
     )
@@ -2825,4 +2828,509 @@ async fn ack_is_not_taken_for_an_item_id() {
     assert_eq!(resp.status, 200);
     let body: Value = serde_json::from_slice(&resp.body).unwrap();
     assert_eq!(body["ackedSeq"], 3);
+}
+
+// ============================================================================
+// Bot Board commit 2: answer in one transaction
+// ============================================================================
+
+fn question_metadata(questions: &[(&str, &[&str])]) -> String {
+    let questions: Vec<Value> = questions
+        .iter()
+        .map(|(question, options)| {
+            json!({
+                "question": question,
+                "options": options.iter().map(|label| json!({ "label": label })).collect::<Vec<_>>(),
+            })
+        })
+        .collect();
+    json!({ "questions": questions }).to_string()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn bot_question_row(
+    item_id: &str,
+    bot_id: &str,
+    conv_id: &str,
+    metadata_json: Option<String>,
+    title: Option<&str>,
+    body: Option<&str>,
+    state: &str,
+    resolution: Option<&str>,
+    at: i64,
+) -> catalog::AttentionItemRow {
+    catalog::AttentionItemRow {
+        item_id: item_id.into(),
+        kind: "bot_question".into(),
+        conv_id: Some(conv_id.into()),
+        bot_id: Some(bot_id.into()),
+        state: state.into(),
+        tool_name: None,
+        frozen_policy_target_json: None,
+        target_summary: None,
+        expires_at: None,
+        proj_rev: 2,
+        created_at: at,
+        updated_at: at,
+        source: "conv".into(),
+        title: title.map(str::to_owned),
+        body: body.map(str::to_owned),
+        metadata_json,
+        resolution: resolution.map(str::to_owned),
+        resolved_at: (state != "open").then_some(at),
+        node_id: None,
+        doc_id: None,
+        priority: "normal".into(),
+        attention_seq: 0,
+    }
+}
+
+fn insert_question(meta: &RusqliteMeta, row: &catalog::AttentionItemRow) -> catalog::AttentionItemRow {
+    meta.tx(|tx| Ok(catalog::upsert_attention_item_monotone_tx(tx, row)?.item))
+        .unwrap()
+}
+
+fn create_test_bot(meta: &RusqliteMeta, clock: &TestClock, ids: &SeqIds, transport: &RecordingTransport) -> String {
+    create_bot(
+        meta,
+        clock,
+        ids,
+        transport,
+        CreateBotRequest {
+            name: "Answer Bot".into(),
+            slug: None,
+            description: None,
+            avatar: None,
+            soul_md: None,
+            preset: Some("proposer".into()),
+            default_model: None,
+            default_thinking: None,
+            budget_cap_usd_micros: None,
+            budget_cap_tokens: None,
+            budget_period: None,
+            block_unpriced_models: None,
+            project_ids: None,
+            enabled: Some(true),
+        },
+    )
+    .unwrap()["bot"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+fn answer_req(answers: &[&str], from: Option<&str>) -> AttentionResolveRequest {
+    AttentionResolveRequest {
+        action: "answer".into(),
+        reason: None,
+        answers: Some(answers.iter().map(|a| (*a).to_owned()).collect()),
+        from: from.map(str::to_owned),
+        resolution: None,
+    }
+}
+
+fn owner_wake_count(meta: &RusqliteMeta, question_id: &str) -> i64 {
+    meta.read(|r| {
+        r.query_scalar(
+            "SELECT COUNT(*) FROM cloud_agent_inbox WHERE node_id = '@owner' AND session_id = ?1",
+            pika_core::sql_params!(question_id),
+        )
+    })
+    .unwrap()
+    .unwrap_or(0)
+}
+
+#[test]
+fn first_answer_wins_and_the_second_gets_its_words_and_place() {
+    let meta = new_meta();
+    let clock = TestClock::new(100_000);
+    let ids = SeqIds::new();
+    let transport = RecordingTransport::default();
+    let bot_id = create_test_bot(&meta, &clock, &ids, &transport);
+    let meta_json = question_metadata(&[("Which branch?", &["main", "feature"]), ("When?", &["now", "later"])]);
+    let row = insert_question(
+        &meta,
+        &bot_question_row(
+            "ask_first",
+            &bot_id,
+            "cc_answer",
+            Some(meta_json),
+            Some("Which branch?"),
+            None,
+            "open",
+            None,
+            100_000,
+        ),
+    );
+
+    let first = resolve_attention_item(
+        &meta,
+        &clock,
+        &ids,
+        &transport,
+        "ask_first",
+        &answer_req(&["main", "later"], Some("bot_home")),
+    )
+    .unwrap();
+    assert_eq!(first.item.state, "resolved");
+    assert_eq!(first.item.question.questions.len(), 2);
+    assert_eq!(first.item.question.questions[0].question, "Which branch?");
+    assert_eq!(first.item.question.questions[0].options.len(), 2);
+    assert_eq!(first.item.question.answers, Some(vec!["main".to_owned(), "later".to_owned()]));
+    assert_eq!(first.item.question.answered_from.as_deref(), Some("bot_home"));
+    assert_eq!(first.item.question.delivery.as_deref(), Some("pending"));
+    assert!(first.item.resolution.is_none());
+    assert!(first.item.metadata.is_none());
+    assert!(!first.already_resolved);
+    assert_eq!(owner_wake_count(&meta, "ask_first"), 1);
+
+    let wake = meta
+        .read(|r| catalog::get_cloud_agent_inbox_row(r, "@owner", "ask_first", 0, 1))
+        .unwrap()
+        .unwrap();
+    assert_eq!(wake.wake_status, "pending");
+    assert_eq!(wake.occurrence_id.as_deref(), Some("attention_answer:ask_first"));
+    assert_eq!(wake.conversation_id.as_deref(), Some("cc_answer"));
+    assert_eq!(wake.bot_id.as_deref(), Some(bot_id.as_str()));
+
+    // A second answer from another device is refused with the winner's words and place.
+    let second = resolve_attention_item(
+        &meta,
+        &clock,
+        &ids,
+        &transport,
+        "ask_first",
+        &answer_req(&["feature", "now"], Some("needs_you")),
+    )
+    .unwrap_err();
+    assert_eq!((second.status, second.code.as_str()), (409, "already_answered"));
+    let details = second.details.expect("details.item");
+    assert_eq!(details["item"]["answers"], json!(["main", "later"]));
+    assert_eq!(details["item"]["answeredFrom"], "bot_home");
+    assert_eq!(details["item"]["delivery"], "pending");
+    assert_eq!(details["item"]["state"], "resolved");
+    assert!(details["item"].get("resolution").is_none());
+    assert!(details["item"].get("metadata").is_none());
+    assert_eq!(owner_wake_count(&meta, "ask_first"), 1);
+    let needs = list_bot_needs(&meta, &bot_id, None).unwrap();
+    let need = needs["needs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|need| need["itemId"] == "ask_first")
+        .expect("answered question in Bot needs");
+    assert_eq!(need["resolution"], "main, later");
+    assert_eq!(need["answers"], json!(["main", "later"]));
+    assert_eq!(need["answeredFrom"], "bot_home");
+
+    // The stored row is still the first answer.
+    let stored = meta.read(|r| catalog::get_attention_item(r, "ask_first")).unwrap().unwrap();
+    assert_eq!(stored.state, "resolved");
+    assert_eq!(row.item_id, "ask_first");
+}
+
+#[test]
+fn the_answer_message_quotes_questions_as_json() {
+    let row = pika_core::catalog::AttentionItemRow {
+        item_id: "ask_quoted".into(),
+        kind: "bot_question".into(),
+        conv_id: Some("cc_1".into()),
+        bot_id: Some("bot_1".into()),
+        state: "resolved".into(),
+        tool_name: None,
+        frozen_policy_target_json: None,
+        target_summary: None,
+        expires_at: None,
+        proj_rev: 2,
+        created_at: 1,
+        updated_at: 2,
+        source: "conv".into(),
+        title: None,
+        body: None,
+        metadata_json: Some(
+            json!({"questions": [{"question": "Which \"branch\"?\nNow", "options": [{"label": "main"}]}]})
+                .to_string(),
+        ),
+        resolution: Some(json!({"answers": ["main"], "from": "chat"}).to_string()),
+        resolved_at: Some(2),
+        node_id: None,
+        doc_id: None,
+        priority: "normal".into(),
+        attention_seq: 0,
+    };
+    assert_eq!(
+        pika_backend::questions::answer_message(&row),
+        "Answer to \"Which \\\"branch\\\"?\\nNow\":\nmain"
+    );
+}
+
+#[test]
+fn same_answer_again_makes_no_second_wake() {
+    let meta = new_meta();
+    let clock = TestClock::new(110_000);
+    let ids = SeqIds::new();
+    let transport = RecordingTransport::default();
+    let bot_id = create_test_bot(&meta, &clock, &ids, &transport);
+    let meta_json = question_metadata(&[("Which branch?", &["main", "feature"]), ("When?", &["now", "later"])]);
+    insert_question(
+        &meta,
+        &bot_question_row(
+            "ask_same",
+            &bot_id,
+            "cc_same",
+            Some(meta_json),
+            None,
+            None,
+            "open",
+            None,
+            110_000,
+        ),
+    );
+    let first = resolve_attention_item(
+        &meta,
+        &clock,
+        &ids,
+        &transport,
+        "ask_same",
+        &answer_req(&["main", "later"], Some("chat")),
+    )
+    .unwrap();
+    assert!(!first.already_resolved);
+    let seq = first.attention_seq;
+    assert_eq!(owner_wake_count(&meta, "ask_same"), 1);
+
+    // The same answers from another place: 200 alreadyResolved, first place kept, no second wake.
+    let again = resolve_attention_item(
+        &meta,
+        &clock,
+        &ids,
+        &transport,
+        "ask_same",
+        &answer_req(&["  main  ", "later"], Some("needs_you")),
+    )
+    .unwrap();
+    assert!(again.already_resolved);
+    assert_eq!(again.attention_seq, seq);
+    assert_eq!(again.item.question.answers, Some(vec!["main".to_owned(), "later".to_owned()]));
+    assert_eq!(again.item.question.answered_from.as_deref(), Some("chat"));
+    assert_eq!(owner_wake_count(&meta, "ask_same"), 1);
+}
+
+#[test]
+fn dismiss_after_an_answer_is_refused() {
+    let meta = new_meta();
+    let clock = TestClock::new(120_000);
+    let ids = SeqIds::new();
+    let transport = RecordingTransport::default();
+    let bot_id = create_test_bot(&meta, &clock, &ids, &transport);
+    let meta_json = question_metadata(&[("Which branch?", &["main", "feature"])]);
+    insert_question(
+        &meta,
+        &bot_question_row(
+            "ask_dismiss",
+            &bot_id,
+            "cc_dismiss",
+            Some(meta_json),
+            None,
+            None,
+            "open",
+            None,
+            120_000,
+        ),
+    );
+    resolve_attention_item(
+        &meta,
+        &clock,
+        &ids,
+        &transport,
+        "ask_dismiss",
+        &answer_req(&["main"], Some("item")),
+    )
+    .unwrap();
+
+    let dismissed = resolve_attention_item(
+        &meta,
+        &clock,
+        &ids,
+        &transport,
+        "ask_dismiss",
+        &AttentionResolveRequest {
+            action: "dismiss".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap_err();
+    assert_eq!((dismissed.status, dismissed.code.as_str()), (409, "already_resolved"));
+    let details = dismissed.details.expect("details.item");
+    assert_eq!(details["item"]["answers"], json!(["main"]));
+    assert_eq!(details["item"]["answeredFrom"], "item");
+    let stored = meta.read(|r| catalog::get_attention_item(r, "ask_dismiss")).unwrap().unwrap();
+    assert_eq!(stored.state, "resolved");
+    assert_eq!(owner_wake_count(&meta, "ask_dismiss"), 1);
+
+    // A question dismissed first refuses a late answer with the state in details.item.
+    let open_json = question_metadata(&[("Which branch?", &["main", "feature"])]);
+    insert_question(
+        &meta,
+        &bot_question_row(
+            "ask_late",
+            &bot_id,
+            "cc_dismiss",
+            Some(open_json),
+            None,
+            None,
+            "open",
+            None,
+            120_000,
+        ),
+    );
+    let dismissed = resolve_attention_item(
+        &meta,
+        &clock,
+        &ids,
+        &transport,
+        "ask_late",
+        &AttentionResolveRequest {
+            action: "dismiss".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(dismissed.item.state, "dismissed");
+    let late = resolve_attention_item(
+        &meta,
+        &clock,
+        &ids,
+        &transport,
+        "ask_late",
+        &answer_req(&["main"], Some("chat")),
+    )
+    .unwrap_err();
+    assert_eq!((late.status, late.code.as_str()), (409, "already_resolved"));
+    let details = late.details.expect("details.item");
+    assert_eq!(details["item"]["state"], "dismissed");
+    assert!(details["item"].get("answers").is_none());
+    assert_eq!(owner_wake_count(&meta, "ask_late"), 0);
+}
+
+#[test]
+fn answers_need_one_text_for_each_question() {
+    let meta = new_meta();
+    let clock = TestClock::new(130_000);
+    let ids = SeqIds::new();
+    let transport = RecordingTransport::default();
+    let bot_id = create_test_bot(&meta, &clock, &ids, &transport);
+    let meta_json = question_metadata(&[("Which branch?", &["main", "feature"]), ("When?", &["now", "later"])]);
+    insert_question(
+        &meta,
+        &bot_question_row(
+            "ask_limits",
+            &bot_id,
+            "cc_limits",
+            Some(meta_json),
+            None,
+            None,
+            "open",
+            None,
+            130_000,
+        ),
+    );
+    let resolve = |req: &AttentionResolveRequest| {
+        resolve_attention_item(&meta, &clock, &ids, &transport, "ask_limits", req)
+    };
+
+    assert_eq!(resolve(&AttentionResolveRequest { action: "answer".into(), ..Default::default() }).unwrap_err().code, "bad_request");
+    assert_eq!(resolve(&answer_req(&["main"], Some("chat"))).unwrap_err().code, "bad_request");
+    assert_eq!(
+        resolve(&answer_req(&["main", "later", "extra"], Some("chat"))).unwrap_err().code,
+        "bad_request"
+    );
+    assert_eq!(
+        resolve(&answer_req(&["main", "   "], Some("chat"))).unwrap_err().code,
+        "bad_request"
+    );
+    assert_eq!(resolve(&answer_req(&["main", "later"], None)).unwrap_err().code, "bad_request");
+    assert_eq!(
+        resolve(&answer_req(&["main", "later"], Some("elsewhere"))).unwrap_err().code,
+        "bad_request"
+    );
+    let too_large = resolve(&answer_req(
+        &[&"a".repeat(16_500), &"b".repeat(16_500)],
+        Some("chat"),
+    ))
+    .unwrap_err();
+    assert_eq!((too_large.status, too_large.code.as_str()), (400, "answer_too_large"));
+
+    // Nothing was saved and no wake was made.
+    let stored = meta.read(|r| catalog::get_attention_item(r, "ask_limits")).unwrap().unwrap();
+    assert_eq!(stored.state, "open");
+    assert_eq!(owner_wake_count(&meta, "ask_limits"), 0);
+}
+
+#[test]
+fn old_question_is_shown_as_one_without_options() {
+    let meta = new_meta();
+    let clock = TestClock::new(140_000);
+    let ids = SeqIds::new();
+    let transport = RecordingTransport::default();
+    let bot_id = create_test_bot(&meta, &clock, &ids, &transport);
+
+    // An old open row: one question from body, no options, metadata kept.
+    insert_question(
+        &meta,
+        &bot_question_row(
+            "ask_old_open",
+            &bot_id,
+            "cc_old",
+            Some(json!({ "kind": "question" }).to_string()),
+            Some("Old title"),
+            Some("Old body?"),
+            "open",
+            None,
+            140_000,
+        ),
+    );
+    // An old answered row: the resolution text is one answer with no place.
+    insert_question(
+        &meta,
+        &bot_question_row(
+            "ask_old_answered",
+            &bot_id,
+            "cc_old",
+            None,
+            Some("Old title only"),
+            None,
+            "resolved",
+            Some("yes"),
+            140_000,
+        ),
+    );
+
+    let detail = get_attention_item(&meta, "ask_old_open").unwrap();
+    assert_eq!(detail.item.question.questions.len(), 1);
+    assert_eq!(detail.item.question.questions[0].question, "Old body?");
+    assert!(detail.item.question.questions[0].options.is_empty());
+    assert!(detail.item.question.answers.is_none());
+    assert!(detail.item.metadata.is_some());
+
+    let detail = get_attention_item(&meta, "ask_old_answered").unwrap();
+    assert_eq!(detail.item.question.questions.len(), 1);
+    assert_eq!(detail.item.question.questions[0].question, "Old title only");
+    assert_eq!(detail.item.question.answers, Some(vec!["yes".to_owned()]));
+    assert!(detail.item.question.answered_from.is_none());
+    assert!(detail.item.question.delivery.is_none());
+    assert!(detail.item.resolution.is_none());
+
+    let list = list_attention(
+        &meta,
+        &AttentionListQuery {
+            limit: 50,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let old_open = list.items.iter().find(|i| i.item_id == "ask_old_open").unwrap();
+    assert_eq!(old_open.question.questions.len(), 1);
+    let old_answered = list.items.iter().find(|i| i.item_id == "ask_old_answered").unwrap();
+    assert_eq!(old_answered.question.answers, Some(vec!["yes".to_owned()]));
 }

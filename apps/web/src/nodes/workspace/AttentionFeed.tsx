@@ -320,7 +320,7 @@ function AttentionItemBody({
 				const trimmed = answer.trim();
 				if (!trimmed || !onResolve) return;
 				void runAction("answer", async () => {
-					await onResolve(item.itemId, { action: "answer", answer: trimmed });
+					await onResolve(item.itemId, { action: "answer", answers: [trimmed], from: "needs_you" });
 					setAnswer("");
 				});
 			};

@@ -647,7 +647,9 @@ describe("AttentionFeed UI across every AttentionItem kind", () => {
 		fireEvent.change(input, { target: { value: "Yes, ship after noon" } });
 		expect(submitBtn.disabled).toBe(false);
 		fireEvent.click(submitBtn);
-		await waitFor(() => expect(onResolve).toHaveBeenCalledWith("q_1", { action: "answer", answer: "Yes, ship after noon" }));
+		await waitFor(() =>
+			expect(onResolve).toHaveBeenCalledWith("q_1", { action: "answer", answers: ["Yes, ship after noon"], from: "needs_you" }),
+		);
 
 		fireEvent.click(container.querySelector<HTMLButtonElement>('[data-attention-action="dismiss"]')!);
 		await waitFor(() => expect(onResolve).toHaveBeenCalledWith("q_1", { action: "dismiss" }));

@@ -5,20 +5,24 @@ mod common;
 
 use common::{WorkerHarness, json_body};
 use pika_backend::memory::{SaveNoteRequest, handle_save_note};
+use pika_backend::bots::{CreateBotRequest, create_bot};
 use pika_backend::split_rpc::{
-    AttentionLookupRpcResp, CloudConvActivateRpcReq, CloudConvCreateRpcReq,
-    CloudConvCreateRpcResp, VerifiedNodeTurnResp, do_cloud_conv_activate, do_cloud_conv_create,
+    CloudConvActivateRpcReq, CloudConvCreateRpcReq, CloudConvCreateRpcResp,
+    VerifiedNodeTurnResp, do_cloud_conv_activate, do_cloud_conv_create,
 };
 use pika_backend::vault::{PutMagpieSettingsRequest, put_magpie_settings};
 use pika_core::catalog::{
     self, BotWebhookOutboxRow, CloudOwnerKind, CloudTrustClass, WaitKind, WaitRow, WaitState,
 };
-use pika_core::traits::Meta;
+use pika_core::traits::{Clock, Meta};
 use pika_edge::cloud_edge::{
-    EdgeCloudInternalRoute, attach_pinned_memory, build_attention_answer_admit_body,
-    docs_identity_headers_for_turn, match_edge_cloud_internal_route, turn_lacks_document_effect,
+    EdgeCloudInternalRoute, attach_pinned_memory, docs_identity_headers_for_turn,
+    match_edge_cloud_internal_route, turn_lacks_document_effect,
 };
-use pika_edge::durable_object::{prepare_wait_fired_admit_body, prepare_webhook_outbox_admit_body};
+use pika_edge::durable_object::{
+    CloudAgentWakePrep, prepare_owner_answer_admit_body, prepare_wait_fired_admit_body,
+    prepare_webhook_outbox_admit_body,
+};
 use serde_json::json;
 
 const TEST_VAULT_KEY: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
@@ -110,25 +114,109 @@ fn attach_pinned_memory_inserts_only_when_non_empty() {
 
 #[test]
 fn attention_answer_body_carries_lookup_pinned_memory() {
-    let mut lookup = AttentionLookupRpcResp {
-        item_id: "att_1".to_owned(),
-        kind: "bot_question".to_owned(),
-        state: "open".to_owned(),
-        conv_id: Some("cc_abc".to_owned()),
-        bot_id: Some("bot_1".to_owned()),
-        conv_lifecycle_state: None,
-        conv_trust_class: None,
-        conv_project_id: None,
-        trigger_kind: None,
-        bot_epoch: Some(1),
-        tool_effects: None,
-        allowed_memory_scopes: None,
-        pinned_memory: Some("PINNED_BOT_TITLE\nPINNED_BOT_BODY".to_owned()),
+    let h = setup();
+    let make_question_wake = |bot_id: &str, item_id: &str| {
+        let conv_id = create_and_activate(
+            &h,
+            CloudConvCreateRpcReq {
+                uid: "default".to_owned(),
+                project_id: None,
+                owner_kind: Some(CloudOwnerKind::BotPersistent),
+                bot_id: Some(bot_id.to_owned()),
+                trust_class: Some(CloudTrustClass::OwnerTrusted),
+                ..Default::default()
+            },
+        );
+        let question = catalog::AttentionItemRow {
+            item_id: item_id.to_owned(),
+            kind: "bot_question".to_owned(),
+            conv_id: Some(conv_id),
+            bot_id: Some(bot_id.to_owned()),
+            state: "resolved".to_owned(),
+            tool_name: None,
+            frozen_policy_target_json: None,
+            target_summary: None,
+            expires_at: None,
+            proj_rev: 2,
+            created_at: 1,
+            updated_at: 1,
+            source: "conv".to_owned(),
+            title: Some("Which branch?".to_owned()),
+            body: None,
+            metadata_json: Some(
+                json!({"questions":[{"question":"Which branch?","options":[{"label":"main"},{"label":"feature"}]}]})
+                    .to_string(),
+            ),
+            resolution: Some(json!({"answers": ["answer text"], "from": "chat"}).to_string()),
+            resolved_at: Some(1),
+            node_id: None,
+            doc_id: None,
+            priority: "normal".to_owned(),
+            attention_seq: 0,
+        };
+        let question = h
+            .meta
+            .tx(|tx| Ok(catalog::upsert_attention_item_monotone_tx(tx, &question)?.item))
+            .unwrap();
+        h.meta
+            .tx(|tx| {
+                let bot = catalog::get_bot_by_id(tx, bot_id)?.unwrap();
+                catalog::insert_owner_answer_wake_tx(tx, &question, &bot, h.clock.now_ms())
+            })
+            .unwrap()
     };
-    let body = build_attention_answer_admit_body(&lookup, "answer text");
-    assert_eq!(body["pinnedMemory"], "PINNED_BOT_TITLE\nPINNED_BOT_BODY");
-    lookup.pinned_memory = None;
-    let body = build_attention_answer_admit_body(&lookup, "answer text");
+    let make_bot = |name: &str| {
+        create_bot(
+            &h.meta,
+            &h.clock,
+            &h.id_gen,
+            &h.ws,
+            CreateBotRequest {
+                name: name.to_owned(),
+                slug: None,
+                description: None,
+                avatar: None,
+                soul_md: None,
+                preset: Some("proposer".to_owned()),
+                default_model: None,
+                default_thinking: None,
+                budget_cap_usd_micros: None,
+                budget_cap_tokens: None,
+                budget_period: None,
+                block_unpriced_models: None,
+                project_ids: None,
+                enabled: Some(true),
+            },
+        )
+        .unwrap()["bot"]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+
+    let bot_id = make_bot("Pinned Bot");
+    save_pinned(&h, &format!("bot:{bot_id}"), "PINNED_BOT_TITLE", "PINNED_BOT_BODY");
+    let wake = make_question_wake(&bot_id, "att_1");
+    let prep = h
+        .meta
+        .read(|r| prepare_owner_answer_admit_body(r, &wake))
+        .unwrap();
+    let CloudAgentWakePrep::Ready { body, .. } = prep else {
+        panic!("expected Ready, got {prep:?}");
+    };
+    let pinned = body["pinnedMemory"].as_str().expect("pinnedMemory");
+    assert!(pinned.contains("PINNED_BOT_TITLE"), "{pinned}");
+    assert!(pinned.contains("PINNED_BOT_BODY"), "{pinned}");
+
+    let plain_bot = make_bot("Plain Bot");
+    let plain_wake = make_question_wake(&plain_bot, "att_2");
+    let prep = h
+        .meta
+        .read(|r| prepare_owner_answer_admit_body(r, &plain_wake))
+        .unwrap();
+    let CloudAgentWakePrep::Ready { body, .. } = prep else {
+        panic!("expected Ready, got {prep:?}");
+    };
     assert!(body.get("pinnedMemory").is_none());
 }
 

@@ -6610,20 +6610,6 @@ pub struct AttentionLookupRpcResp {
     pub bot_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub conv_lifecycle_state: Option<CloudLifecycleState>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub conv_trust_class: Option<CloudTrustClass>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub conv_project_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub trigger_kind: Option<TriggerKind>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub bot_epoch: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tool_effects: Option<BTreeMap<String, PolicyEffect>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub allowed_memory_scopes: Option<Vec<String>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pinned_memory: Option<String>,
 }
 
 /// Fetches a single `AttentionItem` plus owning Conversation/Bot context (`POST /__internal/attention-lookup`)
@@ -6652,37 +6638,6 @@ pub fn do_attention_lookup<M: Meta>(
                 .bot_id
                 .clone()
                 .or_else(|| conv.as_ref().and_then(|c| c.bot_id.clone()));
-            let bot = match effective_bot_id.as_deref() {
-                Some(bid) => catalog::get_bot_by_id(&rt, bid)?,
-                None => None,
-            };
-            let conv_trust_class = conv.as_ref().map(|c| c.trust_class);
-            let trigger_kind = conv.as_ref().map(|c| {
-                let expected_trust = to_policy_trust_class(c.trust_class);
-                // Inherit frozen triggerKind from item metadata when valid for the conversation's
-                // trust class; otherwise fall back safely to `default_trigger_for_trust` (never
-                // escalating `untrusted_external` to `owner_chat`!).
-                item.metadata_json
-                    .as_deref()
-                    .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
-                    .and_then(|v| v.get("triggerKind").and_then(Value::as_str).map(str::to_owned))
-                    .and_then(|s| TriggerKind::parse(&s))
-                    .filter(|tk| tk.expected_trust_class() == expected_trust)
-                    .unwrap_or_else(|| default_trigger_for_trust(expected_trust))
-            });
-            let (tool_effects, allowed_memory_scopes, pinned_memory) =
-                match (conv.as_ref(), trigger_kind) {
-                    (Some(c), Some(tk)) => {
-                        let pinned = resolve_bot_pinned_memory_for_trigger(
-                            &rt, c, tk, None, None,
-                        )?;
-                        match resolve_bot_turn_policy_for_trigger(&rt, c, tk, None, None)? {
-                            Some((effects, scopes)) => (Some(effects), Some(scopes), pinned),
-                            None => (None, None, None),
-                        }
-                    }
-                    _ => (None, None, None),
-                };
             Ok(Ok(AttentionLookupRpcResp {
                 item_id: item.item_id,
                 kind: item.kind,
@@ -6690,13 +6645,6 @@ pub fn do_attention_lookup<M: Meta>(
                 conv_id: item.conv_id,
                 bot_id: effective_bot_id,
                 conv_lifecycle_state: conv.as_ref().map(|c| c.lifecycle_state),
-                conv_trust_class,
-                conv_project_id: conv.and_then(|c| c.project_id),
-                trigger_kind,
-                bot_epoch: bot.map(|b| b.bot_epoch),
-                tool_effects,
-                allowed_memory_scopes,
-                pinned_memory,
             }))
         },
     );

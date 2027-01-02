@@ -18,9 +18,10 @@ use pika_core::traits::{Clock, Meta, MetaReadExt};
 use pika_core::util::sha256_hex;
 use pika_edge::cloud_edge::InternalAdmitSendOutcome;
 use pika_edge::durable_object::{
-    CloudAgentWakePrep, prepare_cloud_agent_wake_admit_body, settle_cloud_agent_wake_after_admit_tx,
-    settle_owner_answer_after_admit_tx,
+    CloudAgentWakePrep, answer_resolve_alarm_times, prepare_cloud_agent_wake_admit_body,
+    settle_cloud_agent_wake_after_admit_tx, settle_owner_answer_after_admit_tx,
 };
+use pika_edge::ws_hub::{WsAttachment, WsKind};
 use serde_json::{Value, json};
 
 const QUESTIONS_JSON: &str = r#"{"questions":[{"question":"Which branch?","options":[{"label":"main","detail":"only main"},{"label":"feature"}]},{"question":"When?","options":[{"label":"now"},{"label":"later"}]}]}"#;
@@ -252,6 +253,61 @@ fn owner_answer_runs_as_owner_chat_and_untrusted_as_webhook() {
         body["content"],
         "Answer to \"Which branch?\":\nfeature\n\nAnswer to \"When?\":\nnow"
     );
+}
+
+fn accept_browser(h: &WorkerHarness) -> String {
+    let att = WsAttachment {
+        conn_id: "browser_wake".into(),
+        kind: WsKind::CloudBrowser,
+        accepted_at_ms: h.clock.now_ms(),
+        last_seen_ms: h.clock.now_ms(),
+        hello_done: true,
+        node_id: None,
+        token_hash: None,
+        owner_token_hash: None,
+        owner_token_id: None,
+        owner_session_hash: None,
+        capabilities: vec![],
+        pairing_gen: None,
+        tenant_id: None,
+    };
+    h.ws.accept(att, vec![WsKind::CloudBrowser.kind_tag().into()])
+}
+
+#[test]
+fn answer_alarm_times_and_settlement_broadcasts() {
+    let (h, bot_id) = setup();
+    make_conv(&h, "cc_broadcast_wake", &bot_id, CloudTrustClass::OwnerTrusted, None);
+    assert_eq!(
+        answer_resolve_alarm_times("answer", 1_000),
+        (Some(31_000), Some(1_000))
+    );
+    assert_eq!(answer_resolve_alarm_times("dismiss", 1_000), (None, None));
+    let question = insert_resolved_question(
+        &h,
+        "ask_broadcast",
+        &bot_id,
+        "cc_broadcast_wake",
+        QUESTIONS_JSON,
+        &["main", "later"],
+        "needs_you",
+    );
+    let wake_row = insert_wake(&h, &question, &bot_id);
+    accept_browser(&h);
+    assert!(
+        settle_owner_answer_after_admit_tx(
+            &h.meta,
+            Some(&h.ws),
+            &wake_row,
+            InternalAdmitSendOutcome::Delivered,
+            h.clock.now_ms(),
+        )
+        .unwrap()
+    );
+    let frames = h.ws.take_inbox_json("browser_wake");
+    assert!(frames.iter().any(|f| f["type"] == "attention_updated"
+        && f["itemId"] == "ask_broadcast"
+        && f["kind"] == "bot_question"));
 }
 
 #[test]

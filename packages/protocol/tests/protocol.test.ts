@@ -2967,7 +2967,7 @@ describe("unified AttentionItem projection & attention_updated frames", () => {
 		expect(isAttentionListResponse(roundTrip({ attentionSeq: 0, items: [] }))).toBe(true);
 		expect(isAttentionListResponse({ attentionSeq: -1, items: [] })).toBe(false);
 
-		const resolveReq: AttentionResolveRequest = { action: "answer", answer: "Use branch main" };
+		const resolveReq: AttentionResolveRequest = { action: "answer", answers: ["Use branch main"], from: "chat" };
 		expect(attentionResolveRequestSchema.check(roundTrip(resolveReq))).toBe(true);
 		expectPred(isAttentionResolveRequest, [
 			{ action: "approve" },
@@ -2978,6 +2978,8 @@ describe("unified AttentionItem projection & attention_updated frames", () => {
 		], [
 			{ action: "invalid" },
 			{},
+			{ action: "answer", answers: "not an array", from: "chat" },
+			{ action: "answer", answers: ["x"], from: "" },
 		]);
 	});
 });

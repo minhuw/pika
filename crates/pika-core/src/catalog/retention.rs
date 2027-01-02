@@ -85,7 +85,13 @@ fn prune_batch_tx(tx: &mut dyn MetaTx, now_ms: i64) -> Result<bool> {
             "DELETE FROM attention_items WHERE item_id IN ( \
                  SELECT item_id FROM attention_items \
                  WHERE state IN ('completed', 'denied', 'expired', 'cancelled', 'unknown', \
-                     'resolved', 'dismissed') AND updated_at <= ?1 LIMIT ?2)",
+                     'resolved', 'dismissed') AND updated_at <= ?1 \
+                   AND NOT (kind = 'bot_question' AND EXISTS ( \
+                       SELECT 1 FROM cloud_agent_inbox w \
+                       WHERE w.node_id = '@owner' AND w.session_id = attention_items.item_id \
+                         AND w.controller_gen = 0 AND w.event_seq = 1 AND w.wake_status = 'skipped' \
+                   )) \
+                 LIMIT ?2)",
             sql_params!(attention_cutoff, limit),
         )?,
         tx.execute(
@@ -365,6 +371,37 @@ mod tests {
         for table in ["bot_usage_sources", "cloud_agent_turn_bindings", "settings WHERE key = 'cloud_op_exq'"] {
             assert_eq!(count(&meta, &format!("SELECT COUNT(*) FROM {table}")), 1, "{table}");
         }
+    }
+
+    #[test]
+    fn a_question_whose_answer_wake_is_skipped_stays_past_retention() {
+        let meta = new_meta();
+        add_bot(&meta);
+        let old = NOW_MS - 31 * DAY_MS;
+        for (item_id, wake_status) in [("held", "skipped"), ("gone", "delivered")] {
+            exec(
+                &meta,
+                "INSERT INTO attention_items (item_id, kind, state, created_at, updated_at) \
+                 VALUES (?1, 'bot_question', 'resolved', ?2, ?2)",
+                sql_params!(item_id, old),
+            );
+            exec(
+                &meta,
+                "INSERT INTO cloud_agent_inbox (node_id, session_id, controller_gen, event_seq, \
+                     payload_json, wake_status, created_at, updated_at) \
+                 VALUES ('@owner', ?1, 0, 1, '{}', ?2, ?3, ?3)",
+                sql_params!(item_id, wake_status, old),
+            );
+        }
+        assert!(!run(&meta, NOW_MS));
+        assert_eq!(
+            count(&meta, "SELECT COUNT(*) FROM attention_items WHERE item_id = 'held'"),
+            1
+        );
+        assert_eq!(
+            count(&meta, "SELECT COUNT(*) FROM attention_items WHERE item_id = 'gone'"),
+            0
+        );
     }
 
     #[test]

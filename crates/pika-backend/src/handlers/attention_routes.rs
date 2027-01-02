@@ -10,7 +10,7 @@ use pika_core::catalog::{
 use pika_core::memory_search::{BOT_SCOPE_KIND, MemoryScope};
 use pika_core::traits::{Clock, IdGen, Meta, MetaRead, Objects, ZstdCodec};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::api_error::ApiError;
 use crate::auth::TurnHttpClient;
@@ -25,7 +25,6 @@ use super::DispatchEnv;
 use super::http::{HttpRequest, HttpResponse, parse_json_body_no_store};
 
 const MAX_ATTENTION_RESOLUTION_BYTES: usize = 16 * 1024;
-const MAX_ATTENTION_ANSWER_BYTES: usize = 64 * 1024;
 const MAX_ATTENTION_ITEM_ID_BYTES: usize = 256;
 
 /// The row as a client may see it. A search approval from an older `pika-conv` holds the query in its
@@ -88,6 +87,8 @@ pub struct AttentionItemView {
     pub updated_at: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resolved_at: Option<i64>,
+    #[serde(flatten)]
+    pub question: crate::questions::QuestionView,
 }
 
 impl From<&AttentionItemRow> for AttentionItemView {
@@ -124,6 +125,7 @@ impl From<&AttentionItemRow> for AttentionItemView {
             created_at: row.created_at,
             updated_at: row.updated_at,
             resolved_at: row.resolved_at,
+            question: crate::questions::QuestionView::default(),
         }
     }
 }
@@ -187,7 +189,9 @@ pub struct AttentionResolveRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub answer: Option<String>,
+    pub answers: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resolution: Option<String>,
 }
@@ -200,7 +204,9 @@ pub struct AttentionResolveRpcReq {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub answer: Option<String>,
+    pub answers: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resolution: Option<String>,
 }
@@ -412,6 +418,7 @@ pub fn list_attention<M: Meta>(
         for row in &rows {
             let mut view = AttentionItemView::from(row);
             view.bot_name = resolve_bot_name(r, &mut bot_names, row.bot_id.as_deref())?;
+            crate::questions::fill_question(r, row, &mut view)?;
             items.push(view);
         }
 
@@ -439,6 +446,7 @@ pub fn get_attention_item<M: Meta>(
             let mut view = AttentionItemView::from(&row);
             let mut bot_names = BTreeMap::new();
             view.bot_name = resolve_bot_name(r, &mut bot_names, row.bot_id.as_deref())?;
+            crate::questions::fill_question(r, &row, &mut view)?;
             Ok(Some(AttentionItemDetailResponse {
                 item: view,
                 call: None,
@@ -496,7 +504,6 @@ pub fn resolve_attention_item<M: Meta>(
         ));
     }
     let reason = clean_opt_text(req.reason.as_deref(), "reason", MAX_ATTENTION_RESOLUTION_BYTES)?;
-    let answer = clean_opt_text(req.answer.as_deref(), "answer", MAX_ATTENTION_ANSWER_BYTES)?;
     let resolution = clean_opt_text(
         req.resolution.as_deref(),
         "resolution",
@@ -504,155 +511,223 @@ pub fn resolve_attention_item<M: Meta>(
     )?;
     let now_ms = clock.now_ms();
 
-    let tx_res = meta.tx(|tx| -> anyhow::Result<(AttentionItemRow, Option<String>, bool)> {
-        let Some(existing) = catalog::get_attention_item(tx, item_id)? else {
-            return Err(tx_err(ApiError::not_found()));
-        };
-        if existing.kind == "host_approval" {
-            return Err(tx_err(
-                ApiError::new(409, "approval_owned_by_conversation_do").with_message(
-                    "approvals are owned exclusively by ConversationDO; resolve through Edge approval orchestration",
-                ),
-            ));
-        }
+    let tx_res = meta.tx(
+        |tx| -> anyhow::Result<(AttentionItemRow, AttentionItemView, Option<String>, bool)> {
+            let (item, note_id, already_resolved) =
+                (|| -> anyhow::Result<(AttentionItemRow, Option<String>, bool)> {
+            let Some(existing) = catalog::get_attention_item(tx, item_id)? else {
+                return Err(tx_err(ApiError::not_found()));
+            };
+            if existing.kind == "host_approval" {
+                return Err(tx_err(
+                    ApiError::new(409, "approval_owned_by_conversation_do").with_message(
+                        "approvals are owned exclusively by ConversationDO; resolve through Edge approval orchestration",
+                    ),
+                ));
+            }
 
-        if existing.kind == "bot_memory_proposal" {
-            match action {
-                "approve" | "resolve" => {
-                    if catalog::is_attention_state_terminal(&existing.state) {
-                        if existing.state == "resolved" {
-                            return Ok((existing, None, true));
+            if existing.kind == "bot_memory_proposal" {
+                match action {
+                    "approve" | "resolve" => {
+                        if catalog::is_attention_state_terminal(&existing.state) {
+                            if existing.state == "resolved" {
+                                return Ok((existing, None, true));
+                            }
+                            return Err(tx_err(
+                                ApiError::new(409, "already_resolved")
+                                    .with_message("attention item is already closed"),
+                            ));
                         }
-                        return Err(tx_err(
-                            ApiError::new(409, "already_resolved")
-                                .with_message("attention item is already closed"),
-                        ));
-                    }
-                    let Some(ref bot_id) = existing.bot_id.as_deref().filter(|s| !s.is_empty())
-                    else {
-                        return Err(tx_err(ApiError::bad_request(
-                            "bot_memory_proposal is missing botId",
-                        )));
-                    };
-                    let meta_val = existing
-                        .metadata_json
-                        .as_deref()
-                        .and_then(|s| serde_json::from_str::<Value>(s).ok());
-                    let validated = validate_bot_memory_proposal_fields(
-                        meta_val.as_ref(),
-                        existing.title.as_deref(),
-                        existing.body.as_deref(),
-                        existing.target_summary.as_deref(),
-                        false,
-                    )
-                    .map_err(tx_err)?;
-
-                    let bot_label = catalog::get_bot_by_id(tx, bot_id)?
-                        .map(|b| b.name)
-                        .filter(|s| !s.trim().is_empty())
-                        .unwrap_or_else(|| (*bot_id).to_owned());
-                    let scope = MemoryScope {
-                        key: format!("bot:{bot_id}"),
-                        kind: BOT_SCOPE_KIND.to_owned(),
-                        label: bot_label,
-                    };
-                    let session_id = existing
-                        .conv_id
-                        .as_deref()
-                        .map(|cid| format!("cloud_{cid}"))
-                        .unwrap_or_else(|| format!("attention_{item_id}"));
-                    let note = create_cloud_archival_note_in_scope_tx(
-                        tx,
-                        id_gen,
-                        now_ms,
-                        &session_id,
-                        &scope,
-                        validated.category.as_deref(),
-                        &validated.title,
-                        validated.hook.as_deref(),
-                        &validated.body,
-                    )
-                    .map_err(|e| tx_err(e.error))?;
-
-                    let res_text = resolution
-                        .clone()
-                        .unwrap_or_else(|| format!("approved:note:{}", note.id));
-                    match catalog::resolve_local_attention_item_tx(
-                        tx,
-                        item_id,
-                        "resolved",
-                        Some(&res_text),
-                        now_ms,
-                    )? {
-                        Ok(updated) => return Ok((updated, Some(note.id), false)),
-                        Err(LocalAttentionResolveError::AlreadyTerminal { item }) => {
-                            return Ok((*item, None, true));
-                        }
-                        Err(LocalAttentionResolveError::NotFound) => {
-                            return Err(tx_err(ApiError::not_found()));
-                        }
-                        Err(LocalAttentionResolveError::ApprovalOwnedByConversationDo) => {
-                            return Err(tx_err(ApiError::new(
-                                409,
-                                "approval_owned_by_conversation_do",
+                        let Some(ref bot_id) = existing.bot_id.as_deref().filter(|s| !s.is_empty())
+                        else {
+                            return Err(tx_err(ApiError::bad_request(
+                                "bot_memory_proposal is missing botId",
                             )));
-                        }
-                        Err(LocalAttentionResolveError::InvalidState(msg)) => {
-                            return Err(tx_err(ApiError::bad_request(msg)));
+                        };
+                        let meta_val = existing
+                            .metadata_json
+                            .as_deref()
+                            .and_then(|s| serde_json::from_str::<Value>(s).ok());
+                        let validated = validate_bot_memory_proposal_fields(
+                            meta_val.as_ref(),
+                            existing.title.as_deref(),
+                            existing.body.as_deref(),
+                            existing.target_summary.as_deref(),
+                            false,
+                        )
+                        .map_err(tx_err)?;
+
+                        let bot_label = catalog::get_bot_by_id(tx, bot_id)?
+                            .map(|b| b.name)
+                            .filter(|s| !s.trim().is_empty())
+                            .unwrap_or_else(|| (*bot_id).to_owned());
+                        let scope = MemoryScope {
+                            key: format!("bot:{bot_id}"),
+                            kind: BOT_SCOPE_KIND.to_owned(),
+                            label: bot_label,
+                        };
+                        let session_id = existing
+                            .conv_id
+                            .as_deref()
+                            .map(|cid| format!("cloud_{cid}"))
+                            .unwrap_or_else(|| format!("attention_{item_id}"));
+                        let note = create_cloud_archival_note_in_scope_tx(
+                            tx,
+                            id_gen,
+                            now_ms,
+                            &session_id,
+                            &scope,
+                            validated.category.as_deref(),
+                            &validated.title,
+                            validated.hook.as_deref(),
+                            &validated.body,
+                        )
+                        .map_err(|e| tx_err(e.error))?;
+
+                        let res_text = resolution
+                            .clone()
+                            .unwrap_or_else(|| format!("approved:note:{}", note.id));
+                        match catalog::resolve_local_attention_item_tx(
+                            tx,
+                            item_id,
+                            "resolved",
+                            Some(&res_text),
+                            now_ms,
+                        )? {
+                            Ok(updated) => return Ok((updated, Some(note.id), false)),
+                            Err(LocalAttentionResolveError::AlreadyTerminal { item }) => {
+                                return Ok((*item, None, true));
+                            }
+                            Err(LocalAttentionResolveError::NotFound) => {
+                                return Err(tx_err(ApiError::not_found()));
+                            }
+                            Err(LocalAttentionResolveError::ApprovalOwnedByConversationDo) => {
+                                return Err(tx_err(ApiError::new(
+                                    409,
+                                    "approval_owned_by_conversation_do",
+                                )));
+                            }
+                            Err(LocalAttentionResolveError::InvalidState(msg)) => {
+                                return Err(tx_err(ApiError::bad_request(msg)));
+                            }
                         }
                     }
-                }
-                "deny" | "dismiss" => {
-                    let res_text = reason.clone().or_else(|| resolution.clone());
-                    return finish_local_resolve(tx, item_id, "dismissed", res_text.as_deref(), now_ms);
-                }
-                _ => {
-                    return Err(tx_err(ApiError::bad_request(
-                        "bot_memory_proposal only supports approve, deny, resolve, or dismiss",
-                    )));
-                }
-            }
-        }
-
-        if existing.kind == "bot_question" {
-            match action {
-                "answer" => {
-                    let ans = answer.clone().or_else(|| resolution.clone()).ok_or_else(|| {
-                        tx_err(ApiError::bad_request("answer is required for bot_question"))
-                    })?;
-                    return finish_local_resolve(tx, item_id, "resolved", Some(&ans), now_ms);
-                }
-                "resolve" => {
-                    let res_text = answer.clone().or_else(|| resolution.clone());
-                    return finish_local_resolve(tx, item_id, "resolved", res_text.as_deref(), now_ms);
-                }
-                "dismiss" | "deny" => {
-                    let res_text = reason.clone().or_else(|| resolution.clone());
-                    return finish_local_resolve(tx, item_id, "dismissed", res_text.as_deref(), now_ms);
-                }
-                _ => {
-                    return Err(tx_err(ApiError::bad_request(
-                        "bot_question only supports answer, resolve, dismiss, or deny",
-                    )));
+                    "deny" | "dismiss" => {
+                        let res_text = reason.clone().or_else(|| resolution.clone());
+                        return finish_local_resolve(tx, item_id, "dismissed", res_text.as_deref(), now_ms);
+                    }
+                    _ => {
+                        return Err(tx_err(ApiError::bad_request(
+                            "bot_memory_proposal only supports approve, deny, resolve, or dismiss",
+                        )));
+                    }
                 }
             }
-        }
 
-        let (target_state, res_text) = match action {
-            "resolve" | "approve" | "answer" => (
-                "resolved",
-                resolution
-                    .clone()
-                    .or_else(|| answer.clone())
-                    .or_else(|| reason.clone()),
-            ),
-            "dismiss" | "deny" => ("dismissed", reason.clone().or_else(|| resolution.clone())),
-            _ => unreachable!(),
-        };
-        finish_local_resolve(tx, item_id, target_state, res_text.as_deref(), now_ms)
-    });
+            if existing.kind == "bot_question" {
+                match action {
+                    "answer" => {
+                        let answered = match crate::questions::clean_answer(
+                            &existing,
+                            req.answers.as_deref(),
+                            req.from.as_deref(),
+                        ) {
+                            Ok(answered) => answered,
+                            Err(api) => return Err(tx_err(api)),
+                        };
+                        if catalog::is_attention_state_terminal(&existing.state) {
+                            if existing.state == "resolved"
+                                && crate::questions::answered_of(&existing)
+                                    .map(|winner| winner.answers)
+                                    .as_deref()
+                                    == Some(answered.answers.as_slice())
+                            {
+                                return Ok((existing, None, true));
+                            }
+                            let mut view = AttentionItemView::from(&existing);
+                            crate::questions::fill_question(tx, &existing, &mut view)?;
+                            let (status, code) = if existing.state == "resolved" {
+                                (409, "already_answered")
+                            } else {
+                                (409, "already_resolved")
+                            };
+                            return Err(tx_err(
+                                ApiError::new(status, code)
+                                    .with_message("attention item is already closed")
+                                    .with_details(json!({ "item": view })),
+                            ));
+                        }
+                        let res_json = serde_json::to_string(&answered)?;
+                        let updated = match catalog::resolve_local_attention_item_tx(
+                            tx,
+                            item_id,
+                            "resolved",
+                            Some(&res_json),
+                            now_ms,
+                        )? {
+                            Ok(updated) => updated,
+                            Err(LocalAttentionResolveError::NotFound) => {
+                                return Err(tx_err(ApiError::not_found()));
+                            }
+                            Err(LocalAttentionResolveError::ApprovalOwnedByConversationDo) => {
+                                return Err(tx_err(ApiError::new(
+                                    409,
+                                    "approval_owned_by_conversation_do",
+                                )));
+                            }
+                            Err(LocalAttentionResolveError::InvalidState(msg)) => {
+                                return Err(tx_err(ApiError::bad_request(msg)));
+                            }
+                            Err(other) => {
+                                return Err(tx_err(ApiError::new(500, "internal_error")
+                                    .with_message(format!("attention item closed inside transaction: {other:?}"))));
+                            }
+                        };
+                        if updated.conv_id.as_deref().is_some_and(|c| !c.is_empty())
+                            && let Some(bot_id) = updated
+                                .bot_id
+                                .as_deref()
+                                .filter(|b| !b.is_empty())
+                            && let Some(bot) = catalog::get_bot_by_id(tx, bot_id)?
+                        {
+                            catalog::insert_owner_answer_wake_tx(tx, &updated, &bot, now_ms)?;
+                        }
+                        return Ok((updated, None, false));
+                    }
+                    "resolve" => {
+                        return finish_local_resolve(tx, item_id, "resolved", None, now_ms);
+                    }
+                    "dismiss" | "deny" => {
+                        let res_text = reason.clone().or_else(|| resolution.clone());
+                        return finish_local_resolve(tx, item_id, "dismissed", res_text.as_deref(), now_ms);
+                    }
+                    _ => {
+                        return Err(tx_err(ApiError::bad_request(
+                            "bot_question only supports answer, resolve, dismiss, or deny",
+                        )));
+                    }
+                }
+            }
 
-    let (item, note_id, already_resolved) = match tx_res {
+            let (target_state, res_text) = match action {
+                "resolve" | "approve" | "answer" => (
+                    "resolved",
+                    resolution
+                        .clone()
+                        .or_else(|| reason.clone()),
+                ),
+                "dismiss" | "deny" => ("dismissed", reason.clone().or_else(|| resolution.clone())),
+                _ => unreachable!(),
+            };
+            finish_local_resolve(tx, item_id, target_state, res_text.as_deref(), now_ms)
+                })()?;
+            let mut view = AttentionItemView::from(&item);
+            crate::questions::fill_question(tx, &item, &mut view)?;
+            Ok((item, view, note_id, already_resolved))
+        },
+    );
+
+    let (item, view, note_id, already_resolved) = match tx_res {
         Ok(triple) => triple,
         Err(e) => {
             return match e.downcast::<ResolveTxErr>() {
@@ -671,7 +746,7 @@ pub fn resolve_attention_item<M: Meta>(
     Ok(AttentionResolveResponse {
         ok: true,
         attention_seq: item.attention_seq,
-        item: AttentionItemView::from(&item),
+        item: view,
         note_id,
         already_resolved,
     })
@@ -690,9 +765,12 @@ fn finish_local_resolve(
             if item.state == next_state {
                 Ok((*item, None, true))
             } else {
+                let mut view = AttentionItemView::from(item.as_ref());
+                crate::questions::fill_question(tx, item.as_ref(), &mut view)?;
                 Err(tx_err(
                     ApiError::new(409, "already_resolved")
-                        .with_message("attention item is already closed with a different state"),
+                        .with_message("attention item is already closed with a different state")
+                        .with_details(json!({ "item": view })),
                 ))
             }
         }

@@ -251,14 +251,22 @@ pub fn prepare_owner_answer_admit_body(
     })
 }
 
-fn owner_answer_delivery(wake_status: &str) -> &'static str {
-    match wake_status {
-        "delivered" => "delivered",
-        "skipped" => "held",
-        "dead_letter" => "failed",
-        _ => "pending",
+/// Alarm times around the `/__internal/attention-resolve` transaction: an `answer` pre-arms
+/// before the transaction and re-arms at `now` after it; every other action arms nothing.
+pub fn answer_resolve_alarm_times(action: &str, now_ms: i64) -> (Option<i64>, Option<i64>) {
+    if action.trim() == "answer" {
+        (
+            Some(now_ms.saturating_add(ANSWER_RESOLVE_PRE_TX_ALARM_LEAD_MS)),
+            Some(now_ms),
+        )
+    } else {
+        (None, None)
     }
 }
+
+/// Pre-transaction alarm lead for `/__internal/attention-resolve` answers (same as the DO's
+/// pre-transaction watchdog).
+pub const ANSWER_RESOLVE_PRE_TX_ALARM_LEAD_MS: i64 = 30_000;
 
 /// Settles an owner-answer wake after a `ConversationDO POST /__internal/admit` attempt:
 /// `Delivered` -> `"delivered"`; `TransientRetry` before one hour after the answer -> `"pending"`;
@@ -337,7 +345,8 @@ pub fn settle_owner_answer_after_admit_tx<M: pika_core::traits::Meta>(
     })?;
     if let Some(tr) = ws_transport {
         if settled
-            && owner_answer_delivery(&row.wake_status) != owner_answer_delivery(next_status)
+            && pika_backend::questions::delivery_of_wake_status(&row.wake_status)
+                != pika_backend::questions::delivery_of_wake_status(next_status)
             && let Some(question) = question.as_ref()
         {
             pika_backend::ws_hub::broadcast_attention_item(tr, question);
@@ -2012,7 +2021,7 @@ mod wasm_do {
 
     use super::{
         CONTROL_PLANE_ALARM_RETRY_MS, CloudAgentWakePrep, SETTING_WORKER_UID,
-        compute_alarm_next_ms, compute_next_automation_run_at, do_cloud_agent_nodes,
+        answer_resolve_alarm_times, compute_alarm_next_ms, compute_next_automation_run_at, do_cloud_agent_nodes,
         do_doc_batch_admit_resolve, do_doc_batch_recipient_resolve,
         find_persistent_schedule_conversation,
         format_cloud_agent_res_for_rpc, format_owner_assign_response,
@@ -3214,10 +3223,16 @@ mod wasm_do {
                     let parsed: AttentionResolveRpcReq = parse_rpc!(&body);
                     let ws_transport = WasmWsTransport { state: &self.state };
                     let id_gen = WasmIdGen::default();
+                    let (pre_alarm, post_alarm) =
+                        answer_resolve_alarm_times(&parsed.action, clock.now_ms());
+                    if let Some(at) = pre_alarm {
+                        self.schedule_alarm_at(at).await?;
+                    }
                     let resolve_req = AttentionResolveRequest {
                         action: parsed.action,
                         reason: parsed.reason,
-                        answer: parsed.answer,
+                        answers: parsed.answers,
+                        from: parsed.from,
                         resolution: parsed.resolution,
                     };
                     let resp = match resolve_attention_item(
@@ -3228,7 +3243,12 @@ mod wasm_do {
                         &parsed.item_id,
                         &resolve_req,
                     ) {
-                        Ok(v) => CloudDoRpcResult::ok(v),
+                        Ok(v) => {
+                            if let Some(at) = post_alarm {
+                                self.schedule_alarm_at(at).await?;
+                            }
+                            CloudDoRpcResult::ok(v)
+                        }
                         Err(api) => CloudDoRpcResult::err(CloudDoRpcError::from_api(api)),
                     };
                     json_response(200, &resp)

@@ -20,7 +20,7 @@ use pika_backend::phone::{ApprovalCall, phone_refusal};
 use pika_backend::route_table::{MatchedRoute, RouteMatch, match_route};
 use pika_backend::routing::normalize_path;
 use pika_backend::split_rpc::{
-    AttentionLookupRpcResp, CloudConvApprovalProjectionRpcReq, CloudConvApprovalSnapshotRpcReq,
+    CloudConvApprovalProjectionRpcReq, CloudConvApprovalSnapshotRpcReq,
     CloudConvApprovalSnapshotRpcResp, CloudConvLatchRpcReq, CloudLatchSource,
     ConvStatusContextWindow, parse_conv_do_upstream_error, parse_conv_status_context_window,
 };
@@ -673,75 +673,6 @@ pub fn docs_identity_headers_for_turn(
     out
 }
 
-/// Builds the `ConversationDO POST /__internal/admit` payload when the owner answers a
-/// `bot_question` via `POST /api/v1/attention/:id/resolve` (`action: "answer"`):
-/// `producer: "pika_attention"`, `occurrenceId: "attention_answer:<itemId>"`, `kind: "user_chat"`,
-/// inheriting the conversation's `triggerKind`, `trustClass`, `botEpoch`, and resolved policy.
-pub fn build_attention_answer_admit_body(
-    lookup: &AttentionLookupRpcResp,
-    answer: &str,
-) -> Value {
-    let conv_id = lookup.conv_id.as_deref().unwrap_or("");
-    let occurrence_id = format!("attention_answer:{}", lookup.item_id);
-    let occ_hash = sha256_hex(occurrence_id.as_bytes());
-    let admission_id = format!("adm_att_{}", &occ_hash[..16]);
-    let trust_class = lookup
-        .conv_trust_class
-        .unwrap_or(CloudTrustClass::OwnerTrusted);
-    let trigger_kind = lookup.trigger_kind.unwrap_or(match trust_class {
-        CloudTrustClass::OwnerTrusted => TriggerKind::OwnerChat,
-        CloudTrustClass::UntrustedExternal => TriggerKind::ExternalWebhook,
-    });
-    let mut body = json!({
-        "producer": "pika_attention",
-        "occurrenceId": occurrence_id,
-        "recipient": conv_id,
-        "admissionId": admission_id,
-        "kind": "user_chat",
-        "triggerKind": trigger_kind.as_str(),
-        "trustClass": trust_class.as_str(),
-        "content": answer,
-        "whenBusy": "followUp",
-    });
-    if let Some(ref pid) = lookup.conv_project_id {
-        body["projectId"] = Value::String(pid.clone());
-    }
-    if let Some(epoch) = lookup.bot_epoch.filter(|&e| e >= 1) {
-        body["botEpoch"] = Value::from(epoch);
-    }
-    if let Some(ref effects) = lookup.tool_effects {
-        body["toolEffects"] = json!(effects);
-    }
-    if let Some(ref scopes) = lookup.allowed_memory_scopes {
-        body["allowedMemoryScopes"] = json!(scopes);
-    }
-    let pinned = lookup.pinned_memory.clone();
-    attach_pinned_memory(&mut body, pinned);
-    body
-}
-
-/// Validates the upstream `ConversationDO POST /__internal/admit` response for an attention answer.
-pub fn parse_attention_answer_admit_response(
-    status: u16,
-    bytes: &[u8],
-) -> Result<(), ApiError> {
-    if !(200..300).contains(&status) {
-        return Err(parse_conv_do_upstream_error(
-            status,
-            bytes,
-            "attention_answer_admit_failed",
-        ));
-    }
-    if let Ok(parsed) = serde_json::from_slice::<Value>(bytes)
-        && parsed.get("discardedStaleEpoch").and_then(Value::as_bool) == Some(true)
-    {
-        return Err(ApiError::new(409, "stale_bot_epoch")
-            .with_message("answer admission discarded due to stale bot epoch")
-            .with_no_store());
-    }
-    Ok(())
-}
-
 /// Parses and validates the body of `POST /api/v1/attention/:id/resolve`.
 pub fn parse_attention_resolve_request(body: &[u8]) -> Result<AttentionResolveRequest, ApiError> {
     let req: AttentionResolveRequest = serde_json::from_slice(body)
@@ -755,6 +686,33 @@ pub fn parse_attention_resolve_request(body: &[u8]) -> Result<AttentionResolveRe
         ));
     }
     Ok(req)
+}
+
+/// Parses the resolve body and resolves the `from` place for this token scope: a phone token
+/// always writes `phone`, another token may not.
+pub fn parse_edge_attention_resolve(
+    body: &[u8],
+    scope: TokenScope,
+) -> Result<(AttentionResolveRequest, Option<String>), ApiError> {
+    let req = parse_attention_resolve_request(body)?;
+    let from = answer_place(scope, req.from.as_deref())?;
+    Ok((req, from))
+}
+
+/// The `from` place of an answer: a phone token always writes `phone`; another token may not.
+pub fn answer_place(scope: TokenScope, from: Option<&str>) -> Result<Option<String>, ApiError> {
+    match scope {
+        TokenScope::Phone => Ok(Some("phone".to_owned())),
+        TokenScope::Full => {
+            let place = from.map(str::trim).filter(|s| !s.is_empty());
+            if place == Some("phone") {
+                return Err(ApiError::bad_request(
+                    "from \"phone\" is only written for a phone token",
+                ));
+            }
+            Ok(place.map(str::to_owned))
+        }
+    }
 }
 
 /// Parses and validates a `DocumentDO` `POST /__internal/doc-batch-admit` JSON body.
@@ -1582,12 +1540,13 @@ pub(crate) mod wasm {
     use super::{
         CloudAgentNodesRpcReq, CloudConvEdgeAction, DOCS_TO_EDGE_SCOPE_PREFIX,
         DocBatchAdmitResolveResp, EdgeCloudInternalRoute, InternalAdmitSendOutcome,
-        MAX_DOC_BATCH_ADMIT_BODY_BYTES, build_approval_approve_command,
+        MAX_DOC_BATCH_ADMIT_BODY_BYTES, answer_place, build_approval_approve_command,
+        parse_edge_attention_resolve,
         fetch_conv_patch_context_window,
-        build_approval_deny_command, build_attention_answer_admit_body,
+        build_approval_deny_command,
         check_cloud_conv_lifecycle_for_action, classify_internal_admit_response,
         format_latch_error_body, merge_bot_config_into_init_body, parse_approval_snapshot_rpc_req,
-        parse_attention_answer_admit_response, parse_attention_resolve_request,
+        parse_attention_resolve_request,
         parse_cloud_conv_latch_body, parse_doc_batch_admit_request,
         host_approval_forward_command, parse_doc_batch_conv_admit_response,
         parse_docs_attention_projection_body, phone_resolve_refusal, verify_docs_to_edge_hmac,
@@ -3333,13 +3292,9 @@ pub(crate) mod wasm {
 
     /// Owner `POST /api/v1/attention/:id/resolve` orchestrated by `EdgeWorker` (`RFC-016` Phase C):
     /// 1. Looks up the item & owning Conversation/Bot context via `PikaDO /__internal/attention-lookup`.
-    /// 2. `host_approval` + `"approve"` -> two-await snapshot (`/__internal/cloud-conv-approval-snapshot`)
-    ///    -> `ConversationDO POST /commands { type: "approval_approve", ... }`.
-    /// 3. `host_approval` + `"deny"` -> `ConversationDO POST /commands { type: "approval_deny", ... }`.
-    /// 4. `bot_question` + `"answer"` (when `convId` present & non-terminal) -> admit owner answer via
-    ///    `ConversationDO POST /__internal/admit` (`producer: "pika_attention"`,
-    ///    `occurrenceId: "attention_answer:<itemId>"`, `kind: "user_chat"`), then mark `resolved` in `PikaDO`.
-    /// 5. All other kinds/actions -> forward directly to `PikaDO /__internal/attention-resolve`.
+    /// 2. `host_approval` + `"approve"`/`"deny"` -> two-await snapshot or deny command to `ConversationDO`.
+    /// 3. All other kinds/actions (including `bot_question` `answer`/`dismiss`, whose answer and wake
+    ///    are saved in one `PikaDO` transaction) -> forward directly to `PikaDO /__internal/attention-resolve`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn handle_edge_owner_attention_resolve(
         mut req: Request,
@@ -3356,8 +3311,8 @@ pub(crate) mod wasm {
             Err(413) => return api_err_resp(ApiError::payload_too_large(), req_id),
             Err(_) => return api_err_resp(ApiError::bad_request("invalid body"), req_id),
         };
-        let resolve_req = match parse_attention_resolve_request(&body_bytes) {
-            Ok(r) => r,
+        let (resolve_req, from) = match parse_edge_attention_resolve(&body_bytes, scope) {
+            Ok(parsed) => parsed,
             Err(api) => return api_err_resp(api, req_id),
         };
         let action = resolve_req.action.trim();
@@ -3530,66 +3485,6 @@ pub(crate) mod wasm {
             return streamed_response(st, json_headers(), bytes);
         }
 
-        if lookup.kind == "bot_question"
-            && action == "answer"
-            && let Some(ref conv_id) = lookup.conv_id
-            && !pika_core::catalog::is_attention_state_terminal(&lookup.state)
-        {
-            let Some(answer_text) = resolve_req
-                .answer
-                .as_deref()
-                .or(resolve_req.resolution.as_deref())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            else {
-                return api_err_resp(
-                    ApiError::bad_request("answer is required for bot_question"),
-                    req_id,
-                );
-            };
-            if !cfg.cloud_conv_bound {
-                return api_err_resp(ApiError::new(404, "cloud_conv_disabled"), req_id);
-            }
-            if cfg.cloud_emergency_drain {
-                return api_err_resp(
-                    ApiError::new(503, "cloud_conv_paused")
-                        .with_message("cloud conversation execution is temporarily paused"),
-                    req_id,
-                );
-            }
-            if !validate_cloud_uid(uid) {
-                return api_err_resp(ApiError::new(400, "unsupported_cloud_uid"), req_id);
-            }
-            if let Some(ls) = lookup.conv_lifecycle_state
-                && let Err(api) =
-                    check_cloud_conv_lifecycle_for_action(ls, CloudConvEdgeAction::PostMessage)
-            {
-                return api_err_resp(api, req_id);
-            }
-            let admit_body = build_attention_answer_admit_body(&lookup, answer_text);
-            let (admit_status, admit_bytes) = match call_pika_conv_json(
-                env,
-                cfg,
-                uid,
-                conv_id,
-                "POST",
-                "/__internal/admit",
-                "",
-                req_id,
-                Some(&admit_body),
-                Some(Duration::from_secs(20)),
-                32 * 1024,
-            )
-            .await
-            {
-                Ok(v) => v,
-                Err(api) => return api_err_resp(api, req_id),
-            };
-            if let Err(api) = parse_attention_answer_admit_response(admit_status, &admit_bytes) {
-                return api_err_resp(api, req_id);
-            }
-        }
-
         let rpc_resp: AttentionResolveResponse = match call_do_cloud_rpc(
             stub,
             uid,
@@ -3599,10 +3494,11 @@ pub(crate) mod wasm {
                 item_id: lookup.item_id,
                 action: resolve_req.action,
                 reason: resolve_req.reason,
-                answer: resolve_req.answer,
+                answers: resolve_req.answers,
+                from,
                 resolution: resolve_req.resolution,
             },
-            64 * 1024,
+            256 * 1024,
         )
         .await
         {

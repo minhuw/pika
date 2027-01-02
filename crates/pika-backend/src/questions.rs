@@ -1,13 +1,27 @@
 //! `bot_question` records: their questions, answers, the message words the Bot gets, and the
 //! notice written when an answer cannot be delivered.
 
-use pika_core::catalog::{AttentionItemRow, upsert_attention_item_monotone_tx};
-use pika_core::traits::MetaTx;
+use pika_core::catalog::{self, AttentionItemRow, upsert_attention_item_monotone_tx};
+use pika_core::traits::{MetaRead, MetaTx};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::api_error::ApiError;
+use crate::handlers::attention_routes::AttentionItemView;
+
 pub const ANSWER_FAILED_PREFIX: &str = "answer_failed:";
 pub const ANSWER_NOT_DELIVERED_TITLE: &str = "Answer not delivered";
+/// Places an owner answer can come from (`BOTS.md` §5/§6).
+pub const ANSWER_PLACES: &[&str] = &[
+    "chat",
+    "needs_you",
+    "bot_home",
+    "item",
+    "agent",
+    "phone",
+];
+/// The `answers` array as JSON text may not exceed this many bytes.
+pub const MAX_ANSWERS_JSON_BYTES: usize = 32_768;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QuestionOption {
@@ -30,16 +44,21 @@ pub struct Answered {
     pub from: Option<String>,
 }
 
+fn metadata_questions(row: &AttentionItemRow) -> Option<Vec<Question>> {
+    let meta = row.metadata_json.as_deref()?;
+    let value = serde_json::from_str::<Value>(meta).ok()?;
+    let list = value.get("questions").and_then(Value::as_array)?;
+    if list.is_empty() {
+        return None;
+    }
+    let questions = serde_json::from_value::<Vec<Question>>(Value::Array(list.clone())).ok()?;
+    (!questions.is_empty()).then_some(questions)
+}
+
 /// The questions of a question row: its `metadata.questions` when present, else one entry with
 /// `body` (or `title`) and no options for an old row.
 pub fn questions_of(row: &AttentionItemRow) -> Vec<Question> {
-    if let Some(meta) = row.metadata_json.as_deref()
-        && let Ok(value) = serde_json::from_str::<Value>(meta)
-        && let Some(list) = value.get("questions").and_then(Value::as_array)
-        && !list.is_empty()
-        && let Ok(questions) = serde_json::from_value::<Vec<Question>>(Value::Array(list.clone()))
-        && !questions.is_empty()
-    {
+    if let Some(questions) = metadata_questions(row) {
         return questions;
     }
     let text = row
@@ -63,7 +82,7 @@ pub fn questions_of(row: &AttentionItemRow) -> Vec<Question> {
 /// The answers of a resolved row: the `{ answers, from? }` object when the resolution is that
 /// object, else one answer with the resolution text and no place.
 pub fn answered_of(row: &AttentionItemRow) -> Option<Answered> {
-    if row.state != "resolved" {
+    if row.kind != "bot_question" || row.state != "resolved" {
         return None;
     }
     let text = row
@@ -88,9 +107,110 @@ pub fn answer_message(row: &AttentionItemRow) -> String {
     let mut pairs = Vec::with_capacity(questions.len());
     for (idx, question) in questions.iter().enumerate() {
         let answer = answers.get(idx).map(String::as_str).unwrap_or("");
-        pairs.push(format!("Answer to \"{}\":\n{}", question.question, answer));
+        let quoted = serde_json::Value::String(question.question.clone()).to_string();
+        pairs.push(format!("Answer to {quoted}:\n{answer}"));
     }
     pairs.join("\n\n")
+}
+
+/// Validates and trims an `answer` request: one non-empty text for each question, `answers` as
+/// JSON text at most 32,768 bytes, and a known `from` place.
+pub fn clean_answer(
+    row: &AttentionItemRow,
+    answers: Option<&[String]>,
+    from: Option<&str>,
+) -> Result<Answered, ApiError> {
+    let questions = questions_of(row);
+    let Some(raw_answers) = answers else {
+        return Err(ApiError::bad_request("answers are required for an answer"));
+    };
+    if raw_answers.len() != questions.len() {
+        return Err(ApiError::bad_request(format!(
+            "an answer needs one text for each of the {} questions",
+            questions.len()
+        )));
+    }
+    let json_bytes = serde_json::to_vec(raw_answers)
+        .map_err(|e| ApiError::new(500, "internal_error").with_message(e.to_string()))?;
+    if json_bytes.len() > MAX_ANSWERS_JSON_BYTES {
+        return Err(ApiError::new(400, "answer_too_large"));
+    }
+    let mut cleaned = Vec::with_capacity(raw_answers.len());
+    for raw in raw_answers {
+        let text = raw.trim();
+        if text.is_empty() {
+            return Err(ApiError::bad_request("an answer must not be empty"));
+        }
+        cleaned.push(text.to_owned());
+    }
+    let place = from
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| ApiError::bad_request("from is required with answer"))?;
+    if !ANSWER_PLACES.contains(&place) {
+        return Err(ApiError::bad_request(format!(
+            "unknown answer place {place:?}"
+        )));
+    }
+    Ok(Answered {
+        answers: cleaned,
+        from: Some(place.to_owned()),
+    })
+}
+
+/// The question fields of an `AttentionItemView` for a `bot_question`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QuestionView {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub questions: Vec<Question>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answers: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answered_from: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery: Option<String>,
+}
+
+pub fn delivery_of_wake_status(status: &str) -> &'static str {
+    match status {
+        "delivered" => "delivered",
+        "skipped" => "held",
+        "dead_letter" => "failed",
+        _ => "pending",
+    }
+}
+
+/// Fills the question fields of `view` from `row`, reading the owner-answer wake for `delivery`.
+pub fn fill_question(
+    r: &dyn MetaRead,
+    row: &AttentionItemRow,
+    view: &mut AttentionItemView,
+) -> anyhow::Result<()> {
+    if row.kind != "bot_question" {
+        return Ok(());
+    }
+    let from_metadata = metadata_questions(row).is_some();
+    view.question.questions = questions_of(row);
+    if let Some(answered) = answered_of(row) {
+        view.question.answers = Some(answered.answers);
+        view.question.answered_from = answered.from;
+        view.resolution = None;
+        if let Some(wake) = catalog::get_cloud_agent_inbox_row(
+            r,
+            catalog::OWNER_ANSWER_NODE,
+            &row.item_id,
+            0,
+            1,
+        )? {
+            view.question.delivery =
+                Some(delivery_of_wake_status(&wake.wake_status).to_owned());
+        }
+    }
+    if from_metadata {
+        view.metadata = None;
+    }
+    Ok(())
 }
 
 /// Writes the `bot_failure` notice (`answer_failed:<questionId>`) of an undelivered answer:

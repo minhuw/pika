@@ -779,11 +779,23 @@ pub struct BotAttentionView {
     pub updated_at: i64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub resolved_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub questions: Vec<crate::questions::Question>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answers: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answered_from: Option<String>,
 }
 
 impl From<&AttentionItemRow> for BotAttentionView {
     fn from(row: &AttentionItemRow) -> Self {
         let row = crate::handlers::attention_routes::without_search_query(row);
+        let answered = crate::questions::answered_of(&row);
+        let questions = if row.kind == "bot_question" {
+            crate::questions::questions_of(&row)
+        } else {
+            Vec::new()
+        };
         Self {
             id: row.item_id.clone(),
             item_id: row.item_id.clone(),
@@ -807,11 +819,21 @@ impl From<&AttentionItemRow> for BotAttentionView {
                 .map(raw_json_or_obj),
             target_summary: row.target_summary.clone(),
             metadata: row.metadata_json.as_deref().map(raw_json_or_obj),
-            resolution: row.resolution.clone(),
+            resolution: if row.kind == "bot_question" {
+                answered
+                    .as_ref()
+                    .map(|a| a.answers.join(", "))
+                    .or_else(|| row.resolution.clone())
+            } else {
+                row.resolution.clone()
+            },
             expires_at: row.expires_at,
             created_at: row.created_at,
             updated_at: row.updated_at,
             resolved_at: row.resolved_at,
+            questions,
+            answers: answered.as_ref().map(|a| a.answers.clone()),
+            answered_from: answered.and_then(|a| a.from),
         }
     }
 }

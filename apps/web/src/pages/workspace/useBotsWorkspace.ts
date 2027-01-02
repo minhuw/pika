@@ -140,7 +140,7 @@ function resolveRequest(action: AttentionResolveAction, text: string | undefined
 	const words = text?.trim();
 	if (!words) return { action };
 	if (action === "deny") return { action, reason: words };
-	if (action === "answer") return { action, answer: words, resolution: words };
+	if (action === "answer") return { action, answers: [words], from: "bot_home" };
 	return { action, resolution: words };
 }
 
@@ -761,6 +761,9 @@ export function useBotsWorkspace({
 				state,
 				status: state === "dismissed" || state === "denied" ? ("dismissed" as const) : ("resolved" as const),
 				resolution: item?.resolution ?? request.resolution ?? request.reason ?? known?.resolution ?? null,
+				...(item?.questions ? { questions: item.questions } : {}),
+				...(item?.answers ? { answers: item.answers } : {}),
+				...(item?.answeredFrom ? { answeredFrom: item.answeredFrom } : {}),
 				resolvedAt: item?.resolvedAt ?? Date.now(),
 			};
 			patchDetail(botId, (prev) => ({

@@ -1096,7 +1096,7 @@ describe("Cloud Bot v2 — Bot Home & Live Cloud Bot Direct Chat on Conversation
 			{ url: "/api/v1/attention/att_appr_1/resolve", body: { action: "approve" } },
 			{
 				url: "/api/v1/attention/att_q_1/resolve",
-				body: { action: "answer", answer: "Yes, tag v0.11.0-rc1", resolution: "Yes, tag v0.11.0-rc1" },
+				body: { action: "answer", answers: ["Yes, tag v0.11.0-rc1"], from: "bot_home" },
 			},
 			{ url: "/api/v1/attention/att_mem_1/resolve", body: { action: "approve" } },
 		]);

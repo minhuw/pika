@@ -36,16 +36,16 @@ use pika_core::policy::PolicyEffect;
 use pika_core::traits::{Clock, Meta};
 use pika_core::util::sha256_hex;
 use pika_edge::cloud_edge::{
-    DOCS_TO_EDGE_SCOPE_PREFIX, EdgeCloudInternalRoute, InternalAdmitSendOutcome,
-    build_approval_approve_command, build_approval_deny_command, build_attention_answer_admit_body,
-    host_approval_forward_command, match_edge_cloud_internal_route,
-    parse_attention_answer_admit_response,
-    parse_attention_resolve_request, parse_docs_attention_projection_body,
-    phone_resolve_refusal, verify_docs_to_edge_hmac,
+    DOCS_TO_EDGE_SCOPE_PREFIX, EdgeCloudInternalRoute, InternalAdmitSendOutcome, answer_place,
+    build_approval_approve_command, build_approval_deny_command, host_approval_forward_command,
+    match_edge_cloud_internal_route, parse_attention_resolve_request,
+    parse_docs_attention_projection_body, parse_edge_attention_resolve, phone_resolve_refusal,
+    verify_docs_to_edge_hmac,
 };
 use pika_edge::durable_object::{
-    settle_room_delivery_after_admit_tx_with_ws, settle_schedule_after_admit_tx_with_ws,
-    settle_webhook_outbox_after_admit_tx_with_ws,
+    CloudAgentWakePrep, prepare_cloud_agent_wake_admit_body,
+    settle_owner_answer_after_admit_tx, settle_room_delivery_after_admit_tx_with_ws,
+    settle_schedule_after_admit_tx_with_ws, settle_webhook_outbox_after_admit_tx_with_ws,
 };
 use serde_json::{Value, json};
 
@@ -573,17 +573,10 @@ async fn edge_resolve_orchestration_for_host_approval_and_bot_question() {
     assert_eq!(deny_cmd["approvalId"], "appr_edge_1");
     assert_eq!(deny_cmd["reason"], "too risky");
 
-    // 2. `bot_question` on `owner_trusted` AND `untrusted_external`:
-    //    Verify `build_attention_answer_admit_body` inherits `trustClass`, `triggerKind`, `botEpoch`
-    //    and NEVER escalates `untrusted_external` to `owner_chat`!
-    for (item_id, conv_id, expected_trust, expected_trigger) in [
-        ("q_trusted", &trusted_conv, "owner_trusted", "owner_chat"),
-        (
-            "q_untrusted",
-            &untrusted_conv,
-            "untrusted_external",
-            "external_webhook",
-        ),
+    // 2. `bot_question` rows resolve in one transaction and insert an `@owner` wake.
+    for (item_id, conv_id) in [
+        ("q_trusted", &trusted_conv),
+        ("q_untrusted", &untrusted_conv),
     ] {
         do_cloud_conv_approval_projection(
             &h.meta,
@@ -602,7 +595,6 @@ async fn edge_resolve_orchestration_for_host_approval_and_bot_question() {
         )
         .into_result()
         .unwrap();
-
         let lookup = do_attention_lookup(
             &h.meta,
             &AttentionLookupRpcReq {
@@ -611,38 +603,33 @@ async fn edge_resolve_orchestration_for_host_approval_and_bot_question() {
         )
         .into_result()
         .unwrap();
-        let admit = build_attention_answer_admit_body(&lookup, "Proceed with staging");
-        assert_eq!(admit["producer"], "pika_attention");
-        assert_eq!(admit["occurrenceId"], format!("attention_answer:{item_id}"));
-        assert_eq!(admit["kind"], "user_chat");
-        assert_eq!(admit["trustClass"], expected_trust);
-        assert_eq!(admit["triggerKind"], expected_trigger);
-        assert_eq!(admit["botEpoch"], 1);
-        assert_eq!(admit["content"], "Proceed with staging");
-        assert!(admit.get("toolEffects").is_some());
+        assert_eq!(lookup.kind, "bot_question");
+        assert_eq!(lookup.conv_id.as_deref(), Some(conv_id.as_str()));
     }
 
-    assert!(parse_attention_answer_admit_response(200, br#"{"admitted":true}"#).is_ok());
-    assert_eq!(
-        parse_attention_answer_admit_response(200, br#"{"discardedStaleEpoch":true}"#)
-            .unwrap_err()
-            .status,
-        409
-    );
-    assert_eq!(
-        parse_attention_answer_admit_response(503, br#"{"error":"busy"}"#)
-            .unwrap_err()
-            .status,
-        503
-    );
-
-    // Resolve request parser rejects unknown action.
+    // Resolve request parser rejects unknown action and carries answers and from.
     assert!(parse_attention_resolve_request(br#"{"action":"explode"}"#).is_err());
-    let req = parse_attention_resolve_request(br#"{"action":"answer","answer":"yes"}"#).unwrap();
+    let req = parse_attention_resolve_request(
+        br#"{"action":"answer","answers":["Proceed with staging"],"from":"chat"}"#,
+    )
+    .unwrap();
     let resolved = resolve_attention_item(&h.meta, &h.clock, &h.id_gen, &h.ws, "q_trusted", &req)
         .unwrap();
     assert_eq!(resolved.item.state, "resolved");
-    assert_eq!(resolved.item.resolution.as_deref(), Some("yes"));
+    assert_eq!(
+        resolved.item.question.answers,
+        Some(vec!["Proceed with staging".to_owned()])
+    );
+    assert_eq!(resolved.item.question.answered_from.as_deref(), Some("chat"));
+    assert!(resolved.item.resolution.is_none());
+    let wake = h
+        .meta
+        .read(|r| catalog::get_cloud_agent_inbox_row(r, "@owner", "q_trusted", 0, 1))
+        .unwrap()
+        .unwrap();
+    assert_eq!(wake.wake_status, "pending");
+    assert_eq!(wake.conversation_id.as_deref(), Some(trusted_conv.as_str()));
+    assert_eq!(wake.bot_id.as_deref(), Some(bot_id.as_str()));
 }
 
 #[tokio::test]
@@ -990,4 +977,211 @@ async fn conversation_delete_closes_open_attention_items_in_edge_harness() {
     let closed = delta_val["closed"].as_array().unwrap();
     assert_eq!(closed.len(), 3);
     assert!(closed.iter().all(|c| c["closedState"] == "cancelled"));
+}
+
+
+fn bot_question_with_options(
+    h: &WorkerHarness,
+    item_id: &str,
+    bot_id: &str,
+    conv_id: &str,
+) -> catalog::AttentionItemRow {
+    let row = catalog::AttentionItemRow {
+        item_id: item_id.into(),
+        kind: "bot_question".into(),
+        conv_id: Some(conv_id.into()),
+        bot_id: Some(bot_id.into()),
+        state: "open".into(),
+        tool_name: None,
+        frozen_policy_target_json: None,
+        target_summary: None,
+        expires_at: None,
+        proj_rev: 1,
+        created_at: h.clock.now_ms(),
+        updated_at: h.clock.now_ms(),
+        source: "conv".into(),
+        title: Some("Which branch?".into()),
+        body: None,
+        metadata_json: Some(
+            json!({
+                "questions": [
+                    { "question": "Which branch?", "options": [{ "label": "main" }, { "label": "feature" }] },
+                    { "question": "When?", "options": [{ "label": "now" }, { "label": "later" }] }
+                ]
+            })
+            .to_string(),
+        ),
+        resolution: None,
+        resolved_at: None,
+        node_id: None,
+        doc_id: None,
+        priority: "normal".into(),
+        attention_seq: 0,
+    };
+    h.meta
+        .tx(|tx| Ok(catalog::upsert_attention_item_monotone_tx(tx, &row)?.item))
+        .unwrap()
+}
+
+#[tokio::test]
+async fn answer_wakes_the_chat_through_the_alarm_queue() {
+    let mut h = setup_edge_harness();
+    let bot_resp = h
+        .post_json(
+            "/api/v1/bots",
+            vec![],
+            json!({ "name": "Wake Queue Bot", "slug": "wakequeuebot", "preset": "operator" }),
+        )
+        .await;
+    assert_eq!(bot_resp.status, 201, "{}", body_str(&bot_resp));
+    let bot_id = body_json(&bot_resp)["bot"]["id"].as_str().unwrap().to_owned();
+    let conv_id = create_active_bot_conv(
+        &h,
+        &bot_id,
+        CloudOwnerKind::BotPersistent,
+        CloudTrustClass::OwnerTrusted,
+        "Wake Queue Conv",
+    );
+    bot_question_with_options(&h, "q_alarm", &bot_id, &conv_id);
+
+    let resp = h
+        .post_json(
+            "/api/v1/attention/q_alarm/resolve",
+            vec![],
+            json!({
+                "action": "answer",
+                "answers": ["main", "later"],
+                "from": "needs_you",
+            }),
+        )
+        .await;
+    assert_eq!(resp.status, 200, "{}", body_str(&resp));
+    let body = body_json(&resp);
+    assert_eq!(body["item"]["state"], "resolved");
+    assert_eq!(body["item"]["answers"], json!(["main", "later"]));
+    assert_eq!(body["item"]["answeredFrom"], "needs_you");
+    assert_eq!(body["item"]["delivery"], "pending");
+    assert!(body["item"].get("resolution").is_none());
+    assert!(body["item"].get("metadata").is_none());
+
+    // The wake is in the shared queue and due now.
+    let wake = h
+        .meta
+        .read(|r| catalog::get_cloud_agent_inbox_row(r, "@owner", "q_alarm", 0, 1))
+        .unwrap()
+        .unwrap();
+    assert_eq!(wake.wake_status, "pending");
+    assert_eq!(wake.occurrence_id.as_deref(), Some("attention_answer:q_alarm"));
+    let pending = h
+        .meta
+        .read(|r| catalog::list_pending_cloud_agent_wakes(r, h.clock.now_ms(), 10))
+        .unwrap();
+    assert_eq!(pending.len(), 1);
+
+    let prep = h
+        .meta
+        .read(|r| prepare_cloud_agent_wake_admit_body(r, &pending[0]))
+        .unwrap();
+    let CloudAgentWakePrep::Ready {
+        conv_id: target_conv,
+        body: admit,
+    } = prep
+    else {
+        panic!("expected Ready, got {prep:?}");
+    };
+    assert_eq!(target_conv, conv_id);
+    assert_eq!(admit["producer"], "pika_attention");
+    assert_eq!(admit["kind"], "user_chat");
+    assert_eq!(admit["triggerKind"], "owner_chat");
+    assert_eq!(admit["trustClass"], "owner_trusted");
+    assert_eq!(admit["botEpoch"], 1);
+    assert_eq!(
+        admit["content"],
+        "Answer to \"Which branch?\":\nmain\n\nAnswer to \"When?\":\nlater"
+    );
+    assert!(admit["toolEffects"].is_object());
+
+    assert!(
+        h.meta
+            .tx(|tx| catalog::mark_cloud_agent_wake_in_flight_tx(
+                tx,
+                "@owner",
+                "q_alarm",
+                0,
+                1,
+                h.clock.now_ms(),
+            ))
+            .unwrap()
+    );
+    assert!(
+        settle_owner_answer_after_admit_tx(
+            &h.meta,
+            Some(&h.ws),
+            &wake,
+            InternalAdmitSendOutcome::Delivered,
+            h.clock.now_ms(),
+        )
+        .unwrap()
+    );
+    let detail = h.get("/api/v1/attention/q_alarm").await;
+    assert_eq!(detail.status, 200);
+    let detail = body_json(&detail);
+    assert_eq!(detail["item"]["delivery"], "delivered");
+    assert_eq!(detail["item"]["answers"], json!(["main", "later"]));
+}
+
+#[tokio::test]
+async fn a_phone_token_is_recorded_as_phone() {
+    assert_eq!(
+        answer_place(TokenScope::Phone, None).unwrap().as_deref(),
+        Some("phone")
+    );
+    assert_eq!(
+        answer_place(TokenScope::Phone, Some("chat")).unwrap().as_deref(),
+        Some("phone")
+    );
+    assert_eq!(
+        answer_place(TokenScope::Full, Some("needs_you")).unwrap().as_deref(),
+        Some("needs_you")
+    );
+    let err = answer_place(TokenScope::Full, Some("phone")).unwrap_err();
+    assert_eq!((err.status, err.code.as_str()), (400, "bad_request"));
+
+    let mut h = setup_edge_harness();
+    let bot_resp = h
+        .post_json(
+            "/api/v1/bots",
+            vec![],
+            json!({ "name": "Phone Place Bot", "slug": "phoneplacebot", "preset": "proposer" }),
+        )
+        .await;
+    let bot_id = body_json(&bot_resp)["bot"]["id"].as_str().unwrap().to_owned();
+    let conv_id = create_active_bot_conv(
+        &h,
+        &bot_id,
+        CloudOwnerKind::BotPersistent,
+        CloudTrustClass::OwnerTrusted,
+        "Phone Place Conv",
+    );
+    bot_question_with_options(&h, "q_phone_place", &bot_id, &conv_id);
+    let body = serde_json::to_vec(&json!({ "action": "answer", "answers": ["main", "later"] })).unwrap();
+    let (_, from) = parse_edge_attention_resolve(&body, TokenScope::Phone).unwrap();
+    assert_eq!(from.as_deref(), Some("phone"));
+    let bad = serde_json::to_vec(&json!({ "action": "answer", "answers": ["main"], "from": "phone" })).unwrap();
+    let err = parse_edge_attention_resolve(&bad, TokenScope::Full).unwrap_err();
+    assert_eq!((err.status, err.code.as_str()), (400, "bad_request"));
+    let resp = h
+        .post_json(
+            "/api/v1/attention/q_phone_place/resolve",
+            vec![],
+            json!({
+                "action": "answer",
+                "answers": ["main", "later"],
+                "from": from,
+            }),
+        )
+        .await;
+    assert_eq!(resp.status, 200, "{}", body_str(&resp));
+    let body = body_json(&resp);
+    assert_eq!(body["item"]["answeredFrom"], "phone");
 }

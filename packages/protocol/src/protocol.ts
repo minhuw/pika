@@ -1061,6 +1061,26 @@ export function botRunSummary(answer: string): string {
 /** Whether `summary` is only the start of the answer. Older nodes cut it at the field's end, which is longer still. */
 export const isBotRunSummaryCut = ({ summary }: Pick<BotRunRecord, "summary">): boolean => utf8Length(summary ?? "") > MAX_WHOLE_SUMMARY_BYTES;
 
+
+export const QUESTION_DELIVERIES = ["pending", "held", "delivered", "failed"] as const;
+const questionDeliverySchema = s.lit(...QUESTION_DELIVERIES);
+export type QuestionDelivery = Infer<typeof questionDeliverySchema>;
+export const isQuestionDelivery = s.guard(questionDeliverySchema);
+
+const questionOptionSchema = s.obj({
+	label: str(1 * KiB),
+	detail: s.opt(str(1 * KiB)),
+});
+export type QuestionOption = Infer<typeof questionOptionSchema>;
+export const isQuestionOption = s.guard(questionOptionSchema);
+
+const questionSchema = s.obj({
+	question: str(8 * KiB),
+	options: s.arr(questionOptionSchema, 16),
+});
+export type Question = Infer<typeof questionSchema>;
+export const isQuestion = s.guard(questionSchema);
+
 const botNeedMetadataSchema = makeSchema<Record<string, unknown>>(v => {
 	if (!isRecord(v)) return false;
 	try { return utf8Length(JSON.stringify(v)) <= 32 * KiB; }
@@ -1079,6 +1099,9 @@ const botNeedRecordSchema = s.obj({
 	resolution: s.opt(s.nullable(str(16 * KiB))),
 	createdAt: time,
 	resolvedAt: s.opt(s.nullable(time)),
+	questions: s.opt(s.arr(questionSchema, 8)),
+	answers: s.opt(s.arr(str(32 * KiB), 8)),
+	answeredFrom: s.opt(label(64)),
 });
 export type BotNeedRecord = Infer<typeof botNeedRecordSchema>;
 export const isBotNeedRecord = s.guard(botNeedRecordSchema);
@@ -1158,9 +1181,15 @@ export const attentionItemSchema = s.obj({
 	createdAt: time,
 	updatedAt: time,
 	resolvedAt: s.opt(s.nullable(time)),
+	questions: s.opt(s.arr(questionSchema, 8)),
+	answers: s.opt(s.arr(str(32 * KiB), 8)),
+	answeredFrom: s.opt(label(64)),
+	delivery: s.opt(questionDeliverySchema),
 });
 export type AttentionItem = Infer<typeof attentionItemSchema>;
 export const isAttentionItem = s.guard(attentionItemSchema);
+/** The question fields of an `AttentionItemView` for a `bot_question`. */
+export type QuestionView = Pick<AttentionItem, "questions" | "answers" | "answeredFrom" | "delivery">;
 
 export const attentionClosedEntrySchema = s.obj({
 	itemId: label(256),
@@ -1186,7 +1215,8 @@ export const isAttentionListResponse = s.guard(attentionListResponseSchema);
 export const attentionResolveRequestSchema = s.obj({
 	action: attentionResolveActionSchema,
 	reason: s.opt(str(4 * KiB)),
-	answer: s.opt(str(64 * KiB)),
+	answers: s.opt(s.arr(str(32 * KiB), 8)),
+	from: s.opt(label(64)),
 	resolution: s.opt(str(16 * KiB)),
 });
 export type AttentionResolveRequest = Infer<typeof attentionResolveRequestSchema>;

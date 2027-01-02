@@ -37,6 +37,7 @@ fn item(kind: &str, tool_name: &str) -> AttentionItemView {
         created_at: 1_767_000_000_000,
         updated_at: 1_767_000_000_000,
         resolved_at: None,
+        question: Default::default(),
     }
 }
 
