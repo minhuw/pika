@@ -32,6 +32,11 @@ import type {
 	BotAutomationConversationMode,
 	BotAutomationOverlapPolicy,
 	BotBudgetPeriod,
+	BotItemDetail,
+	BotItemNote,
+	BotItemsListResponse,
+	BotItemStatus,
+	BotItemSummary,
 	BotPauseActionResult,
 	BotPauseDrainStatus,
 	BotPreset,
@@ -39,6 +44,7 @@ import type {
 	BotSlugEntry,
 	BrowserSession,
 	ConnectedApp,
+	CreateBotItemRequest,
 	CreateJoinTicketRequest,
 	CrossProjectChild,
 	Entry,
@@ -90,6 +96,7 @@ import type {
 	SessionUpdates,
 	TelemetryReport,
 	Turn,
+	UpdateBotItemRequest,
 	UsageReport,
 	UsageStatistics,
 	WorkspaceSummary,
@@ -238,6 +245,12 @@ export type {
 	AttentionItemState,
 	AttentionListResponse,
 	AttentionResolveRequest,
+	BotItemDetail,
+	BotItemNote,
+	BotItemsListResponse,
+	BotItemStatus,
+	BotItemSummary,
+	CreateBotItemRequest,
 	ProviderKind,
 	ProviderModelEntry,
 	ProviderNodeSyncView,
@@ -246,7 +259,13 @@ export type {
 	PutProviderInput,
 	PutProviderModelInput,
 	PutProvidersSettingsRequest,
+	UpdateBotItemRequest,
 };
+
+export interface BotItemDetailResponse {
+	item: BotItemDetail;
+	questions: AttentionItem[];
+}
 
 export interface AttentionResolveResponse {
 	ok: boolean;
@@ -1270,6 +1289,31 @@ export class PikaApi {
 				body,
 			)
 		).need;
+	}
+
+	/** Lists open items and newest closed items of a Bot (`GET /api/v1/bots/:id/items`). */
+	botItems(botId: string): Promise<BotItemsListResponse> {
+		return this.request(`bots/${encodeURIComponent(botId)}/items`);
+	}
+
+	/** Reads one Bot item and its questions (`GET /api/v1/bots/:id/items/:no`). */
+	botItem(botId: string, no: number): Promise<BotItemDetailResponse> {
+		return this.request(`bots/${encodeURIComponent(botId)}/items/${no}`);
+	}
+
+	/** Creates a Bot item (`POST /api/v1/bots/:id/items`). */
+	async createBotItem(botId: string, body: CreateBotItemRequest): Promise<BotItemDetail> {
+		return (await this.send<{ item: BotItemDetail }>(`bots/${encodeURIComponent(botId)}/items`, "POST", body)).item;
+	}
+
+	/** Updates named fields of a Bot item (`PATCH /api/v1/bots/:id/items/:no`). */
+	async updateBotItem(botId: string, no: number, body: UpdateBotItemRequest): Promise<BotItemDetail> {
+		return (await this.send<{ item: BotItemDetail }>(`bots/${encodeURIComponent(botId)}/items/${no}`, "PATCH", body)).item;
+	}
+
+	/** Deletes a Bot item (`DELETE /api/v1/bots/:id/items/:no`). */
+	deleteBotItem(botId: string, no: number): Promise<{ ok: true; deleted: true }> {
+		return this.send(`bots/${encodeURIComponent(botId)}/items/${no}`, "DELETE");
 	}
 }
 

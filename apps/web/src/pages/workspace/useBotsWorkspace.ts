@@ -1,19 +1,24 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { BotConversationsFeed } from "../../cloud/useBotConversations";
-import type {
-	BotConversationSummary,
-	BotPauseActionResult,
-	BotPauseDrainStatus,
-	BotResumeActionResult,
-	BotWebhookSecretResponse,
-	CloudBotWebhookDelivery,
-	CreateBotAutomationRequest,
-	CreateBotRequest,
-	CreateBotWebhookRequest,
-	PikaApi,
-	UpdateBotAutomationRequest,
-	UpdateBotRequest,
-	UpdateBotWebhookRequest,
+import {
+	ApiError,
+	apiErrorCode,
+	type BotConversationSummary,
+	type BotItemDetail,
+	type BotPauseActionResult,
+	type BotPauseDrainStatus,
+	type BotResumeActionResult,
+	type BotWebhookSecretResponse,
+	type CloudBotWebhookDelivery,
+	type CreateBotAutomationRequest,
+	type CreateBotItemRequest,
+	type CreateBotRequest,
+	type CreateBotWebhookRequest,
+	type PikaApi,
+	type UpdateBotAutomationRequest,
+	type UpdateBotItemRequest,
+	type UpdateBotRequest,
+	type UpdateBotWebhookRequest,
 } from "../../lib/api";
 import {
 	CloudApiClient,
@@ -33,6 +38,7 @@ import { normalizeBotRecord } from "../../nodes/workspace/bots/types";
 import type { ShellDomain } from "../../nodes/workspace/majorMode";
 import { type HarnessModelProvider, isThinkingLevel } from "../../nodes/workspace/modelPreferences";
 import { errorMessage } from "./store";
+import { useBotItems } from "./useBotItems";
 
 const RUN_STATUS_RANK: Readonly<Record<BotRunRecord["status"], number>> = {
 	queued: 0,
@@ -175,7 +181,7 @@ export interface UseBotsWorkspaceParams {
  */
 export function useBotsWorkspace({
 	api,
-	client: _client,
+	client,
 	snapshot,
 	domain,
 	cloudProviders,
@@ -208,6 +214,13 @@ export function useBotsWorkspace({
 
 	const cloudUnavailable = cloudBotsAvailable === false || latchedUnavailableApi === api;
 	const cloudUnavailableMessage = cloudUnavailable ? CLOUD_BOTS_UNAVAILABLE_MESSAGE : null;
+
+	const botItems = useBotItems({
+		api,
+		client,
+		botId: selectedBotId,
+		enabled: domain === "bots" && !cloudUnavailable && Boolean(selectedBotId),
+	});
 
 	const markCloudUnavailable = useCallback(() => {
 		latchedUnavailableApiRef.current = api;
@@ -857,6 +870,43 @@ export function useBotsWorkspace({
 		[handleRunAutomation],
 	);
 
+	const handleLoadBotItem = useCallback(async (botId: string, no: number): Promise<BotItemDetail> => {
+		const res = await api.botItem(botId, no);
+		return res.item;
+	}, [api]);
+
+	const handleCreateBotItem = useCallback(
+		async (botId: string, input: CreateBotItemRequest): Promise<BotItemDetail> => {
+			const item = await api.createBotItem(botId, input);
+			void botItems.refresh();
+			return item;
+		},
+		[api, botItems.refresh],
+	);
+
+	const handleUpdateBotItem = useCallback(
+		async (botId: string, no: number, input: UpdateBotItemRequest): Promise<BotItemDetail> => {
+			const item = await api.updateBotItem(botId, no, input);
+			void botItems.refresh();
+			return item;
+		},
+		[api, botItems.refresh],
+	);
+
+	const handleDeleteBotItem = useCallback(
+		async (botId: string, no: number): Promise<void> => {
+			try {
+				await api.deleteBotItem(botId, no);
+			} catch (failure) {
+				if (!(failure instanceof ApiError && failure.status === 404 && apiErrorCode(failure) === "item_not_found")) {
+					throw failure;
+				}
+			}
+			void botItems.refresh();
+		},
+		[api, botItems.refresh],
+	);
+
 	return {
 		bots,
 		cloudClient,
@@ -878,6 +928,7 @@ export function useBotsWorkspace({
 		settingsTarget: settings && settings.botId === selectedBotId ? settings.target : null,
 		setSettingsTarget,
 		detail: effectiveDetail,
+		botItems,
 		deliveriesByWebhook,
 		totalBotNeeds,
 		loadingList,
@@ -915,6 +966,10 @@ export function useBotsWorkspace({
 		handleTriggerRun,
 		handleRunAutomation,
 		handleSpawnBotChat,
+		handleLoadBotItem,
+		handleCreateBotItem,
+		handleUpdateBotItem,
+		handleDeleteBotItem,
 	};
 }
 

@@ -11,6 +11,7 @@ import { StatusDot, StatusLabel } from "../../components/ui/status";
 import {
 	ApiContext,
 	type BotConversationSummary,
+	type BotItemDetail,
 	type BotPauseActionResult,
 	type BotPauseDrainStatus,
 	type BotResumeActionResult,
@@ -22,9 +23,11 @@ import {
 	type CreateBotWebhookRequest,
 	type LogicalProject,
 	type UpdateBotAutomationRequest,
+	type UpdateBotItemRequest,
 	type UpdateBotRequest,
 	type UpdateBotWebhookRequest,
 } from "../../lib/api";
+import type { BotItemsFeed } from "../../pages/workspace/useBotItems";
 import { CloudApiClient, type CloudConversationSummary } from "../../lib/cloud";
 import { CLOUD_BOTS_UNAVAILABLE_MESSAGE } from "../../lib/relay";
 import { useElementWidth } from "../../trace/parts";
@@ -52,6 +55,7 @@ import { liveAgentsFromNodes } from "../../rich/LiveLinks";
 import { type BotChatSpawnInput, BotChatTab } from "./bots/BotChatTab";
 import { BotConversationSwitcher } from "./bots/BotConversationSwitcher";
 import { BotHomePane } from "./bots/BotHomePane";
+import { BotItemDrawer } from "./bots/BotItemDrawer";
 import { BotSettingsDrawer } from "./bots/BotSettingsDrawer";
 import { BotSidebarTree } from "./bots/BotSidebarTree";
 import {
@@ -279,6 +283,10 @@ export interface BotsCanvasProps {
 	sseSupported?: boolean;
 	/** The live feed of what waits for the owner. */
 	attention?: BotAttentionFeed;
+	/** The live list of this Bot's items. */
+	items?: BotItemsFeed;
+	onLoadItem?: (botId: string, no: number) => Promise<BotItemDetail>;
+	onUpdateItem?: (botId: string, no: number, input: UpdateBotItemRequest) => Promise<BotItemDetail>;
 	/** Known conversations of this Bot; those of its detail when left out. */
 	conversations?: readonly BotConversationSummary[];
 	homeConversationId?: string;
@@ -360,6 +368,9 @@ export function BotsCanvas({
 	cloudProviders,
 	sseSupported = false,
 	attention,
+	items,
+	onLoadItem,
+	onUpdateItem,
 	conversations: knownConversations,
 	homeConversationId,
 	selectedConversationId,
@@ -423,6 +434,7 @@ export function BotsCanvas({
 	const [ownSettings, setOwnSettings] = useState<BotSettingsTarget | null>(null);
 	/** The Sheet of a narrow canvas. It is no choice for the dock, so it is never kept. */
 	const [sheetFor, setSheetFor] = useState<string>();
+	const [openItemFor, setOpenItemFor] = useState<{ botId: string; no: number } | null>(null);
 	const [actionError, setActionError] = useState<string | null>(null);
 
 	// Load `/api/v1/cloud/models` when the caller did not supply `cloudProviders`.
@@ -530,6 +542,26 @@ export function BotsCanvas({
 			patchOverride(bot.id, { projectIds: res.projectIds });
 		},
 		[api, bot, onRevokeProject, patchOverride],
+	);
+
+	const handleLoadItem = useCallback(
+		async (targetBotId: string, no: number): Promise<BotItemDetail> => {
+			if (onLoadItem) return onLoadItem(targetBotId, no);
+			if (!api) throw new Error("Items API is unavailable.");
+			return (await api.botItem(targetBotId, no)).item;
+		},
+		[api, onLoadItem],
+	);
+
+	const handleUpdateItem = useCallback(
+		async (targetBotId: string, no: number, input: UpdateBotItemRequest): Promise<BotItemDetail> => {
+			if (onUpdateItem) return onUpdateItem(targetBotId, no, input);
+			if (!api) throw new Error("Items API is unavailable.");
+			const updated = await api.updateBotItem(targetBotId, no, input);
+			void items?.refresh();
+			return updated;
+		},
+		[api, items, onUpdateItem],
 	);
 
 	const agents = useMemo(() => controlledAgents(nodes).filter((entry) => entry.botId === botId), [botId, nodes]);
@@ -674,6 +706,16 @@ export function BotsCanvas({
 		void handleResumeBot().catch((failure: unknown) => setActionError(errorText(failure)));
 	};
 
+	const openItemNo = openItemFor && openItemFor.botId === bot.id ? openItemFor.no : null;
+	const openItemSummary =
+		openItemNo !== null
+			? (items?.items.find((item) => item.no === openItemNo) ?? items?.closed.find((item) => item.no === openItemNo))
+			: undefined;
+	const openItem = (no: number) => {
+		closeSheet();
+		setOpenItemFor({ botId: bot.id, no });
+	};
+
 	const home = (
 		<BotHomePane
 			key={bot.id}
@@ -683,6 +725,8 @@ export function BotsCanvas({
 			needs={needs}
 			resolvedNeeds={resolvedNeeds}
 			{...(attention ? { onRetryNeeds: () => void attention.refresh() } : {})}
+			{...(items ? { items } : {})}
+			onOpenItem={openItem}
 			conversations={conversations}
 			runs={detail?.runs ?? []}
 			automations={automations ?? []}
@@ -832,6 +876,23 @@ export function BotsCanvas({
 					{home}
 				</SheetContent>
 			</Sheet>
+
+			<BotItemDrawer
+				key={`item-${bot.id}`}
+				botId={bot.id}
+				botName={bot.name}
+				itemNo={openItemNo}
+				summary={openItemSummary}
+				itemsVersion={items?.version}
+				loadItem={handleLoadItem}
+				updateItem={handleUpdateItem}
+				nodes={nodes}
+				conversations={conversations}
+				{...(openAgent ? { onOpenAgent: openAgent } : {})}
+				{...(onOpenDocument ? { onOpenDocument } : {})}
+				{...(onSelectConversation ? { onOpenConversation: (convId) => openConversation(convId) } : {})}
+				onClose={() => setOpenItemFor(null)}
+			/>
 
 			<BotSettingsDrawer
 				key={bot.id}

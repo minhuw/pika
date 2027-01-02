@@ -1,7 +1,11 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useQueryClient } from "@tanstack/react-query";
+import { useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { CloudConversationCanvas } from "../cloud/CloudConversationCanvas";
+import { type DocumentPlaces, DocumentPlacesContext } from "../components/DocumentEmbed";
 import { Button, cn, Pressable } from "../components/ui";
 import {
+	ApiContext,
+	type BotItemDetail,
 	type BotWebhookSecretResponse,
 	type CreateBotAutomationRequest,
 	type CreateBotRequest,
@@ -9,10 +13,12 @@ import {
 	type LogicalProject,
 	PikaApi,
 	type UpdateBotAutomationRequest,
+	type UpdateBotItemRequest,
 	type UpdateBotRequest,
 	type UpdateBotWebhookRequest,
 } from "../lib/api";
 import { CloudApiClient } from "../lib/cloud";
+import { serverAddress } from "../lib/documentRefs";
 import { applyThemePreference, type Theme } from "../lib/theme";
 import { ActivityRail, needYou } from "../nodes/chrome/ActivityRail";
 import { WorkspaceTopStrip } from "../nodes/chrome/Chrome";
@@ -52,10 +58,12 @@ import { parseOrchestrationView } from "../nodes/workspace/orchestration";
 import { placeKey, railNode } from "../nodes/workspace/places";
 import { AgentStatusBadge } from "../nodes/workspace/status";
 import { ThreadTabShell } from "../nodes/workspace/ThreadTabShell";
+import { isClosedBotItemStatus } from "../nodes/workspace/bots/botItems";
+import type { BotItemsFeed } from "../pages/workspace/useBotItems";
 import { WorkspaceFrame } from "../pages/workspace/WorkspaceCanvas";
 import { AskUserPreview } from "./AskUserPreview";
 import { DockedThreadPreview } from "./DockedThreadPreview";
-import { buildDesignBotsFixture } from "./designBotsFixtures";
+import { buildDesignBotsFixture, summarizeBotItem } from "./designBotsFixtures";
 import { createDesignCloudController, DESIGN_CLOUD_CONVERSATIONS } from "./designCloudFixtures";
 import { buildManyAgents } from "./designSidebarFixtures";
 import { RunTimelinePreview } from "./RunTimelinePreview";
@@ -879,6 +887,7 @@ export function DesignPlayground() {
 			state: parseOption(params.get("state"), STATES, "idle"),
 			domain: parseOption(params.get("domain"), STUDIO_DOMAINS, "agents"),
 			botId: params.get("bot") ?? undefined,
+			itemsState: params.get("itemsState") ?? undefined,
 			showControls: params.get("controls") !== "0",
 			manyAgents: params.get("rail") === "many",
 			darwinDesktop: params.get("darwin") === "1",
@@ -901,6 +910,30 @@ export function DesignPlayground() {
 	const [botSwitcherOpen, setBotSwitcherOpen] = useState(false);
 	const [botDeliveries, setBotDeliveries] = useState<Map<string, BotWebhookDeliveryRecord[]>>(
 		() => new Map(Object.entries(initialBotsFixture.deliveriesByWebhook)),
+	);
+	const [botItemsByBot, setBotItemsByBot] = useState<Record<string, BotItemDetail[]>>(() =>
+		Object.fromEntries(Object.entries(initialBotsFixture.itemsByBot).map(([id, list]) => [id, [...list]])),
+	);
+	const botItemsRef = useRef(botItemsByBot);
+	botItemsRef.current = botItemsByBot;
+	const [botItemsVersion, setBotItemsVersion] = useState(0);
+	const apiInContext = useContext(ApiContext);
+	const queryClient = useQueryClient();
+	useEffect(() => {
+		if (!apiInContext) return;
+		queryClient.setQueryData(["documents", "facts", apiInContext.url(""), "doc_Rs8pLm2QxV5tYb9KdN3wHc"], {
+			state: "ready",
+			summary: {
+				id: "doc_Rs8pLm2QxV5tYb9KdN3wHc",
+				title: "Pika 0.12.0 Release Spec",
+				type: "text",
+				updatedAt: BASE_TIME - 60_000,
+			},
+		});
+	}, [apiInContext, queryClient]);
+	const botDocPlaces = useMemo<DocumentPlaces | undefined>(
+		() => (apiInContext ? { server: serverAddress(apiInContext.url("")), open: noop, openFull: noop } : undefined),
+		[apiInContext],
 	);
 	const [settingsSection, setSettingsSection] = useState<ClientSettingsSection | null>(null);
 	const [majorMode, setMajorMode] = useState<MajorMode>("agent");
@@ -1075,7 +1108,7 @@ export function DesignPlayground() {
 				link: { kind: "idle" },
 				terminals: [],
 				listed: false,
-				agents: [],
+				agents: [...initialBotsFixture.offlineBotAgents],
 				agentsListed: false,
 				checkouts: [],
 				epoch: 1,
@@ -1085,6 +1118,7 @@ export function DesignPlayground() {
 			agentWithRequests,
 			initialBotsFixture.botAgents,
 			initialBotsFixture.botThreads,
+			initialBotsFixture.offlineBotAgents,
 			scenario.checkout,
 			scenario.home,
 			scenario.nodeId,
@@ -1105,6 +1139,80 @@ export function DesignPlayground() {
 	const botAttention = useMemo<BotAttentionFeed>(
 		() => ({ items: botAttentionItems, loading: false, error: null, unsupported: false, refresh: noop }),
 		[botAttentionItems],
+	);
+	const activeBotItemsFeed = useMemo<BotItemsFeed>(() => {
+		if (initialParams.itemsState === "loading") {
+			return {
+				...(selectedBotId ? { botId: selectedBotId } : {}),
+				items: [],
+				closed: [],
+				closedCount: 0,
+				loading: true,
+				loaded: false,
+				error: null,
+				version: botItemsVersion,
+				refresh: asyncNoop,
+			};
+		}
+		const list = selectedBotId ? (botItemsByBot[selectedBotId] ?? []) : [];
+		const open = list
+			.filter((item) => !isClosedBotItemStatus(item.status))
+			.map(summarizeBotItem)
+			.sort((a, b) => b.updatedAt - a.updatedAt || b.no - a.no);
+		const closed = list
+			.filter((item) => isClosedBotItemStatus(item.status))
+			.map(summarizeBotItem)
+			.sort((a, b) => (b.closedAt ?? b.updatedAt) - (a.closedAt ?? a.updatedAt) || b.no - a.no);
+		return {
+			...(selectedBotId ? { botId: selectedBotId } : {}),
+			items: open,
+			closed,
+			closedCount: closed.length,
+			loading: false,
+			loaded: true,
+			error: initialParams.itemsState === "error" ? "HTTP 503" : null,
+			version: botItemsVersion,
+			refresh: asyncNoop,
+		};
+	}, [botItemsByBot, botItemsVersion, initialParams.itemsState, selectedBotId]);
+	const handleDemoLoadBotItem = useCallback(async (botId: string, no: number): Promise<BotItemDetail> => {
+		const found = (botItemsRef.current[botId] ?? []).find((item) => item.no === no);
+		if (!found) throw new Error("Item not found");
+		return found;
+	}, []);
+	const handleDemoUpdateBotItem = useCallback(
+		async (botId: string, no: number, input: UpdateBotItemRequest): Promise<BotItemDetail> => {
+			const now = Date.now();
+			const existing = (botItemsRef.current[botId] ?? []).find((item) => item.no === no);
+			if (!existing) throw new Error("Item not found");
+			const status = input.status ?? existing.status;
+			const closedAt = isClosedBotItemStatus(status) ? (existing.closedAt ?? now) : undefined;
+			const noteText = input.note?.trim();
+			const notes = noteText
+				? [...existing.notes, { at: now, by: "owner" as const, status, text: noteText }].slice(-20)
+				: existing.notes;
+			const updated: BotItemDetail = {
+				...existing,
+				...(input.title !== undefined ? { title: input.title.trim() } : {}),
+				...(input.body !== undefined ? { body: input.body } : {}),
+				...(input.links !== undefined ? { links: [...input.links] } : {}),
+				status,
+				notes,
+				updatedAt: now,
+				...(closedAt !== undefined ? { closedAt } : {}),
+			};
+			if (closedAt === undefined) delete updated.closedAt;
+			const latest = [...notes].reverse().find((n) => n.status === status && n.text.trim())?.text;
+			if (latest) updated.note = latest;
+			else delete updated.note;
+			setBotItemsByBot((prev) => ({
+				...prev,
+				[botId]: (prev[botId] ?? []).map((item) => (item.no === no ? updated : item)),
+			}));
+			setBotItemsVersion((n) => n + 1);
+			return updated;
+		},
+		[],
 	);
 	const totalDemoBotNeeds = useMemo(
 		() => botsList.reduce((sum, item) => sum + selectBotNeeds(botAttention, item).count, 0),
@@ -1689,46 +1797,51 @@ export function DesignPlayground() {
 						{domain === "conversations" ? (
 							<CloudConversationCanvas ctrl={designCloudCtrl} onOpenCloudSettings={() => setSettingsSection("models")} onQuickOpen={noop} />
 						) : domain === "bots" ? (
-							<BotsCanvas
-								bots={botsList}
-								detail={activeBotDetail}
-								nodes={nodeViews}
-								projects={BOT_PROJECTS}
-								cloudClient={botCloudClient}
-								attention={botAttention}
-								{...(botConversationId ? { selectedConversationId: botConversationId } : {})}
-								draftIntent={botDraftIntent}
-								onSelectConversation={showBotChat}
-								switcherOpen={botSwitcherOpen}
-								onSwitcherOpenChange={setBotSwitcherOpen}
-								onOpenAgent={() => setDomain("agents")}
-								onOpenDocument={noop}
-								deliveriesByWebhook={botDeliveries}
-								providersByNode={botProvidersByNode}
-								clientRoleOf={() => "admin"}
-								onConnectProvider={noop}
-								onCreateBot={handleDemoCreateBot}
-								onUpdateBot={handleDemoUpdateBot}
-								onDeleteBot={handleDemoDeleteBot}
-								onUndoMemory={handleDemoUndoMemory}
-								onCreateAutomation={handleDemoCreateAutomation}
-								onUpdateAutomation={handleDemoUpdateAutomation}
-								onDeleteAutomation={handleDemoDeleteAutomation}
-								onTriggerRun={handleDemoTriggerRun}
-								onRunAutomation={(botId, automationId) => handleDemoTriggerRun(botId, { automationId })}
-								onCreateWebhook={handleDemoCreateWebhook}
-								onUpdateWebhook={handleDemoUpdateWebhook}
-								onDeleteWebhook={handleDemoDeleteWebhook}
-								onRotateWebhook={handleDemoRotateWebhook}
-								onLoadDeliveries={handleDemoLoadDeliveries}
-								onResolveNeed={handleDemoResolveNeed}
-								onSpawnBotChat={asyncNoop}
-								onAttachAgent={noop}
-								onDetachAgent={noop}
-								onCommandAgent={asyncNoop}
-								onRespondAgent={asyncNoop}
-								onStopAgent={asyncNoop}
-							/>
+							<DocumentPlacesContext.Provider value={botDocPlaces}>
+								<BotsCanvas
+									bots={botsList}
+									detail={activeBotDetail}
+									nodes={nodeViews}
+									projects={BOT_PROJECTS}
+									cloudClient={botCloudClient}
+									attention={botAttention}
+									items={activeBotItemsFeed}
+									onLoadItem={handleDemoLoadBotItem}
+									onUpdateItem={handleDemoUpdateBotItem}
+									{...(botConversationId ? { selectedConversationId: botConversationId } : {})}
+									draftIntent={botDraftIntent}
+									onSelectConversation={showBotChat}
+									switcherOpen={botSwitcherOpen}
+									onSwitcherOpenChange={setBotSwitcherOpen}
+									onOpenAgent={() => setDomain("agents")}
+									onOpenDocument={noop}
+									deliveriesByWebhook={botDeliveries}
+									providersByNode={botProvidersByNode}
+									clientRoleOf={() => "admin"}
+									onConnectProvider={noop}
+									onCreateBot={handleDemoCreateBot}
+									onUpdateBot={handleDemoUpdateBot}
+									onDeleteBot={handleDemoDeleteBot}
+									onUndoMemory={handleDemoUndoMemory}
+									onCreateAutomation={handleDemoCreateAutomation}
+									onUpdateAutomation={handleDemoUpdateAutomation}
+									onDeleteAutomation={handleDemoDeleteAutomation}
+									onTriggerRun={handleDemoTriggerRun}
+									onRunAutomation={(botId, automationId) => handleDemoTriggerRun(botId, { automationId })}
+									onCreateWebhook={handleDemoCreateWebhook}
+									onUpdateWebhook={handleDemoUpdateWebhook}
+									onDeleteWebhook={handleDemoDeleteWebhook}
+									onRotateWebhook={handleDemoRotateWebhook}
+									onLoadDeliveries={handleDemoLoadDeliveries}
+									onResolveNeed={handleDemoResolveNeed}
+									onSpawnBotChat={asyncNoop}
+									onAttachAgent={noop}
+									onDetachAgent={noop}
+									onCommandAgent={asyncNoop}
+									onRespondAgent={asyncNoop}
+									onStopAgent={asyncNoop}
+								/>
+							</DocumentPlacesContext.Provider>
 						) : domain === "fleet" ? (
 							<>
 								<WorkspaceTopStrip domain="fleet" majorMode={majorMode} title="Active fleet" />

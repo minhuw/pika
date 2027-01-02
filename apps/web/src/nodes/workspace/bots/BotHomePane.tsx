@@ -37,11 +37,13 @@ import {
 } from "../../../components/ui/dropdown-menu";
 import { Pressable } from "../../../components/ui/pressable";
 import { Disclosure, Row, Section } from "../../../components/ui/section";
+import { Skeleton } from "../../../components/ui/skeleton";
 import { AttentionCount, StatusLabel } from "../../../components/ui/status";
 import { useToast } from "../../../components/ui/toast";
 import { cn } from "../../../components/ui/utils";
 import type {
 	BotConversationSummary,
+	BotItemSummary,
 	BotPauseDrainStatus,
 	CloudBotAutomation,
 	CloudBotRecord,
@@ -50,6 +52,7 @@ import type {
 } from "../../../lib/api";
 import { copyText } from "../../../lib/clipboard";
 import { useNow } from "../../../lib/hooks";
+import type { BotItemsFeed } from "../../../pages/workspace/useBotItems";
 import { agentLabel, type NodeView } from "../../client";
 import { type AttentionResolveAction, type BotRunRecord, sanitize } from "../../contract";
 import { PauseStatusLine } from "../AgentCollaboration";
@@ -61,6 +64,7 @@ import {
 	type BotNeedItem,
 	type BotNeedsView,
 	type BotSettingsTarget,
+	type ControlledAgent,
 	conversationGroup,
 	conversationTitle,
 	isWorkingConversation,
@@ -68,11 +72,14 @@ import {
 	resolveHomeConversation,
 	webhookTimeLabel,
 } from "./botActivity";
+import { BOT_ITEM_STATUS_META, indexAgentsByLink, linkedAgentsForItem } from "./botItems";
 import { useRecordedSessions } from "./recordedSessions";
 import { BOT_PRESET_LABEL, BOT_TRIGGER_LABELS, errorText, formatTimeAgo, isBotPaused, resolveBotPreset, resolveProjectName } from "./types";
 
 const RECENT_SHOWN = 3;
+const CLOSED_SHOWN = 3;
 const CLOCK_MS = 30_000;
+const NO_ITEMS: readonly BotItemSummary[] = [];
 
 export interface BotHomePaneProps {
 	bot: CloudBotRecord;
@@ -81,6 +88,8 @@ export interface BotHomePaneProps {
 	needs: BotNeedsView;
 	resolvedNeeds: readonly BotNeedItem[];
 	onRetryNeeds?: () => unknown;
+	items?: BotItemsFeed;
+	onOpenItem?: (no: number) => void;
 	conversations: readonly BotConversationSummary[];
 	runs: readonly BotRunRecord[];
 	automations: readonly CloudBotAutomation[];
@@ -114,14 +123,85 @@ function RowContent({ leading, title, end, quiet = false }: { leading: ReactNode
 	);
 }
 
-type HomeRowProps = { leading: ReactNode; title: string; end?: string; quiet?: boolean; onClick: () => void } & {
+type HomeRowProps = { leading: ReactNode; title: string; end?: string; quiet?: boolean; className?: string; onClick: () => void } & {
 	[data: `data-${string}`]: string | undefined;
 };
 
-function HomeRow({ leading, title, end, quiet, onClick, ...data }: HomeRowProps) {
+function HomeRow({ leading, title, end, quiet, className, onClick, ...data }: HomeRowProps) {
 	return (
-		<Pressable variant="row" className={ROW} title={title} onClick={onClick} data-home-row="" {...data}>
+		<Pressable variant="row" className={cn(ROW, className)} title={title} onClick={onClick} data-home-row="" {...data}>
 			<RowContent leading={leading} title={title} {...(end ? { end } : {})} {...(quiet ? { quiet } : {})} />
+		</Pressable>
+	);
+}
+
+function ItemRow({
+	item,
+	now,
+	quiet = false,
+	onOpen,
+}: {
+	item: BotItemSummary;
+	now: number;
+	quiet?: boolean;
+	onOpen?: ((no: number) => void) | undefined;
+}) {
+	const meta = BOT_ITEM_STATUS_META[item.status] ?? BOT_ITEM_STATUS_META.planned;
+	const StatusIcon = meta.icon;
+	const title = sanitize(item.title);
+	const waitingNote = item.status === "waiting" && item.note ? sanitize(item.note) : undefined;
+	const age = formatTimeAgo(item.status === "done" || item.status === "cancelled" ? (item.closedAt ?? item.updatedAt) : item.updatedAt, now);
+
+	if (waitingNote) {
+		return (
+			<Pressable
+				variant="row"
+				className="flex min-h-7 items-start gap-2 rounded-sm px-2 py-1 text-left text-ui text-ink hover:bg-hover max-sm:min-h-11 max-sm:py-2"
+				title={`${title} — ${waitingNote}`}
+				onClick={() => onOpen?.(item.no)}
+				data-home-row=""
+				data-bot-home-item={String(item.no)}
+				data-bot-home-item-status={item.status}
+			>
+				<span className="grid size-6 shrink-0 place-items-center text-muted">
+					<StatusIcon {...uiIcon(14)} className={meta.tone} aria-hidden="true" />
+					<span className="sr-only">{meta.label}</span>
+				</span>
+				<span className="min-w-0 flex-1">
+					<span className="flex min-w-0 items-baseline gap-2">
+						<span className="shrink-0 font-mono text-meta text-subtle tnum">#{item.no}</span>
+						<span className="min-w-0 flex-1 truncate">{title}</span>
+						{age && <span className="shrink-0 text-meta text-subtle tnum">{age}</span>}
+					</span>
+					<span className="mt-0.5 line-clamp-2 text-meta text-muted" data-bot-home-item-note="">
+						{waitingNote}
+					</span>
+				</span>
+			</Pressable>
+		);
+	}
+
+	return (
+		<Pressable
+			variant="row"
+			className={ROW}
+			title={title}
+			onClick={() => onOpen?.(item.no)}
+			data-home-row=""
+			data-bot-home-item={String(item.no)}
+			data-bot-home-item-status={item.status}
+		>
+			<span className="grid size-6 shrink-0 place-items-center text-muted">
+				<StatusIcon {...uiIcon(14)} className={meta.tone} aria-hidden="true" />
+				<span className="sr-only">{meta.label}</span>
+			</span>
+			<span className="shrink-0 font-mono text-meta text-subtle tnum">#{item.no}</span>
+			<span className={cn("min-w-0 flex-1 truncate", quiet && "text-muted")}>{title}</span>
+			{age && (
+				<span className="shrink-0 text-meta text-subtle tnum" data-bot-home-item-end="">
+					{age}
+				</span>
+			)}
 		</Pressable>
 	);
 }
@@ -217,6 +297,8 @@ export function BotHomePane({
 	needs,
 	resolvedNeeds,
 	onRetryNeeds,
+	items,
+	onOpenItem,
 	conversations,
 	runs,
 	automations,
@@ -238,10 +320,36 @@ export function BotHomePane({
 	const now = useNow(true, CLOCK_MS);
 	const paneRef = useRef<HTMLDivElement>(null);
 	const [allRecentOf, setAllRecentOf] = useState<string | null>(null);
+	const [allClosedOf, setAllClosedOf] = useState<string | null>(null);
 	const showAllRecent = allRecentOf === bot.id;
+	const showAllClosed = allClosedOf === bot.id;
 	const { entries: recent, legacyRuns } = recentEntries(bot, conversations, runs, activity);
 	const recorded = useRecordedSessions(legacyRuns);
-	const inProgress = activity.agents.length + activity.conversations.length;
+
+	const openItems = items?.items ?? NO_ITEMS;
+	const closedItems = items?.closed ?? NO_ITEMS;
+	const closedTotal = items ? Math.max(items.closedCount, closedItems.length) : 0;
+	const inProgressItems = openItems.filter((item) => item.status === "in_progress");
+	const waitingItems = openItems.filter((item) => item.status === "waiting");
+	const plannedItems = openItems.filter((item) => item.status === "planned");
+
+	const agentsByLink = indexAgentsByLink(activity.agents);
+	const claimedAgentKeys = new Set<string>();
+	const linkedByItemNo = new Map<number, ControlledAgent[]>();
+	for (const item of inProgressItems) {
+		const linked = linkedAgentsForItem(item, agentsByLink);
+		if (linked.length > 0) {
+			linkedByItemNo.set(item.no, linked);
+			for (const entry of linked) claimedAgentKeys.add(entry.key);
+		}
+	}
+	const unlinkedAgents = activity.agents.filter((entry) => !claimedAgentKeys.has(entry.key));
+	const inProgress = inProgressItems.length + unlinkedAgents.length + activity.conversations.length;
+
+	const hasAnyItems = Boolean(items && (openItems.length > 0 || closedItems.length > 0 || items.closedCount > 0));
+	const itemsInitialLoading = Boolean(items && items.loading && !items.loaded && !hasAnyItems && items.error === null);
+	const showRecent = recent.length > 0 && !hasAnyItems && !itemsInitialLoading;
+	const shownClosed = showAllClosed ? closedItems : closedItems.slice(0, CLOSED_SHOWN);
 	const shownRecent = showAllRecent ? recent : recent.slice(0, RECENT_SHOWN);
 
 	return (
@@ -280,10 +388,50 @@ export function BotHomePane({
 				onAllDecided={() => paneRef.current?.focus()}
 			/>
 
+			{items?.error && (
+				<div className="flex items-center justify-between gap-2 text-meta text-muted" role="alert" data-bot-home-items-error="">
+					<span className="min-w-0 truncate" title={items.error}>
+						Could not load items
+					</span>
+					<Button type="button" variant="ghost" size="xs" onClick={() => void items.refresh()} data-bot-home-items-retry="">
+						Retry
+					</Button>
+				</div>
+			)}
+
+			{itemsInitialLoading && (
+				<div className="space-y-1.5 py-1" aria-busy="true" aria-label="Loading items" data-bot-home-items-loading="">
+					<Skeleton className="h-7 w-full rounded-sm" />
+					<Skeleton className="h-7 w-full rounded-sm" />
+					<Skeleton className="h-7 w-4/5 rounded-sm" />
+				</div>
+			)}
+
 			{inProgress > 0 && (
 				<Section density="compact" title="In progress" count={inProgress} data-bot-home-progress="">
 					<div className="-mx-2">
-						{activity.agents.map((entry) => (
+						{inProgressItems.map((item) => {
+							const linked = linkedByItemNo.get(item.no);
+							return (
+								<div key={item.no} data-bot-home-item-group={String(item.no)}>
+									<ItemRow item={item} now={now} onOpen={onOpenItem} />
+									{linked?.map((entry) => (
+										<HomeRow
+											key={entry.key}
+											className="pl-8"
+											leading={<AgentFace agent={entry.agent} node={entry.nodeId} dim={24} offline={!entry.online} />}
+											title={agentLabel(entry.agent)}
+											end={formatTimeAgo(entry.at, now)}
+											onClick={() => onOpenAgent(entry.nodeId, entry.agent.agentId)}
+											data-bot-home-agent={entry.agent.agentId}
+											data-bot-home-linked-agent={entry.agent.agentId}
+											data-bot-home-linked-to={String(item.no)}
+										/>
+									))}
+								</div>
+							);
+						})}
+						{unlinkedAgents.map((entry) => (
 							<HomeRow
 								key={entry.key}
 								leading={<AgentFace agent={entry.agent} node={entry.nodeId} dim={24} offline={!entry.online} />}
@@ -316,7 +464,62 @@ export function BotHomePane({
 				</Section>
 			)}
 
-			{recent.length > 0 && (
+			{waitingItems.length > 0 && (
+				<Section density="compact" title="Waiting" count={waitingItems.length} data-bot-home-waiting="">
+					<div className="-mx-2">
+						{waitingItems.map((item) => (
+							<ItemRow key={item.no} item={item} now={now} onOpen={onOpenItem} />
+						))}
+					</div>
+				</Section>
+			)}
+
+			{plannedItems.length > 0 && (
+				<div data-bot-home-planned="">
+					<Disclosure
+						key={bot.id}
+						label={
+							<span className="inline-flex items-center gap-1.5">
+								<span>Planned</span>
+								<span className="font-normal text-subtle tnum">{plannedItems.length}</span>
+							</span>
+						}
+						labelClassName="h-7 w-full text-meta font-medium text-subtle max-sm:h-11"
+						panelClassName="mt-0 pl-0"
+						triggerAttrs={{ "data-bot-home-planned-toggle": "" }}
+					>
+						<div className="-mx-2">
+							{plannedItems.map((item) => (
+								<ItemRow key={item.no} item={item} now={now} onOpen={onOpenItem} />
+							))}
+						</div>
+					</Disclosure>
+				</div>
+			)}
+
+			{closedItems.length > 0 && (
+				<Section density="compact" title="Closed" count={closedTotal} data-bot-home-closed="">
+					<div className="-mx-2">
+						{shownClosed.map((item) => (
+							<ItemRow key={item.no} item={item} now={now} quiet onOpen={onOpenItem} />
+						))}
+						{closedItems.length > CLOSED_SHOWN && (
+							<Pressable
+								variant="row"
+								className={cn(ROW, "pl-10 text-meta text-subtle")}
+								aria-expanded={showAllClosed}
+								onClick={() => setAllClosedOf(showAllClosed ? null : bot.id)}
+								data-home-row=""
+								data-bot-home-closed-more=""
+							>
+								{showAllClosed ? "Fewer" : `${closedItems.length - CLOSED_SHOWN} more`}
+							</Pressable>
+						)}
+					</div>
+				</Section>
+			)}
+
+			{showRecent && (
 				<Section density="compact" title="Recent" data-bot-home-recent="">
 					<div className="-mx-2">
 						{shownRecent.map((entry) =>

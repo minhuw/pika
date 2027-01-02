@@ -109,9 +109,9 @@ The scales are closed. A size outside them is a mistake, not a variant.
 - Below the row, 28 px each: `Chat`, up to four pieces of running work with `N more`, and `N earlier`, which opens the list of chats. Only the open Bot shows them, and those that the owner unfolded.
 - Bots keep their order and never move by activity.
 - `Waiting for N agents` above the composer counts only the agents of this chat.
-- Bot Home is the pane at the right, 312 wide: who the Bot is, `Needs you`, `In progress`, `Recent`, `Projects`, `Automations`. An empty group is left out, except the last two, which keep their `+`.
+- Bot Home is the pane at the right, 312 wide: who the Bot is, `Needs you`, `In progress`, `Waiting`, `Planned`, `Closed`, `Projects`, `Automations` (and `Recent` only while the Bot has no items). Linked Agents stand indented under their item in progress; `Planned` stays behind a closed `Disclosure`, and `Closed` shows three rows with `N more`. An empty group is left out, except the last two, which keep their `+`.
 - In `Needs you` one row is open at a time, and none by itself. Only a request that runs something offers `Approve`.
-- Settings and automations open in a `Drawer`, from the row, gear or `+` that concerns them.
+- Settings, automations and items open in a `Drawer` (480 wide on desktop, full width on a phone), from the row, gear or `+` that concerns them.
 - While Bot Home is closed, its button has an amber dot if something waits.
 
 ### Bar

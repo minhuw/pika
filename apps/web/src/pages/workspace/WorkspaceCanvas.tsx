@@ -747,6 +747,9 @@ function MainCanvas(props: WorkspaceMainCanvasProps) {
 					cloudProviders={cloudCtrl.models?.providers ?? EMPTY_MODEL_PROVIDERS}
 					sseSupported={cloudCtrl.capabilities.has("sse")}
 					{...(attention ? { attention } : {})}
+					items={botsCtrl.botItems}
+					onLoadItem={botsCtrl.handleLoadBotItem}
+					onUpdateItem={botsCtrl.handleUpdateBotItem}
 					conversations={botsCtrl.botConversations}
 					homeConversationId={botsCtrl.selectedBotId && botsCtrl.homeConversationIds.get(botsCtrl.selectedBotId)}
 					selectedConversationId={botsCtrl.selectedConversationId}

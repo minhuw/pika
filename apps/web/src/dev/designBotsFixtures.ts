@@ -1,4 +1,4 @@
-import type { BotConversationSummary, CloudBotAutomation } from "../lib/api";
+import type { BotConversationSummary, BotItemDetail, BotItemSummary, CloudBotAutomation } from "../lib/api";
 import type { CloudConversationDetail, CloudMessageEntry } from "../lib/cloud";
 import type { BotPauseDrainStatus } from "../lib/types";
 import type { AgentThreadState } from "../nodes/client";
@@ -29,11 +29,15 @@ export interface DesignBotsFixture {
 	deliveriesByWebhook: Record<string, BotWebhookDeliveryRecord[]>;
 	/** The agents that Pika Dev's home chat waits for. */
 	botAgents: readonly AgentInfo[];
+	/** Agents controlled by Pika Dev on an offline machine (`gpu-dev`). */
+	offlineBotAgents: readonly AgentInfo[];
 	botThreads: ReadonlyMap<string, AgentThreadState>;
 	/** The open items of all Bots, as the live feed sends them. Each Bot's needs and count come from here. */
 	attention: readonly AttentionItem[];
 	conversations: readonly CloudConversationDetail[];
 	messages: Readonly<Record<string, CloudMessageEntry[]>>;
+	/** Bot items keyed by Bot id (`bot_release_train` intentionally has none, so it shows `Recent`). */
+	itemsByBot: Readonly<Record<string, readonly BotItemDetail[]>>;
 }
 
 const PIKA_DEV_SOUL = `# Pika Dev
@@ -602,6 +606,317 @@ function controlledAgents(home: string, now: number): AgentInfo[] {
 	];
 }
 
+function offlineControlledAgents(home: string, now: number): AgentInfo[] {
+	return [
+		{
+			agentId: "ag-win-paint",
+			sessionId: "sess-ag-win-paint",
+			rootSessionId: "sess-ag-win-paint",
+			name: "Trace Windows first paint",
+			cwd: `${home}/Code/pika-worktrees/win-paint`,
+			worktreePath: `${home}/Code/pika-worktrees/win-paint`,
+			projectName: "pika",
+			projectKey: "repo:github.com/pika-labs/pika",
+			runState: "running",
+			archived: false,
+			pinned: false,
+			generation: 1,
+			leafId: null,
+			pendingRequests: [],
+			provider: "anthropic",
+			model: MODEL,
+			thinking: "medium",
+			face: 14,
+			createdAt: now - 18 * MINUTE,
+			updatedAt: now - 11 * MINUTE,
+			controller: {
+				actor: `actor:bot:${PIKA_DEV}`,
+				actorKind: "bot",
+				botId: PIKA_DEV,
+				conversationId: HOME_CHAT,
+				controllerGeneration: 1,
+				botEpoch: 1,
+				execFloor: "propose-only",
+			},
+		},
+	];
+}
+
+function latestItemNote(item: Pick<BotItemDetail, "status" | "notes">): string | undefined {
+	for (let i = item.notes.length - 1; i >= 0; i -= 1) {
+		const note = item.notes[i]!;
+		if (note.status === item.status && note.text.trim()) return note.text;
+	}
+	return undefined;
+}
+
+export function summarizeBotItem(detail: BotItemDetail): BotItemSummary {
+	const note = latestItemNote(detail);
+	return {
+		no: detail.no,
+		title: detail.title,
+		status: detail.status,
+		...(note ? { note } : {}),
+		links: [...detail.links],
+		createdAt: detail.createdAt,
+		updatedAt: detail.updatedAt,
+		...(detail.closedAt !== undefined ? { closedAt: detail.closedAt } : {}),
+	};
+}
+
+function designBotItems(now: number): Record<string, BotItemDetail[]> {
+	const make = (input: Omit<BotItemDetail, "note">): BotItemDetail => {
+		const note = latestItemNote(input);
+		return { ...input, ...(note ? { note } : {}) };
+	};
+
+	const pikaDevItems: BotItemDetail[] = [
+		make({
+			no: 14,
+			title: "Fix webhook replay window regression after wrangler 4.61 real-clock upgrade",
+			status: "in_progress",
+			links: [
+				"agent:mac-studio/ag-replay-window",
+				"agent:mac-studio/ag-limiter-check",
+				"https://github.com/pika-labs/pika/pull/422",
+			],
+			body: "wrangler 4.61 runs worker tests against the real clock instead of a frozen clock. Tests that sign payloads exactly 300 s in the past flake on slow runners.\n\nKeep the production 300 s boundary intact and verify the rate-limiter suite does not assume a zero-drift boundary.",
+			notes: [
+				{
+					at: now - 25 * MINUTE,
+					by: "bot",
+					convId: HOME_CHAT,
+					taskId: "t_replay_1",
+					status: "planned",
+					text: "Identified failing test replay_rejects_payload_older_than_300s on main.",
+				},
+				{
+					at: now - 4 * MINUTE,
+					by: "bot",
+					convId: HOME_CHAT,
+					taskId: "t_replay_2",
+					status: "in_progress",
+					text: "Started two agents on mac-studio to widen the test fixture margin and verify limiter tests.",
+				},
+			],
+			createdAt: now - 25 * MINUTE,
+			updatedAt: now - 4 * MINUTE,
+		}),
+		make({
+			no: 15,
+			title: "发布说明补充已知问题并核对桌面端 QA 验收清单与分屏光标同步回归",
+			status: "in_progress",
+			links: ["doc:cloud:doc_Rs8pLm2QxV5tYb9KdN3wHc", "agent:gpu-dev/ag-win-paint", "agent:retired-box/ag-old-run"],
+			body: "在 v0.12.0 发布说明中补充两个已知问题：分屏视图光标偶发不同步，以及 Windows 首次绘制耗时偏高。只提交文档提案，等待主人审阅后再合并正文。",
+			notes: [
+				{
+					at: now - 16 * MINUTE,
+					by: "owner",
+					status: "in_progress",
+					text: "先用提案形式补充已知问题，不要直接改动正文。",
+				},
+				{
+					at: now - 3 * MINUTE,
+					by: "bot",
+					convId: HOME_CHAT,
+					taskId: "t_notes_1",
+					status: "in_progress",
+					text: "已在发布说明文档提交两条已知问题提案，同时在 gpu-dev 跟踪 Windows 首次绘制记录。",
+				},
+			],
+			createdAt: now - 18 * MINUTE,
+			updatedAt: now - 3 * MINUTE,
+		}),
+		make({
+			no: 12,
+			title: "Pin Biome 2.4 in workspace catalog",
+			status: "in_progress",
+			links: [],
+			body: "Upgrade Biome across the root workspace catalog and verify zero new formatting drift.",
+			notes: [
+				{
+					at: now - 19 * MINUTE,
+					by: "bot",
+					convId: PIN_BIOME_CHAT,
+					taskId: "t_biome_1",
+					status: "in_progress",
+					text: "48 of 48 tests pass on branch bot/pika-dev/pin-biome.",
+				},
+			],
+			createdAt: now - 45 * MINUTE,
+			updatedAt: now - 19 * MINUTE,
+		}),
+		make({
+			no: 11,
+			title: "Desktop QA sign-off for v0.12.0-rc2",
+			status: "waiting",
+			links: ["doc:cloud:doc_Rs8pLm2QxV5tYb9KdN3wHc"],
+			body: "Hold tagging v0.12.0 until desktop QA verifies auto-update and offline reconnect on macOS and Windows.",
+			notes: [
+				{
+					at: now - 2 * HOUR,
+					by: "bot",
+					convId: HOME_CHAT,
+					taskId: "t_qa_1",
+					status: "waiting",
+					text: "Waiting on Windows first-paint trace from QA",
+				},
+			],
+			createdAt: now - 5 * HOUR,
+			updatedAt: now - 2 * HOUR,
+		}),
+		make({
+			no: 10,
+			title: "确认夜间 SQLite 快照轮转周期与磁盘告警阈值",
+			status: "waiting",
+			links: [],
+			body: "夜间快照目录已达 18.4 GB，需要决定改为按周轮转还是提高保留空间上限。",
+			notes: [
+				{
+					at: now - 40 * MINUTE,
+					by: "owner",
+					status: "waiting",
+					text: "等本周压测结果出来再定",
+				},
+			],
+			createdAt: now - 3 * HOUR,
+			updatedAt: now - 40 * MINUTE,
+		}),
+		make({
+			no: 16,
+			title: "Audit dark-theme contrast in narrow sidebars and popovers",
+			status: "planned",
+			links: [],
+			body: "Check focus outlines and muted ink legibility at 390 px and 1280 px.",
+			notes: [],
+			createdAt: now - 6 * HOUR,
+			updatedAt: now - 6 * HOUR,
+		}),
+		make({
+			no: 17,
+			title: "为独立部署脚本补充反向代理 WebSocket 超时配置说明",
+			status: "planned",
+			links: [],
+			body: "整理 Caddy 与 nginx 的空闲连接超时建议，避免长连接被代理提前断开。",
+			notes: [],
+			createdAt: now - 8 * HOUR,
+			updatedAt: now - 8 * HOUR,
+		}),
+		make({
+			no: 13,
+			title: "Trim stale R2 staging intents after compaction",
+			status: "planned",
+			links: [],
+			body: "Verify retired staging keys are swept within one alarm cycle.",
+			notes: [],
+			createdAt: now - 10 * HOUR,
+			updatedAt: now - 10 * HOUR,
+		}),
+		make({
+			no: 9,
+			title: "Migrate thinking effort picker onto Base UI RadioGroup",
+			status: "done",
+			links: [],
+			body: "Replaced hand-written radiogroup and added the selection-role design gate.",
+			notes: [
+				{
+					at: now - 4 * HOUR,
+					by: "owner",
+					status: "done",
+					text: "Verified keyboard navigation and design-system gate.",
+				},
+			],
+			createdAt: now - 1 * DAY,
+			updatedAt: now - 4 * HOUR,
+			closedAt: now - 4 * HOUR,
+		}),
+		make({
+			no: 8,
+			title: "修复侧栏长标题与中文项目名截断问题",
+			status: "done",
+			links: [],
+			body: "统一侧栏项目名与对话标题的截断与提示逻辑。",
+			notes: [
+				{
+					at: now - 12 * HOUR,
+					by: "bot",
+					convId: "cc_dev_sidebar",
+					taskId: "t_sidebar_1",
+					status: "done",
+					text: "已合并并验证 390px 窄屏显示效果。",
+				},
+			],
+			createdAt: now - 2 * DAY,
+			updatedAt: now - 12 * HOUR,
+			closedAt: now - 12 * HOUR,
+		}),
+		make({
+			no: 7,
+			title: "Compare test clocks of wrangler 4.60 and 4.61",
+			status: "done",
+			links: [],
+			body: "Reproduced the wall-clock change in miniflare.",
+			notes: [
+				{
+					at: now - 1 * DAY,
+					by: "bot",
+					convId: "cc_dev_wrangler",
+					taskId: "t_wrangler_1",
+					status: "done",
+					text: "Confirmed 4.61 advances the clock during async worker tests.",
+				},
+			],
+			createdAt: now - 2 * DAY,
+			updatedAt: now - 1 * DAY,
+			closedAt: now - 1 * DAY,
+		}),
+		make({
+			no: 6,
+			title: "Backfill legacy v1 webhook receipts",
+			status: "cancelled",
+			links: [],
+			body: "Evaluated migrating v1 delivery records.",
+			notes: [
+				{
+					at: now - 2 * DAY,
+					by: "owner",
+					status: "cancelled",
+					text: "Not needed on forward-only alpha.",
+				},
+			],
+			createdAt: now - 3 * DAY,
+			updatedAt: now - 2 * DAY,
+			closedAt: now - 2 * DAY,
+		}),
+		make({
+			no: 5,
+			title: "Benchmark SQLite WAL page size at 64 KiB",
+			status: "done",
+			links: [],
+			body: "Measured p95 write latency on the 1-year corpus.",
+			notes: [
+				{
+					at: now - 4 * DAY,
+					by: "bot",
+					status: "done",
+					text: "No measurable win over default 4 KiB pages.",
+				},
+			],
+			createdAt: now - 5 * DAY,
+			updatedAt: now - 4 * DAY,
+			closedAt: now - 4 * DAY,
+		}),
+	];
+
+	return {
+		[PIKA_DEV]: pikaDevItems,
+		[CI_WATCHER]: [],
+		[RELEASE_TRAIN]: [],
+		[PAPER_REVIEWER]: [],
+		[ONCALL_TRIAGE]: [],
+	};
+}
+
 // ---------------------------------------------------------------------------
 // The fixture
 // ---------------------------------------------------------------------------
@@ -855,9 +1170,11 @@ export function buildDesignBotsFixture(home: string, now = Date.now()): DesignBo
 			wh_deploy_failure: [],
 		},
 		botAgents: controlledAgents(home, now),
+		offlineBotAgents: offlineControlledAgents(home, now),
 		botThreads: new Map(),
 		attention,
 		conversations,
 		messages: { [HOME_CHAT]: homeMessages(now) },
+		itemsByBot: designBotItems(now),
 	};
 }

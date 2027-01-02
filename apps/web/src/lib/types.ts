@@ -1506,3 +1506,53 @@ export interface LogicalProject {
 	createdAt: string;
 	updatedAt: string;
 }
+
+export type BotItemStatus = "planned" | "in_progress" | "waiting" | "done" | "cancelled";
+
+export interface BotItemNote {
+	at: number;
+	by: "owner" | "bot" | (string & {});
+	convId?: string;
+	taskId?: string;
+	status: BotItemStatus;
+	text: string;
+}
+
+export interface BotItemSummary {
+	no: number;
+	title: string;
+	status: BotItemStatus;
+	note?: string;
+	links: string[];
+	createdAt: number;
+	updatedAt: number;
+	closedAt?: number;
+}
+
+export interface BotItemDetail extends BotItemSummary {
+	body: string;
+	notes: BotItemNote[];
+}
+
+export interface BotItemsListResponse {
+	items: BotItemSummary[];
+	closed: BotItemSummary[];
+	closedCount: number;
+}
+
+export interface CreateBotItemRequest {
+	requestId: string;
+	title: string;
+	body?: string;
+	status?: BotItemStatus;
+	note?: string;
+	links?: string[];
+}
+
+export interface UpdateBotItemRequest {
+	title?: string;
+	body?: string;
+	status?: BotItemStatus;
+	note?: string;
+	links?: string[];
+}

@@ -12,15 +12,25 @@ export function EmptyState({ title, visual, children }: { title: string; visual?
 	);
 }
 
-export function ErrorState({ error, onRetry }: { error: unknown; onRetry?: () => void }) {
+export function ErrorState({
+	error,
+	onRetry,
+	title = "Something went wrong",
+	retryLabel = "Try again",
+}: {
+	error: unknown;
+	onRetry?: () => void;
+	title?: string;
+	retryLabel?: string;
+}) {
 	const message = error instanceof Error ? error.message : String(error);
 	return (
 		<div className="py-6" data-state="error">
-			<Callout tone="red" title="Something went wrong">
-				<div className="text-ui">{message}</div>
+			<Callout tone="red" title={title}>
+				{message && <div className="text-ui">{message}</div>}
 				{onRetry && (
 					<Button type="button" variant="secondary" size="xs" onClick={onRetry} className="mt-2">
-						Try again
+						{retryLabel}
 					</Button>
 				)}
 			</Callout>
