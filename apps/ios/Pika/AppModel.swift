@@ -294,7 +294,7 @@ final class AppModel {
             ) ?? updatedAt
             if demo.state == .list || demo.state == .account || demo.state == .offline {
                 let memoryDrafts = draftStore as? MemoryDraftStore
-                if let question = items.first(where: { $0.kind == AttentionKind.botQuestion && !$0.options.isEmpty }) {
+                if let question = items.first(where: { $0.isQuestion && !$0.firstQuestionOptionLabels.isEmpty }) {
                     try? memoryDrafts?.save(
                         "两种都要，中文在前，英文折叠在后面",
                         for: address,

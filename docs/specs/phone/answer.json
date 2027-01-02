@@ -2,22 +2,36 @@
   "ok": true,
   "attentionSeq": 15,
   "item": {
-    "id": "q_1",
-    "itemId": "q_1",
+    "id": "ask_1",
+    "itemId": "ask_1",
     "kind": "bot_question",
-    "source": "pika",
+    "source": "conv",
     "state": "resolved",
     "priority": "normal",
-    "attentionSeq": 10,
+    "attentionSeq": 15,
     "projRev": 2,
     "convId": "cc_1",
     "botId": "bot_1",
     "title": "Which inbox should I clean?",
-    "body": "Two inboxes match your rule.",
-    "resolution": "Work",
-    "expiresAt": 1767003600000,
     "createdAt": 1767000000000,
     "updatedAt": 1767000001000,
-    "resolvedAt": 1767000001000
+    "resolvedAt": 1767000001000,
+    "questions": [
+      {
+        "question": "Which inbox should I clean?",
+        "options": [
+          {
+            "label": "Work",
+            "detail": "Archive messages older than 30 days"
+          },
+          {
+            "label": "Personal"
+          }
+        ]
+      }
+    ],
+    "answers": ["Work"],
+    "answeredFrom": "phone",
+    "delivery": "pending"
   }
 }

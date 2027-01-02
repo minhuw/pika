@@ -129,7 +129,7 @@ struct NeedsRowView: View {
 
     @ViewBuilder
     private var bodyText: some View {
-        if item.kind == AttentionKind.hostApproval || item.kind == AttentionKind.botQuestion,
+        if item.kind == AttentionKind.hostApproval || item.isQuestion,
            let body = cleaned(item.body) {
             Text(body)
                 .font(.subheadline)
@@ -145,8 +145,12 @@ struct NeedsRowView: View {
             if let timeLeft { return (timeLeft, true) }
             return nil
         case AttentionKind.botQuestion:
-            if let itemNo = item.boardItemNo { return ("Item \(itemNo)", false) }
+            if let itemNo = item.item?.no { return ("Item \(itemNo)", false) }
             if let timeLeft { return (timeLeft, true) }
+            return nil
+        case AttentionKind.agentQuestion:
+            if item.agent?.online == false { return ("Machine offline", true) }
+            if let name = cleaned(item.agent?.name) { return (name, false) }
             return nil
         default:
             if let body = cleaned(item.body) { return (body, false) }
@@ -177,8 +181,8 @@ struct NeedsRowView: View {
 
     @ViewBuilder
     private var questionSection: some View {
-        if item.kind == AttentionKind.botQuestion {
-            let options = item.options
+        if item.isQuestion {
+            let options = item.firstQuestionOptionLabels
             let draftText = cleaned(draft)
             if !options.isEmpty || draftText != nil {
                 VStack(alignment: .leading, spacing: 10) {
@@ -251,10 +255,18 @@ struct NeedsRowView: View {
         if let timeLeft {
             parts.append(timeLeft)
         }
-        if let itemNo = item.boardItemNo {
+        if let itemNo = item.item?.no {
             parts.append("Item \(itemNo)")
         }
-        if let body = cleaned(item.body), item.iconIsRed || item.kind == AttentionKind.botQuestion {
+        if item.kind == AttentionKind.agentQuestion {
+            if let name = cleaned(item.agent?.name) {
+                parts.append(name)
+            }
+            if item.agent?.online == false {
+                parts.append("Machine offline")
+            }
+        }
+        if let body = cleaned(item.body), item.iconIsRed || item.isQuestion {
             parts.append(body)
         }
         if item.state != "open" {
@@ -289,7 +301,7 @@ extension AttentionItem {
     var symbolName: String {
         switch kind {
         case AttentionKind.hostApproval: return "exclamationmark.shield"
-        case AttentionKind.botQuestion: return "questionmark.circle"
+        case AttentionKind.botQuestion, AttentionKind.agentQuestion: return "questionmark.circle"
         case AttentionKind.botMemoryProposal: return "bookmark"
         case AttentionKind.docProposal, AttentionKind.docMention: return "doc.text"
         case AttentionKind.botFailure: return "exclamationmark.triangle"

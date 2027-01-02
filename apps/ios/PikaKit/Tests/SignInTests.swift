@@ -164,7 +164,7 @@ final class SignInTests: XCTestCase {
         let items = try XCTUnwrap(result?.items)
         XCTAssertEqual(items.count, 5)
         XCTAssertEqual(items.map(\.kind), ["host_approval", "bot_question", "bot_memory_proposal", "doc_proposal", "bot_failure"])
-        XCTAssertEqual(items[1].options, ["中文", "English"])
+        XCTAssertEqual(items[1].firstQuestionOptionLabels, ["中文", "English"])
 
         let listRequest = try XCTUnwrap(standIn.recordedRequests().last { $0.url.path == "/u/alice/api/v1/attention" })
         XCTAssertEqual(listRequest.method, "GET")

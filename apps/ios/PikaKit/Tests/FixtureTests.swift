@@ -66,6 +66,8 @@ final class FixtureTests: XCTestCase {
             "attention-list",
             "attention-list-page",
             "item-question",
+            "item-question-answered",
+            "item-agent-question",
             "item-approval-open",
             "item-approval-remote",
             "item-approval-too-large",
@@ -163,9 +165,14 @@ final class FixtureTests: XCTestCase {
             from: Data(contentsOf: fixturesDirectory.appendingPathComponent("item-question.json"))
         )
         XCTAssertEqual(question.item.kind, "bot_question")
+        XCTAssertEqual(question.item.source, "conv")
+        XCTAssertEqual(question.item.convId, "cc_1")
         XCTAssertEqual(question.item.title, "Which inbox should I clean?")
-        XCTAssertEqual(question.item.body, "Two inboxes match your rule.")
-        XCTAssertEqual(question.item.options, ["Work", "Personal"])
+        XCTAssertNil(question.item.body)
+        XCTAssertEqual(question.item.questions?.count, 1)
+        XCTAssertEqual(question.item.firstQuestionOptionLabels, ["Work", "Personal"])
+        XCTAssertEqual(question.item.questions?.first?.options.first?.detail, "Archive messages older than 30 days")
+        XCTAssertNil(question.item.metadata)
         XCTAssertNil(question.call)
         XCTAssertFalse(question.phoneApprove.allowed)
         XCTAssertEqual(question.phoneApprove.code, "approval_check_unavailable")
@@ -244,43 +251,76 @@ final class FixtureTests: XCTestCase {
         XCTAssertEqual(list.items[0].botName, "Release Bot")
         XCTAssertEqual(list.items[0].body, "pika/pika, fix/relay-busy into main")
         let question = list.items[1]
-        XCTAssertTrue(question.isBoardQuestion)
-        XCTAssertEqual(question.boardItemNo, "12")
-        XCTAssertEqual(question.options, ["中文", "English"])
+        XCTAssertEqual(question.source, "conv")
+        XCTAssertEqual(question.convId, "cc_docs")
+        XCTAssertEqual(question.item?.no, 12)
+        XCTAssertEqual(question.item?.title, "0.12.1 发布说明")
+        XCTAssertEqual(question.firstQuestionOptionLabels, ["中文", "English"])
         XCTAssertEqual(list.items[4].botName, "Ops Bot")
         XCTAssertEqual(list.items[4].body, "the provider refused twice (529)")
     }
 
-    func testOptionsBelongOnlyToBoardQuestions() throws {
-        let plain = AttentionItem(
-            itemId: "att-question",
-            kind: "bot_question",
+    func testQuestionCarriesItsOptionsAndAnswers() throws {
+        // Answered bot question fixture
+        let answered = try JSONDecoder().decode(
+            AttentionItemDetailResponse.self,
+            from: Data(contentsOf: fixturesDirectory.appendingPathComponent("item-question-answered.json"))
+        )
+        XCTAssertEqual(answered.item.kind, AttentionKind.botQuestion)
+        XCTAssertEqual(answered.item.state, "resolved")
+        XCTAssertEqual(answered.item.questions?.count, 1)
+        XCTAssertEqual(answered.item.answers, ["Work"])
+        XCTAssertEqual(answered.item.answeredFrom, "phone")
+        XCTAssertEqual(answered.item.delivery, "delivered")
+        XCTAssertEqual(answered.item.item, QuestionItemRef(no: 12, title: "Clean up inbox rules"))
+
+        // Agent question fixture (Commit 16)
+        let agent = try JSONDecoder().decode(
+            AttentionItemDetailResponse.self,
+            from: Data(contentsOf: fixturesDirectory.appendingPathComponent("item-agent-question.json"))
+        )
+        XCTAssertEqual(agent.item.kind, AttentionKind.agentQuestion)
+        XCTAssertTrue(agent.item.isQuestion)
+        XCTAssertEqual(agent.item.source, "node")
+        XCTAssertEqual(agent.item.nodeId, "node_1")
+        XCTAssertEqual(agent.item.firstQuestionOptionLabels, ["Work", "Personal"])
+        XCTAssertEqual(
+            agent.item.agent,
+            QuestionAgentRef(
+                nodeId: "node_1",
+                agentId: "agent_1",
+                requestId: "req_1",
+                name: "Mail Agent",
+                online: true
+            )
+        )
+
+        // Answer resolve fixture
+        let reply = try JSONDecoder().decode(
+            AnswerReply.self,
+            from: Data(contentsOf: fixturesDirectory.appendingPathComponent("answer.json"))
+        )
+        XCTAssertTrue(reply.ok)
+        XCTAssertEqual(reply.item.answers, ["Work"])
+        XCTAssertEqual(reply.item.answeredFrom, "phone")
+        XCTAssertEqual(reply.item.delivery, "pending")
+
+        // Legacy bot_question row without `questions` falls back to one entry with body/title and no options.
+        let legacy = AttentionItem(
+            itemId: "legacy_q",
+            kind: AttentionKind.botQuestion,
             source: "conv",
             attentionSeq: 1,
             convId: "cc_1",
-            title: "A conversation question",
-            metadata: .object(["options": .array([.string("Yes"), .string("No")])]),
+            title: "Fallback title",
+            body: "Detailed body question?",
             createdAt: 1
         )
-        XCTAssertFalse(plain.isBoardQuestion)
-        XCTAssertEqual(plain.options, [])
-        XCTAssertNil(plain.boardItemNo)
-
-        let board = AttentionItem(
-            itemId: "bot_item_ask:bot_x:12:ask_1",
-            kind: "bot_question",
-            source: "pika",
-            attentionSeq: 2,
-            title: "Board question",
-            metadata: .object([
-                "itemNo": .number(12),
-                "options": .array([.string(" A "), .string(""), .string("B"), .string("C"), .string("D"), .string("E")]),
-            ]),
-            createdAt: 2
+        XCTAssertEqual(
+            legacy.effectiveQuestions,
+            [QuestionEntry(question: "Detailed body question?", options: [])]
         )
-        XCTAssertTrue(board.isBoardQuestion)
-        XCTAssertEqual(board.boardItemNo, "12")
-        XCTAssertEqual(board.options, ["A", "B", "C", "D"])
+        XCTAssertEqual(legacy.firstQuestionOptionLabels, [])
     }
 }
 

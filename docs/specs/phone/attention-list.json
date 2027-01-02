@@ -27,25 +27,33 @@
       "expiresAt": 1767371520000
     },
     {
-      "id": "bot_item_ask:bot_wendang:12:ask_7f3a",
-      "itemId": "bot_item_ask:bot_wendang:12:ask_7f3a",
+      "id": "ask_7f3a",
+      "itemId": "ask_7f3a",
       "kind": "bot_question",
-      "source": "pika",
+      "source": "conv",
       "state": "open",
       "priority": "high",
       "attentionSeq": 102,
       "projRev": 1,
+      "convId": "cc_docs",
       "botId": "bot_wendang",
       "botName": "文档助手",
       "title": "发布说明先写中文还是英文？",
-      "metadata": {
-        "itemNo": 12,
-        "askId": "ask_7f3a",
-        "askedInConvId": "cc_docs",
-        "options": ["中文", "English"]
-      },
       "createdAt": 1767357120000,
-      "updatedAt": 1767357120000
+      "updatedAt": 1767357120000,
+      "questions": [
+        {
+          "question": "发布说明先写中文还是英文？",
+          "options": [
+            { "label": "中文" },
+            { "label": "English" }
+          ]
+        }
+      ],
+      "item": {
+        "no": 12,
+        "title": "0.12.1 发布说明"
+      }
     },
     {
       "id": "att-memory-commit-message",

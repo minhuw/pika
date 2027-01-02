@@ -112,6 +112,7 @@ fn phone_fixtures_round_trip() {
         "attention-list.json",
         "attention-list-page.json",
         "item-question.json",
+        "item-question-answered.json",
         "item-agent-question.json",
         "item-approval-open.json",
         "item-approval-remote.json",

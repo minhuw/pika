@@ -81,6 +81,116 @@ public enum JSONValue: Codable, Equatable, Sendable {
     }
 }
 
+/// One selectable option of a `bot_question` or `agent_question` (`crates/pika-backend/src/questions.rs`).
+public struct QuestionOption: Codable, Equatable, Hashable, Sendable {
+    public let label: String
+    public let detail: String?
+
+    public init(label: String, detail: String? = nil) {
+        self.label = label
+        self.detail = detail
+    }
+}
+
+/// One question entry (1 to 3 per item) with 0 or 2 to 4 options.
+public struct QuestionEntry: Codable, Equatable, Hashable, Sendable {
+    public let question: String
+    public let options: [QuestionOption]
+
+    enum CodingKeys: String, CodingKey {
+        case question
+        case options
+    }
+
+    public init(question: String, options: [QuestionOption] = []) {
+        self.question = question
+        self.options = options
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.question = try container.decode(String.self, forKey: .question)
+        self.options = try container.decodeIfPresent([QuestionOption].self, forKey: .options) ?? []
+    }
+}
+
+/// Optional Bot Board item named by a question (`item: { no, title? }`).
+public struct QuestionItemRef: Codable, Equatable, Hashable, Sendable {
+    public let no: Int64
+    public let title: String?
+
+    public init(no: Int64, title: String? = nil) {
+        self.no = no
+        self.title = title
+    }
+}
+
+/// The Agent and live online status behind an `agent_question` (`crates/pika-backend/src/questions.rs`).
+public struct QuestionAgentRef: Codable, Equatable, Hashable, Sendable {
+    public let nodeId: String
+    public let agentId: String
+    public let requestId: String
+    public let name: String?
+    public let online: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case nodeId
+        case agentId
+        case requestId
+        case name
+        case online
+    }
+
+    public init(
+        nodeId: String,
+        agentId: String,
+        requestId: String,
+        name: String? = nil,
+        online: Bool = false
+    ) {
+        self.nodeId = nodeId
+        self.agentId = agentId
+        self.requestId = requestId
+        self.name = name
+        self.online = online
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.nodeId = try container.decode(String.self, forKey: .nodeId)
+        self.agentId = try container.decode(String.self, forKey: .agentId)
+        self.requestId = try container.decode(String.self, forKey: .requestId)
+        self.name = try container.decodeIfPresent(String.self, forKey: .name)
+        self.online = try container.decodeIfPresent(Bool.self, forKey: .online) ?? false
+    }
+}
+
+/// A crossed answer that lost the race on an `agent_question` (`unused: { answers, from?, cancelled? }`).
+public struct QuestionUnusedAnswer: Codable, Equatable, Hashable, Sendable {
+    public let answers: [String]
+    public let from: String?
+    public let cancelled: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case answers
+        case from
+        case cancelled
+    }
+
+    public init(answers: [String] = [], from: String? = nil, cancelled: Bool = false) {
+        self.answers = answers
+        self.from = from
+        self.cancelled = cancelled
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.answers = try container.decodeIfPresent([String].self, forKey: .answers) ?? []
+        self.from = try container.decodeIfPresent(String.self, forKey: .from)
+        self.cancelled = try container.decodeIfPresent(Bool.self, forKey: .cancelled) ?? false
+    }
+}
+
 /// The subset of `AttentionItemView` (`docs/specs/phone/attention-list.json`) the app reads.
 /// Unknown fields are ignored by `Codable` so a newer server stays readable.
 public struct AttentionItem: Codable, Equatable, Sendable, Identifiable {
@@ -91,6 +201,7 @@ public struct AttentionItem: Codable, Equatable, Sendable, Identifiable {
     public let attentionSeq: Int64
     public let convId: String?
     public let botId: String?
+    public let nodeId: String?
     public let toolName: String?
     public let title: String?
     public let body: String?
@@ -102,6 +213,13 @@ public struct AttentionItem: Codable, Equatable, Sendable, Identifiable {
     public let expiresAt: Int64?
     public let resolvedAt: Int64?
     public let botName: String?
+    public let questions: [QuestionEntry]?
+    public let answers: [String]?
+    public let answeredFrom: String?
+    public let delivery: String?
+    public let item: QuestionItemRef?
+    public let agent: QuestionAgentRef?
+    public let unused: QuestionUnusedAnswer?
 
     public var id: String { itemId }
 
@@ -113,6 +231,7 @@ public struct AttentionItem: Codable, Equatable, Sendable, Identifiable {
         attentionSeq: Int64,
         convId: String? = nil,
         botId: String? = nil,
+        nodeId: String? = nil,
         toolName: String? = nil,
         title: String? = nil,
         body: String? = nil,
@@ -123,7 +242,14 @@ public struct AttentionItem: Codable, Equatable, Sendable, Identifiable {
         createdAt: Int64,
         expiresAt: Int64? = nil,
         resolvedAt: Int64? = nil,
-        botName: String? = nil
+        botName: String? = nil,
+        questions: [QuestionEntry]? = nil,
+        answers: [String]? = nil,
+        answeredFrom: String? = nil,
+        delivery: String? = nil,
+        item: QuestionItemRef? = nil,
+        agent: QuestionAgentRef? = nil,
+        unused: QuestionUnusedAnswer? = nil
     ) {
         self.itemId = itemId
         self.kind = kind
@@ -132,6 +258,7 @@ public struct AttentionItem: Codable, Equatable, Sendable, Identifiable {
         self.attentionSeq = attentionSeq
         self.convId = convId
         self.botId = botId
+        self.nodeId = nodeId
         self.toolName = toolName
         self.title = title
         self.body = body
@@ -143,6 +270,13 @@ public struct AttentionItem: Codable, Equatable, Sendable, Identifiable {
         self.expiresAt = expiresAt
         self.resolvedAt = resolvedAt
         self.botName = botName
+        self.questions = questions
+        self.answers = answers
+        self.answeredFrom = answeredFrom
+        self.delivery = delivery
+        self.item = item
+        self.agent = agent
+        self.unused = unused
     }
 
     /// Keeps the bot name the app already knows when a newer reply omits it (section E).
@@ -157,6 +291,7 @@ public struct AttentionItem: Codable, Equatable, Sendable, Identifiable {
             attentionSeq: attentionSeq,
             convId: convId,
             botId: botId,
+            nodeId: nodeId,
             toolName: toolName,
             title: title,
             body: body,
@@ -167,7 +302,14 @@ public struct AttentionItem: Codable, Equatable, Sendable, Identifiable {
             createdAt: createdAt,
             expiresAt: expiresAt,
             resolvedAt: resolvedAt,
-            botName: oldName
+            botName: oldName,
+            questions: questions,
+            answers: answers,
+            answeredFrom: answeredFrom,
+            delivery: delivery,
+            item: item,
+            agent: agent,
+            unused: unused
         )
     }
 }
@@ -426,6 +568,7 @@ public struct AttentionListResponse: Codable, Equatable, Sendable {
 public enum AttentionKind {
     public static let hostApproval = "host_approval"
     public static let botQuestion = "bot_question"
+    public static let agentQuestion = "agent_question"
     public static let botNeed = "bot_need"
     public static let botMemoryProposal = "bot_memory_proposal"
     public static let isolatedQuotaFull = "isolated_quota_full"
@@ -437,36 +580,32 @@ public enum AttentionKind {
 }
 
 extension AttentionItem {
-    /// A Board question (RFC-018 §3.2-3.4): only it carries `metadata.options` and the `Item N` label.
-    public var isBoardQuestion: Bool {
-        kind == AttentionKind.botQuestion
-            && source == "pika"
-            && convId == nil
-            && itemId.hasPrefix("bot_item_ask:")
+    /// True for both Bot questions and Agent questions (`bot_question` and `agent_question`).
+    public var isQuestion: Bool {
+        kind == AttentionKind.botQuestion || kind == AttentionKind.agentQuestion
     }
 
-    public var boardItemNo: String? {
-        guard isBoardQuestion, let metadata = metadata?.objectValue else { return nil }
-        if let number = metadata["itemNo"]?.intValue { return String(number) }
-        if let text = metadata["itemNo"]?.stringValue {
-            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-            return trimmed.isEmpty ? nil : trimmed
+    /// Effective question entries: `questions` when present and non-empty, else one legacy entry
+    /// built from `body` (or `title`) with no options (`crates/pika-backend/src/questions.rs`).
+    public var effectiveQuestions: [QuestionEntry] {
+        if let questions, !questions.isEmpty {
+            return questions
         }
-        return nil
+        guard isQuestion else { return [] }
+        let bodyText = body?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let titleText = title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let fallback = !bodyText.isEmpty ? bodyText : titleText
+        return [QuestionEntry(question: fallback, options: [])]
     }
 
-    /// Up to four non-empty choices of a Board question; choices in any other question are ignored.
-    public var options: [String] {
-        guard isBoardQuestion,
-              let values = metadata?.objectValue?["options"]?.arrayValue
+    /// Non-empty labels of the first question's options, used for compact list rows.
+    public var firstQuestionOptionLabels: [String] {
+        guard isQuestion,
+              let options = questions?.first?.options
         else { return [] }
-        return Array(
-            values
-                .compactMap(\.stringValue)
-                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-                .filter { !$0.isEmpty }
-                .prefix(4)
-        )
+        return options
+            .map { $0.label.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
     }
 
     public var displayTitle: String {
@@ -478,6 +617,7 @@ extension AttentionItem {
         switch kind {
         case AttentionKind.hostApproval: return "Approval"
         case AttentionKind.botQuestion: return "Question"
+        case AttentionKind.agentQuestion: return "Question from agent"
         case AttentionKind.botMemoryProposal: return "Memory"
         case AttentionKind.botNeed: return "Request"
         case AttentionKind.docProposal, AttentionKind.docMention: return "Document"
