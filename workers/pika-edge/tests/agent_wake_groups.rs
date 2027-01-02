@@ -171,6 +171,7 @@ fn ingest_with_epoch(
                     summary: Some(summary.into()),
                     event_type: Some(event_type.into()),
                     agent_id: Some(agent_id.into()),
+                    question: None,
                     usage: None,
                 },
                 h.clock.now_ms(),
@@ -199,14 +200,14 @@ fn claim(h: &WorkerHarness) -> Option<catalog::AgentWakeGroup> {
 }
 
 fn settle_group(h: &WorkerHarness, group: &catalog::AgentWakeGroup, status: &str) {
-    let settled = settle_cloud_agent_wake_group_status_tx(
+    let handed = settle_cloud_agent_wake_group_status_tx(
         &h.meta,
         &group.rows,
         status,
         h.clock.now_ms(),
     )
     .unwrap();
-    assert!(settled, "expected the group to settle");
+    assert!(handed.is_empty(), "no Agent question rows in these groups");
 }
 
 fn pending(h: &WorkerHarness) -> Vec<catalog::CloudAgentInboxRow> {

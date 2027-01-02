@@ -2109,6 +2109,7 @@ pub const CONVERSATION_RUNTIME_TOOLS: &[&str] = &[
     // Bot Control & Wait
     "bot_ask",
     "bot_item",
+    "agent_answer",
     "bot_propose_memory",
     "wait_create",
     "wait_cancel",
@@ -2188,6 +2189,7 @@ pub const ALL_DECLARED_TOOLS: &[&str] = &[
     // Bot Control & Wait
     "bot_ask",
     "bot_item",
+    "agent_answer",
     "bot_propose_memory",
     "wait_create",
     "wait_cancel",
@@ -2300,6 +2302,7 @@ pub fn tool_to_capability(
         // Bot Control & Wait (`pika-conv`)
         "bot_ask" | "bot_propose_memory" => Ok(req(&[BotReportNeed])),
         "bot_item" => Ok(req(&[MemoryBotWrite])),
+        "agent_answer" => Ok(req(&[AgentRead])),
         "wait_create" => match hint.wait_kind {
             Some(WaitKind::NodeOnline) => Ok(req(&[WaitManage, NodeCapabilities])),
             Some(WaitKind::Timer) | None => Ok(req(&[WaitManage])),

@@ -27,7 +27,7 @@ use pika_core::util::format_iso_ms;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
-pub use ask::ask_owner;
+pub use ask::{answer_agent_question_tool, ask_owner};
 pub use crud::{
     BotProjectGrantRequest, CreateAutomationRequest, CreateBotRequest, MoveBotRequest,
     PatchAutomationRequest, PatchBotRequest, RecordBotUsageRequest, ResolveNeedRequest,
@@ -768,11 +768,11 @@ pub struct BotAttentionView {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub body: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub frozen_policy_target: Option<Box<serde_json::value::RawValue>>,
+    pub frozen_policy_target: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub target_summary: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub metadata: Option<Box<serde_json::value::RawValue>>,
+    pub metadata: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub resolution: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -781,62 +781,54 @@ pub struct BotAttentionView {
     pub updated_at: i64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub resolved_at: Option<i64>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub questions: Vec<crate::questions::Question>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub answers: Option<Vec<String>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub answered_from: Option<String>,
+    #[serde(flatten)]
+    pub question: crate::questions::QuestionView,
 }
 
-impl From<&AttentionItemRow> for BotAttentionView {
-    fn from(row: &AttentionItemRow) -> Self {
-        let row = crate::handlers::attention_routes::without_search_query(row);
-        let answered = crate::questions::answered_of(&row);
-        let questions = if row.kind == "bot_question" {
-            crate::questions::questions_of(&row)
+impl BotAttentionView {
+    /// The same question fields as `AttentionItemView` (`fill_question`), so a question has one
+    /// shape in every route. A question row never shows its stored `resolution` JSON: an answered
+    /// one shows the joined answers, a dismissed or cancelled one shows none.
+    pub fn from_row(
+        r: &dyn pika_core::traits::MetaRead,
+        row: &AttentionItemRow,
+    ) -> anyhow::Result<Self> {
+        let mut attention = crate::handlers::attention_routes::AttentionItemView::from(row);
+        crate::questions::fill_question(r, row, &mut attention)?;
+        let resolution = if matches!(row.kind.as_str(), "bot_question" | "agent_question") {
+            crate::questions::answered_of(row)
+                .filter(|answered| !answered.cancelled && !answered.answers.is_empty())
+                .map(|answered| answered.answers.join(", "))
         } else {
-            Vec::new()
+            attention.resolution
         };
-        Self {
-            id: row.item_id.clone(),
-            item_id: row.item_id.clone(),
-            kind: row.kind.clone(),
-            source: row.source.clone(),
-            state: row.state.clone(),
-            status: row.state.clone(),
-            priority: row.priority.clone(),
-            attention_seq: row.attention_seq,
-            proj_rev: row.proj_rev,
-            conv_id: row.conv_id.clone(),
-            bot_id: row.bot_id.clone(),
-            node_id: row.node_id.clone(),
-            doc_id: row.doc_id.clone(),
-            tool_name: row.tool_name.clone(),
-            title: row.title.clone(),
-            body: row.body.clone(),
-            frozen_policy_target: row
-                .frozen_policy_target_json
-                .as_deref()
-                .map(raw_json_or_obj),
-            target_summary: row.target_summary.clone(),
-            metadata: row.metadata_json.as_deref().map(raw_json_or_obj),
-            resolution: if row.kind == "bot_question" {
-                answered
-                    .as_ref()
-                    .map(|a| a.answers.join(", "))
-                    .or_else(|| row.resolution.clone())
-            } else {
-                row.resolution.clone()
-            },
-            expires_at: row.expires_at,
-            created_at: row.created_at,
-            updated_at: row.updated_at,
-            resolved_at: row.resolved_at,
-            questions,
-            answers: answered.as_ref().map(|a| a.answers.clone()),
-            answered_from: answered.and_then(|a| a.from),
-        }
+        Ok(Self {
+            id: attention.id,
+            item_id: attention.item_id,
+            kind: attention.kind,
+            source: attention.source,
+            state: attention.state.clone(),
+            status: attention.state,
+            priority: attention.priority,
+            attention_seq: attention.attention_seq,
+            proj_rev: attention.proj_rev,
+            conv_id: attention.conv_id,
+            bot_id: attention.bot_id,
+            node_id: attention.node_id,
+            doc_id: attention.doc_id,
+            tool_name: attention.tool_name,
+            title: attention.title,
+            body: attention.body,
+            frozen_policy_target: attention.frozen_policy_target,
+            target_summary: attention.target_summary,
+            metadata: attention.metadata,
+            resolution,
+            expires_at: attention.expires_at,
+            created_at: attention.created_at,
+            updated_at: attention.updated_at,
+            resolved_at: attention.resolved_at,
+            question: attention.question,
+        })
     }
 }
 
@@ -862,8 +854,11 @@ pub(crate) fn webhook_row_to_json(row: &BotWebhookV2Row, ingest_base: &str) -> V
     to_view_value(BotWebhookView::from_row(row, ingest_base))
 }
 
-pub(crate) fn attention_row_to_json(row: &AttentionItemRow) -> Value {
-    to_view_value(BotAttentionView::from(row))
+pub(crate) fn attention_row_to_json(
+    r: &dyn pika_core::traits::MetaRead,
+    row: &AttentionItemRow,
+) -> anyhow::Result<Value> {
+    Ok(to_view_value(BotAttentionView::from_row(r, row)?))
 }
 
 pub(crate) fn load_bot_counts_map(

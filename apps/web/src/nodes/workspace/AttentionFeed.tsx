@@ -50,6 +50,7 @@ const KIND_LABELS: Record<AttentionItemKind, string> = {
 	node_offline: "Machine offline",
 	doc_proposal: "Document proposal",
 	doc_mention: "Document mention",
+	agent_question: "Question from agent",
 };
 
 const FAILURE_KINDS: ReadonlySet<AttentionItemKind> = new Set(["bot_failure", "node_offline"]);

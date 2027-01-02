@@ -1146,6 +1146,8 @@ CREATE INDEX IF NOT EXISTS idx_attention_items_bot_state
     ON attention_items(bot_id, state) WHERE bot_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_attention_items_conv
     ON attention_items(conv_id) WHERE conv_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_attention_items_agent_question_due
+    ON attention_items(state, created_at ASC, item_id ASC) WHERE kind = 'agent_question';
 
 CREATE TABLE IF NOT EXISTS attention_closed (
     item_id TEXT PRIMARY KEY,
@@ -1264,11 +1266,18 @@ CREATE INDEX IF NOT EXISTS idx_relay_cloud_deliveries_rate
     ON relay_cloud_deliveries(bot_id, room, created_at DESC);
 "#;
 
-/// Index on `attention_items(attention_seq ASC, item_id ASC)` created strictly AFTER the
-/// PRAGMA-free additive column migration `migration:attention_v2_cols` in `init_schema`.
+/// Indexes on `attention_items` that name v2 columns (`attention_seq`, `node_id`), created
+/// strictly AFTER the PRAGMA-free additive column migration `migration:attention_v2_cols` in
+/// `init_schema`.
 pub const ATTENTION_ITEMS_SEQ_INDEX_SQL: &str = r#"
 CREATE INDEX IF NOT EXISTS idx_attention_items_seq
     ON attention_items(attention_seq ASC, item_id ASC);
+CREATE INDEX IF NOT EXISTS idx_attention_items_bot_question
+    ON attention_items(bot_id, attention_seq DESC, item_id DESC)
+    WHERE kind = 'bot_question';
+CREATE INDEX IF NOT EXISTS idx_attention_items_agent_question_node
+    ON attention_items(node_id, state, updated_at ASC, item_id ASC)
+    WHERE kind = 'agent_question';
 "#;
 
 /// Migration 2 (`migration:projects_mn_backfill`): logical `projects` + M:N `project_repos`.

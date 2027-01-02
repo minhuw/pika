@@ -11,6 +11,7 @@ use crate::traits::{MAX_BIND_PARAMS, MetaTx, RowCursor, SqlVal, assert_bind_limi
 #[macro_use]
 mod macros;
 
+mod agent_questions;
 mod agent_reads;
 mod bot_items;
 mod bots;
@@ -35,6 +36,14 @@ pub struct BoundedSweepResult {
     pub has_more: bool,
 }
 
+pub use agent_questions::{
+    AGENT_QUESTION_ITEM_ID_PREFIX, AGENT_QUESTION_OWNER_AFTER_MS, AgentQuestionAnswerOutcome,
+    RecordAgentQuestionParams, agent_question_for_wake, agent_question_item_id,
+    agent_question_wake, agent_question_wake_text, answer_agent_question_tx,
+    answered_agent_questions, cancel_agent_questions_of_node_tx, close_agent_question_tx,
+    detach_agent_questions_tx, due_agent_questions, hand_question_to_owner_tx,
+    next_agent_question_due_ms, record_agent_question_tx, with_bot_agent_questions_of_chat,
+};
 pub use agent_reads::{AgentRead, advance_agent_read, agent_reads_since};
 pub use bot_items::{
     BOT_ITEM_STATUSES, BotItemActor, BotItemChange, BotItemError, BotItemNote, BotItemRow,
@@ -46,7 +55,7 @@ pub use bot_items::{
     list_closed_bot_items, list_open_bot_items, questions_of_bot_item, update_bot_item_tx,
 };
 pub use bots::{
-    AGENT_RESULT_WINDOW_MS, AgentWakeGroup, ATTENTION_CLOSED_MAX_ROWS, ATTENTION_CLOSED_PRUNE_BATCH_LIMIT, ATTENTION_CLOSED_RETENTION_MS,
+    AGENT_RESULT_WINDOW_MS, AgentQuestionEventParams, AgentWakeGroup, ATTENTION_CLOSED_MAX_ROWS, ATTENTION_CLOSED_PRUNE_BATCH_LIMIT, ATTENTION_CLOSED_RETENTION_MS,
     ATTENTION_ITEM_KINDS,
     ATTENTION_ITEM_PRIORITIES, ATTENTION_ITEM_SOURCES, ATTENTION_ITEM_STATES, AttentionClosedRow,
     AttentionItemRow, AttentionListFilter, AttentionUpsertOutcome, AttentionUpsertResult,

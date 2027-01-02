@@ -201,6 +201,7 @@ mod tests {
             summary: Some("what the agent did".into()),
             event_type: None,
             agent_id: None,
+            question: None,
             usage: None,
         }
     }

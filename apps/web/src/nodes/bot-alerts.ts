@@ -52,6 +52,7 @@ const ATTENTION_DEFAULT_TITLES: Record<AttentionItemKind, string> = {
 	node_offline: "Machine offline",
 	doc_proposal: "Document proposal",
 	doc_mention: "Document mention",
+	agent_question: "Question from agent",
 };
 
 export function attentionAlertTitle(item: AttentionItem): string {

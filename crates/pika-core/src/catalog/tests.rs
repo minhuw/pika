@@ -266,7 +266,10 @@ fn catalog_schema_initializes_all_tables_and_indexes() {
         "idx_attention_items_state_updated",
         "idx_attention_items_bot_state",
         "idx_attention_items_conv",
+        "idx_attention_items_agent_question_due",
         "idx_attention_items_seq",
+        "idx_attention_items_bot_question",
+        "idx_attention_items_agent_question_node",
         "idx_attention_closed_seq",
         "idx_session_models_sid",
         "idx_session_day_sid",
@@ -860,7 +863,7 @@ fn bots_v2_catalog_crud_slugs_projects_webhooks_and_cascade_delete() {
         assert_eq!(expire_bot_webhook_outbox(tx, t0 + 3_600_000)?, 1);
         assert!(list_pending_bot_webhook_outbox(tx, t0 + 3_600_000, 10)?.is_empty());
 
-        assert!(delete_bot_cascade(tx, "bot_1", t0 + 5_000)?);
+        assert!(delete_bot_cascade(tx, "bot_1", t0 + 5_000)?.0);
         assert!(get_bot_by_id(tx, "bot_1")?.is_none());
         assert!(get_bot_by_slug(tx, "caretaker")?.is_none());
         assert!(list_bot_projects(tx, "bot_1")?.is_empty());
@@ -1428,6 +1431,7 @@ fn cloud_agent_turn_bindings_and_three_sink_inbox_invariants() {
                 summary: Some("seq 2 done".into()),
                 event_type: None,
                 agent_id: None,
+                question: None,
                 usage: Some(CloudAgentEventUsageInput {
                     turn_uuid: "turn_2".into(),
                     usd_micros: 1500,
@@ -1467,6 +1471,7 @@ fn cloud_agent_turn_bindings_and_three_sink_inbox_invariants() {
                 summary: Some("seq 2 done".into()),
                 event_type: None,
                 agent_id: None,
+                question: None,
                 usage: Some(CloudAgentEventUsageInput {
                     turn_uuid: "turn_2".into(),
                     usd_micros: 1500,
@@ -1501,6 +1506,7 @@ fn cloud_agent_turn_bindings_and_three_sink_inbox_invariants() {
                 summary: Some("stale seq 1".into()),
                 event_type: None,
                 agent_id: None,
+                question: None,
                 usage: Some(CloudAgentEventUsageInput {
                     turn_uuid: "turn_1".into(),
                     usd_micros: 500,
@@ -1629,6 +1635,7 @@ fn cloud_agent_event_fallback_promotes_pending_binding_and_blocks_cross_node_spo
                 summary: Some("spoofed".into()),
                 event_type: None,
                 agent_id: None,
+                question: None,
                 usage: None,
             },
             2_000,
@@ -1657,6 +1664,7 @@ fn cloud_agent_event_fallback_promotes_pending_binding_and_blocks_cross_node_spo
                 summary: Some("done via op fallback".into()),
                 event_type: None,
                 agent_id: None,
+                question: None,
                 usage: None,
             },
             2_100,
@@ -1694,6 +1702,7 @@ fn cloud_agent_event_fallback_promotes_pending_binding_and_blocks_cross_node_spo
                 summary: Some("done via admission fallback".into()),
                 event_type: None,
                 agent_id: None,
+                question: None,
                 usage: None,
             },
             2_200,
@@ -2794,7 +2803,7 @@ fn attention_seq_monotonicity_incident_reopen_delete_cascade_and_prune() {
 
         // 4. `delete_bot_cascade` writes `cancelled` tombstones into `attention_closed` with monotonic seq.
         let seq_before_del = get_attention_seq(tx)? as i64;
-        assert!(delete_bot_cascade(tx, "bot_att_1", 3_000)?);
+        assert!(delete_bot_cascade(tx, "bot_att_1", 3_000)?.0);
         let closed_after_del = list_attention_closed_since(tx, seq_before_del, 50)?;
         assert_eq!(closed_after_del.len(), 3);
         assert!(closed_after_del.iter().all(|c| c.closed_state == "cancelled"));
@@ -2828,4 +2837,13 @@ fn attention_seq_monotonicity_incident_reopen_delete_cascade_and_prune() {
         Ok(())
     })
     .unwrap();
+}
+
+/// The web computes the same id (`apps/web/tests/agent-question.test.tsx` has the same value).
+#[test]
+fn agent_question_item_id_is_the_one_the_web_computes() {
+    assert_eq!(
+        agent_question_item_id("node-1", "agent-1", "req-1"),
+        "agentq_c85c1e4e758c98d024706d3bea5ba461e2ea91b4f3331ce2cb9f7b3f31dd8ce4"
+    );
 }

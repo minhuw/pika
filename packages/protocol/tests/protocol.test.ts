@@ -2863,6 +2863,7 @@ describe("unified AttentionItem projection & attention_updated frames", () => {
 			"node_offline",
 			"doc_proposal",
 			"doc_mention",
+			"agent_question",
 		]);
 		expect(ATTENTION_ITEM_STATES).toEqual([
 			"open",
@@ -2875,6 +2876,8 @@ describe("unified AttentionItem projection & attention_updated frames", () => {
 			"unknown",
 			"resolved",
 			"dismissed",
+			"with_bot",
+			"answered",
 		]);
 		expect(ATTENTION_ITEM_SOURCES).toEqual(["conv", "pika", "docs", "node"]);
 		expect(ATTENTION_ITEM_PRIORITIES).toEqual(["normal", "high"]);
@@ -2929,6 +2932,41 @@ describe("unified AttentionItem projection & attention_updated frames", () => {
 		};
 		expect(attentionItemSchema.check(roundTrip(approvalItem))).toBe(true);
 		expect(isAttentionItem(roundTrip(minimalDocProposal))).toBe(true);
+		const agentQuestion: AttentionItem = {
+			id: "agentq_0123456789abcdef",
+			itemId: "agentq_0123456789abcdef",
+			kind: "agent_question",
+			source: "node",
+			state: "with_bot",
+			priority: "normal",
+			attentionSeq: 9,
+			projRev: 1,
+			convId: "cc_bot_1",
+			botId: "bot_1",
+			nodeId: "node_01J9Z3K4M5N6P7Q8R9S0T1V2W3",
+			title: "Which branch?",
+			createdAt: now,
+			updatedAt: now,
+			questions: [{ question: "Which branch?", options: [{ label: "main" }, { label: "feature" }] }],
+			agent: {
+				nodeId: "node_01J9Z3K4M5N6P7Q8R9S0T1V2W3",
+				agentId: "agent_01J9Z3K4M5N6P7Q8R9S0T1V2W3",
+				requestId: "req_01J9Z3K4M5N6P7Q8R9S0T1V2W3",
+				name: "Builder",
+				online: true,
+			},
+		};
+		expect(attentionItemSchema.check(roundTrip(agentQuestion))).toBe(true);
+		expect(isAttentionItem(roundTrip(agentQuestion))).toBe(true);
+		expect(
+			attentionListResponseSchema.check(
+				roundTrip({ attentionSeq: 9, items: [agentQuestion], closed: [], hasMore: false }),
+			),
+		).toBe(true);
+		expect(isAttentionItem(roundTrip({ ...agentQuestion, agent: { ...agentQuestion.agent!, nodeId: "" } }))).toBe(false);
+		expect(isAttentionItem(roundTrip({ ...agentQuestion, agent: { ...agentQuestion.agent!, agentId: "" } }))).toBe(false);
+		expect(isAttentionItem(roundTrip({ ...agentQuestion, agent: { ...agentQuestion.agent!, requestId: "" } }))).toBe(false);
+		expect(isAttentionItem(roundTrip({ ...agentQuestion, agent: { nodeId: "node_1", agentId: "agent_1", requestId: "req_1", online: true } }))).toBe(true);
 		expectPred(isAttentionItem, [approvalItem, minimalDocProposal], [
 			{ ...minimalDocProposal, kind: "unknown_kind" },
 			{ ...minimalDocProposal, source: "unknown_source" },

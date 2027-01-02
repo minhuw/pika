@@ -960,7 +960,8 @@ pub fn check_token_scope(scope: TokenScope, op: &OwnerOperation<'_>) -> ScopeDec
                 ("POST", Some(RouteId::OwnerAttentionResolve)) => match op.resolve {
                     None => ScopeDecision::NeedsBody,
                     Some(("approve" | "deny", "host_approval"))
-                    | Some(("answer" | "dismiss", "bot_question")) => ScopeDecision::Allow,
+                    | Some(("answer" | "dismiss", "bot_question"))
+                    | Some(("answer" | "dismiss", "agent_question")) => ScopeDecision::Allow,
                     _ => ScopeDecision::Deny,
                 },
                 _ => ScopeDecision::Deny,
@@ -2334,7 +2335,9 @@ mod tests {
             };
             let expected = if matches!(
                 (action, kind),
-                ("approve" | "deny", "host_approval") | ("answer" | "dismiss", "bot_question")
+                ("approve" | "deny", "host_approval")
+                    | ("answer" | "dismiss", "bot_question")
+                    | ("answer" | "dismiss", "agent_question")
             ) {
                 ScopeDecision::Allow
             } else {
@@ -2365,7 +2368,9 @@ mod tests {
                 );
                 let expected = if matches!(
                     (action, kind),
-                    ("approve" | "deny", "host_approval") | ("answer" | "dismiss", "bot_question")
+                    ("approve" | "deny", "host_approval")
+                    | ("answer" | "dismiss", "bot_question")
+                    | ("answer" | "dismiss", "agent_question")
                 ) {
                     ScopeDecision::Allow
                 } else {

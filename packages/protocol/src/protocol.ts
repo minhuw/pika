@@ -244,6 +244,7 @@ export const ATTENTION_ITEM_KINDS = [
 	"node_offline",
 	"doc_proposal",
 	"doc_mention",
+	"agent_question",
 ] as const;
 export const ATTENTION_ITEM_STATES = [
 	"open",
@@ -256,6 +257,8 @@ export const ATTENTION_ITEM_STATES = [
 	"unknown",
 	"resolved",
 	"dismissed",
+	"with_bot",
+	"answered",
 ] as const;
 export const ATTENTION_ITEM_SOURCES = ["conv", "pika", "docs", "node"] as const;
 export const ATTENTION_ITEM_PRIORITIES = ["normal", "high"] as const;
@@ -1083,6 +1086,21 @@ export const isQuestion = s.guard(questionSchema);
 const questionItemSchema = s.obj({ no: int(1), title: s.opt(str(1 * KiB)) });
 export type QuestionItem = Infer<typeof questionItemSchema>;
 export const isQuestionItem = s.guard(questionItemSchema);
+const questionAgentSchema = s.obj({
+	nodeId: label(256),
+	agentId: label(256),
+	requestId: label(256),
+	name: s.opt(str(1 * KiB)),
+	online: s.bool,
+});
+export type QuestionAgent = Infer<typeof questionAgentSchema>;
+export const isQuestionAgent = s.guard(questionAgentSchema);
+const questionUnusedSchema = s.obj({
+	answers: s.arr(str(32 * KiB), 8),
+	from: s.opt(label(64)),
+});
+export type QuestionUnused = Infer<typeof questionUnusedSchema>;
+export const isQuestionUnused = s.guard(questionUnusedSchema);
 
 const botNeedMetadataSchema = makeSchema<Record<string, unknown>>(v => {
 	if (!isRecord(v)) return false;
@@ -1189,11 +1207,16 @@ export const attentionItemSchema = s.obj({
 	answeredFrom: s.opt(label(64)),
 	delivery: s.opt(questionDeliverySchema),
 	item: s.opt(questionItemSchema),
+	agent: s.opt(questionAgentSchema),
+	unused: s.opt(questionUnusedSchema),
 });
 export type AttentionItem = Infer<typeof attentionItemSchema>;
 export const isAttentionItem = s.guard(attentionItemSchema);
-/** The question fields of an `AttentionItemView` for a `bot_question`. */
-export type QuestionView = Pick<AttentionItem, "questions" | "answers" | "answeredFrom" | "delivery" | "item">;
+/** The question fields of an `AttentionItemView` for a `bot_question` or `agent_question`. */
+export type QuestionView = Pick<
+	AttentionItem,
+	"questions" | "answers" | "answeredFrom" | "delivery" | "item" | "agent" | "unused"
+>;
 
 export const attentionClosedEntrySchema = s.obj({
 	itemId: label(256),

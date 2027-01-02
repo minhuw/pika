@@ -259,3 +259,122 @@ pub fn ask_owner<M: Meta>(
         "state": item.state,
     }))
 }
+
+
+/// Runs the Bot's `agent_answer` tool: answers an Agent's question in its own chat, or passes
+/// it on to the owner when `answers` is absent. Returns `{ itemId, state, answers?,
+/// answeredFrom? }`; nothing changes when the record is not `with_bot`.
+pub fn answer_agent_question_tool<M: Meta>(
+    meta: &M,
+    ws_transport: &dyn WsTransport,
+    clock: &dyn Clock,
+    conv: &CloudConversationRow,
+    args: &Value,
+) -> Result<Value, BotError> {
+    let Some(bot_id) = conv
+        .bot_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|b| !b.is_empty())
+    else {
+        return Err(BotError::with_msg(
+            403,
+            "policy_denied",
+            "agent_answer is only available in Bot conversations",
+        ));
+    };
+    let Some(question) = args
+        .get("question")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Err(bad_request("question is required"));
+    };
+    let answers: Option<Vec<String>> = match args.get("answers") {
+        None | Some(Value::Null) => None,
+        Some(Value::Array(list)) => {
+            let mut cleaned = Vec::with_capacity(list.len());
+            for item in list {
+                let Some(text) = item.as_str() else {
+                    return Err(bad_request("answers must be strings"));
+                };
+                cleaned.push(text.trim().to_owned());
+            }
+            Some(cleaned)
+        }
+        Some(_) => return Err(bad_request("answers must be an array of strings")),
+    };
+    let now_ms = clock.now_ms();
+    let outcome = meta
+        .tx(|tx| -> anyhow::Result<Result<(AttentionItemRow, bool), BotError>> {
+            let Some(row) = catalog::get_attention_item(tx, question)? else {
+                return Ok(Err(BotError::new(404, "not_found")));
+            };
+            if row.kind != "agent_question"
+                || row.conv_id.as_deref() != Some(conv.id.as_str())
+                || row.bot_id.as_deref() != Some(bot_id)
+            {
+                return Ok(Err(BotError::new(404, "not_found")));
+            }
+            if row.state != "with_bot" {
+                return Ok(Ok((row, false)));
+            }
+            if let Some(ref answers) = answers {
+                let questions = crate::questions::questions_of(&row);
+                if answers.len() != questions.len() {
+                    return Ok(Err(bad_request(format!(
+                        "an answer needs one text for each of the {} questions",
+                        questions.len()
+                    ))));
+                }
+                if answers.iter().any(|a| a.is_empty()) {
+                    return Ok(Err(bad_request("an answer must not be empty")));
+                }
+                let bytes = match serde_json::to_vec(answers) {
+                    Ok(bytes) => bytes,
+                    Err(e) => return Ok(Err(BotError::internal(anyhow::Error::new(e)))),
+                };
+                if bytes.len() > crate::questions::MAX_ANSWERS_JSON_BYTES {
+                    return Ok(Err(BotError::new(400, "answer_too_large")));
+                }
+                let outcome = match catalog::answer_agent_question_tx(
+                    tx,
+                    &row.item_id,
+                    Some(answers),
+                    "bot",
+                    now_ms,
+                ) {
+                    Ok(outcome) => outcome,
+                    Err(e) => return Ok(Err(BotError::internal(e))),
+                };
+                Ok(Ok((outcome.item, outcome.changed)))
+            } else {
+                let outcome = match catalog::answer_agent_question_tx(
+                    tx, &row.item_id, None, "bot", now_ms,
+                ) {
+                    Ok(outcome) => outcome,
+                    Err(e) => return Ok(Err(BotError::internal(e))),
+                };
+                Ok(Ok((outcome.item, outcome.changed)))
+            }
+        })
+        .map_err(BotError::internal)?;
+    let (item, changed) = outcome?;
+    if changed {
+        broadcast_attention_item(ws_transport, &item);
+    }
+    let mut response = json!({
+        "itemId": item.item_id,
+        "state": item.state,
+    });
+    if let Some(answered) = crate::questions::answered_of(&item) {
+        if !answered.cancelled && !answered.answers.is_empty() {
+            response["answers"] = json!(answered.answers);
+        }
+        if let Some(from) = answered.from {
+            response["answeredFrom"] = json!(from);
+        }
+    }
+    Ok(response)
+}

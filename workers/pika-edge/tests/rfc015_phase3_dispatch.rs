@@ -15,7 +15,7 @@
 //!   - Enforces `(node_id, session_id)` `max_seen` catalog watermark, skips stale
 //!     `bot_epoch < bot.bot_epoch` wakes while STILL recording append-only `bot_usage_sources` /
 //!     `bot_budget_ledger`, and enqueues fresh wakes with `humanHinted` + `handedOff`.
-//! - `prepare_cloud_agent_wake_admit_body` + `settle_cloud_agent_wake_after_admit_tx`.
+//! - `prepare_cloud_agent_wake_admit_body` + `settle_cloud_agent_wake_group_status_tx`.
 //! - Tri-state `cloudAgentCapability` (`supported` | `unsupported` | `unknown`) + `capabilities`
 //!   in `http_nodes_list` and read-only `GET /api/v1/nodes/:id/cloud-control` (`PUT` -> `405`).
 //! - `ackedNodeIds` / `knownNodeIds` / `offlineNodes` in `pause-status` & `GET /api/v1/bots/:id`
@@ -39,12 +39,10 @@ use pika_backend::ws_hub::{
 use pika_core::catalog::{self, CloudOwnerKind, CloudTrustClass};
 use pika_core::policy::{Actor, AgentExecFloor, ConcreteNodeBounds, ExecutionOrigin, TriggerKind, TrustClass};
 use pika_core::traits::{Clock, Meta};
-use pika_edge::cloud_edge::{
-    InternalAdmitSendOutcome, parse_cloud_agent_dispatch_request_from_conv_body,
-};
+use pika_edge::cloud_edge::parse_cloud_agent_dispatch_request_from_conv_body;
 use pika_edge::durable_object::{
     CloudAgentWakePrep, format_cloud_agent_res_for_rpc, format_owner_assign_response,
-    prepare_cloud_agent_wake_admit_body, settle_cloud_agent_wake_after_admit_tx,
+    prepare_cloud_agent_wake_admit_body, settle_cloud_agent_wake_group_status_tx,
 };
 use serde_json::{Value, json};
 
@@ -1002,15 +1000,14 @@ async fn ws_cloud_agent_event_three_sinks_ack_watermark_stale_epoch_and_wake_adm
     assert!(admit_body["toolEffects"].is_object());
 
     // Transient retry keeps wake pending; Delivered settles wake cleanly.
-    assert!(
-        !settle_cloud_agent_wake_after_admit_tx(
-            &h.meta,
-            &pending[0],
-            InternalAdmitSendOutcome::TransientRetry,
-            h.clock.now_ms(),
-        )
-        .unwrap()
-    );
+    let retry_handed = settle_cloud_agent_wake_group_status_tx(
+        &h.meta,
+        &pending[0..1],
+        "pending",
+        h.clock.now_ms(),
+    )
+    .unwrap();
+    assert!(retry_handed.is_empty());
     assert_eq!(
         h.meta
             .read(|r| catalog::list_pending_cloud_agent_wakes(r, h.clock.now_ms(), 10))
@@ -1018,15 +1015,14 @@ async fn ws_cloud_agent_event_three_sinks_ack_watermark_stale_epoch_and_wake_adm
             .len(),
         1
     );
-    assert!(
-        settle_cloud_agent_wake_after_admit_tx(
-            &h.meta,
-            &pending[0],
-            InternalAdmitSendOutcome::Delivered,
-            h.clock.now_ms(),
-        )
-        .unwrap()
-    );
+    let delivered_handed = settle_cloud_agent_wake_group_status_tx(
+        &h.meta,
+        &pending[0..1],
+        "delivered",
+        h.clock.now_ms(),
+    )
+    .unwrap();
+    assert!(delivered_handed.is_empty());
     assert!(
         h.meta
             .read(|r| catalog::list_pending_cloud_agent_wakes(r, h.clock.now_ms(), 10))

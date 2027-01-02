@@ -709,6 +709,106 @@ pub fn resolve_attention_item<M: Meta>(
                 }
             }
 
+            if existing.kind == "agent_question" {
+                match action {
+                    "answer" => {
+                        let answered = match crate::questions::clean_answer(
+                            &existing,
+                            req.answers.as_deref(),
+                            req.from.as_deref(),
+                        ) {
+                            Ok(answered) => answered,
+                            Err(api) => return Err(tx_err(api)),
+                        };
+                        let place = answered
+                            .from
+                            .as_deref()
+                            .unwrap_or("needs_you")
+                            .to_owned();
+                        if matches!(
+                            existing.state.as_str(),
+                            "answered" | "resolved" | "dismissed" | "cancelled"
+                        ) {
+                            let winner = crate::questions::answered_of(&existing);
+                            let same = winner
+                                .as_ref()
+                                .is_some_and(|w| !w.cancelled && w.answers == answered.answers);
+                            if same
+                                && matches!(existing.state.as_str(), "answered" | "resolved")
+                            {
+                                return Ok((existing, None, true));
+                            }
+                            let mut view = AttentionItemView::from(&existing);
+                            crate::questions::fill_question(tx, &existing, &mut view)?;
+                            let code = if matches!(
+                                existing.state.as_str(),
+                                "answered" | "resolved"
+                            ) && winner.as_ref().is_some_and(|w| !w.cancelled)
+                            {
+                                "already_answered"
+                            } else {
+                                "already_resolved"
+                            };
+                            return Err(tx_err(
+                                ApiError::new(409, code)
+                                    .with_message("attention item is already closed")
+                                    .with_details(json!({ "item": view })),
+                            ));
+                        }
+                        let outcome = catalog::answer_agent_question_tx(
+                            tx,
+                            item_id,
+                            Some(&answered.answers),
+                            &place,
+                            now_ms,
+                        )?;
+                        return Ok((outcome.item, None, !outcome.changed));
+                    }
+                    "dismiss" | "deny" => {
+                        let place = req
+                            .from
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or("needs_you");
+                        if !crate::questions::ANSWER_PLACES.contains(&place) {
+                            return Err(tx_err(ApiError::bad_request(format!(
+                                "unknown answer place {place:?}"
+                            ))));
+                        }
+                        if matches!(
+                            existing.state.as_str(),
+                            "answered" | "resolved" | "dismissed" | "cancelled"
+                        ) {
+                            let winner = crate::questions::answered_of(&existing);
+                            if existing.state == "dismissed"
+                                || existing.state == "cancelled"
+                                || (existing.state == "answered"
+                                    && winner.as_ref().is_some_and(|w| w.cancelled))
+                            {
+                                return Ok((existing, None, true));
+                            }
+                            let mut view = AttentionItemView::from(&existing);
+                            crate::questions::fill_question(tx, &existing, &mut view)?;
+                            return Err(tx_err(
+                                ApiError::new(409, "already_resolved")
+                                    .with_message("attention item is already answered")
+                                    .with_details(json!({ "item": view })),
+                            ));
+                        }
+                        let outcome = catalog::answer_agent_question_tx(
+                            tx, item_id, None, place, now_ms,
+                        )?;
+                        return Ok((outcome.item, None, !outcome.changed));
+                    }
+                    _ => {
+                        return Err(tx_err(ApiError::bad_request(
+                            "agent_question only supports answer, dismiss, or deny",
+                        )));
+                    }
+                }
+            }
+
             let (target_state, res_text) = match action {
                 "resolve" | "approve" | "answer" => (
                     "resolved",
@@ -727,7 +827,7 @@ pub fn resolve_attention_item<M: Meta>(
         },
     );
 
-    let (item, view, note_id, already_resolved) = match tx_res {
+    let (item, mut view, note_id, already_resolved) = match tx_res {
         Ok(triple) => triple,
         Err(e) => {
             return match e.downcast::<ResolveTxErr>() {
@@ -738,6 +838,7 @@ pub fn resolve_attention_item<M: Meta>(
             };
         }
     };
+    crate::questions::fill_agent_online(&mut view, ws_transport);
 
     if !already_resolved {
         broadcast_attention_item(ws_transport, &item);
@@ -800,7 +901,10 @@ where
     T: TurnHttpClient,
 {
     match get_attention_item(env.meta, item_id) {
-        Ok(resp) => HttpResponse::json(200, &resp).with_no_store(),
+        Ok(mut resp) => {
+            crate::questions::fill_agent_online(&mut resp.item, env.ws_transport);
+            HttpResponse::json(200, &resp).with_no_store()
+        }
         Err(api) => api.with_no_store().into_http_response(),
     }
 }
@@ -820,7 +924,12 @@ where
         Err(api) => return api.with_no_store().into_http_response(),
     };
     match list_attention(env.meta, &parsed) {
-        Ok(resp) => HttpResponse::json(200, &resp).with_no_store(),
+        Ok(mut resp) => {
+            for item in &mut resp.items {
+                crate::questions::fill_agent_online(item, env.ws_transport);
+            }
+            HttpResponse::json(200, &resp).with_no_store()
+        }
         Err(api) => api.with_no_store().into_http_response(),
     }
 }

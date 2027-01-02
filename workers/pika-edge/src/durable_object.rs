@@ -93,6 +93,14 @@ pub fn prepare_cloud_agent_wake_admit_body(
     if conv.lifecycle_state != catalog::CloudLifecycleState::Active {
         return Ok(CloudAgentWakePrep::DeadLetter);
     }
+    if row.event_type.as_deref() == Some("question_asked") {
+        let Some(question) = catalog::agent_question_for_wake(r, row)? else {
+            return Ok(CloudAgentWakePrep::SkipStaleOrPaused);
+        };
+        if question.state != "with_bot" {
+            return Ok(CloudAgentWakePrep::SkipStaleOrPaused);
+        }
+    }
     let exact_binding = catalog::get_cloud_agent_turn_binding(
         r,
         &row.node_id,
@@ -274,11 +282,11 @@ pub fn settle_cloud_agent_wake_group_status_tx<M: pika_core::traits::Meta>(
     rows: &[pika_core::catalog::CloudAgentInboxRow],
     status: &str,
     now_ms: i64,
-) -> anyhow::Result<bool> {
+) -> anyhow::Result<Vec<pika_core::catalog::AttentionItemRow>> {
     meta.tx(|tx| {
-        let mut settled = false;
+        let mut handed = Vec::new();
         for row in rows {
-            settled |= pika_core::catalog::settle_cloud_agent_wake_tx(
+            let settled = pika_core::catalog::settle_cloud_agent_wake_tx(
                 tx,
                 &row.node_id,
                 &row.session_id,
@@ -287,9 +295,102 @@ pub fn settle_cloud_agent_wake_group_status_tx<M: pika_core::traits::Meta>(
                 status,
                 now_ms,
             )?;
+            if settled
+                && matches!(status, "skipped" | "dead_letter")
+                && row.event_type.as_deref() == Some("question_asked")
+            {
+                let question = {
+                    let read: &dyn pika_core::traits::MetaRead = tx;
+                    pika_core::catalog::agent_question_for_wake(read, row)?
+                };
+                if let Some(question) = question
+                    && let Some(updated) = pika_core::catalog::hand_question_to_owner_tx(
+                        tx,
+                        &question.item_id,
+                        now_ms,
+                    )?
+                {
+                    handed.push(updated);
+                }
+            }
         }
-        Ok(settled)
+        Ok(handed)
     })
+}
+
+/// Sends every `answered` Agent question of `node_id` again as an
+/// `agent_question_answer` frame until the worker receipt arrives. Returns how many records
+/// are still unconfirmed for this connected node (0 when the node is offline or none wait).
+pub fn push_agent_question_answers<M: pika_core::traits::Meta>(
+    meta: &M,
+    transport: &dyn pika_backend::ws_hub::WsTransport,
+    node_id: &str,
+) -> anyhow::Result<usize> {
+    let conns = transport.list_conns_with_tag(pika_backend::ws_hub::WsKind::Node.kind_tag());
+    let targets: Vec<String> = conns
+        .iter()
+        .filter(|(_, att)| {
+            att.kind == pika_backend::ws_hub::WsKind::Node
+                && att.hello_done
+                && att.has_cloud_agent_v1()
+                && att.node_id.as_deref() == Some(node_id)
+        })
+        .map(|(cid, _)| cid.clone())
+        .collect();
+    if targets.is_empty() {
+        return Ok(0);
+    }
+    let rows = meta.read(|r| pika_core::catalog::answered_agent_questions(r, node_id))?;
+    if rows.is_empty() {
+        return Ok(0);
+    }
+    for row in &rows {
+        let meta_val = row
+            .metadata_json
+            .as_deref()
+            .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
+            .unwrap_or(serde_json::Value::Null);
+        let session_id = meta_val.get("sessionId").and_then(serde_json::Value::as_str).unwrap_or("");
+        let request_id = meta_val.get("requestId").and_then(serde_json::Value::as_str).unwrap_or("");
+        let controller_gen = meta_val
+            .get("controllerGen")
+            .and_then(serde_json::Value::as_i64)
+            .unwrap_or(0);
+        if session_id.is_empty() || request_id.is_empty() {
+            continue;
+        }
+        let res_val = row
+            .resolution
+            .as_deref()
+            .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
+            .unwrap_or(serde_json::Value::Null);
+        let cancelled = res_val
+            .get("cancelled")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        let from = res_val
+            .get("from")
+            .and_then(serde_json::Value::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("agent");
+        let mut frame = serde_json::json!({
+            "type": "agent_question_answer",
+            "sessionId": session_id,
+            "controllerGen": controller_gen,
+            "requestId": request_id,
+            "from": from,
+        });
+        if !cancelled
+            && let Some(answers) = res_val.get("answers").and_then(serde_json::Value::as_array)
+        {
+            frame["answers"] = serde_json::Value::Array(answers.clone());
+        }
+        let text = frame.to_string();
+        for cid in &targets {
+            let _ = transport.send_text(cid, &text);
+        }
+    }
+    Ok(rows.len())
 }
 
 /// Settles an owner-answer wake after a `ConversationDO POST /__internal/admit` attempt:
@@ -380,45 +481,6 @@ pub fn settle_owner_answer_after_admit_tx<M: pika_core::traits::Meta>(
         }
     }
     Ok(settled)
-}
-
-/// Settles a `cloud_agent_inbox` wake after a `ConversationDO POST /__internal/admit` attempt:
-/// `Delivered` -> `"delivered"`, `PermanentReject` -> `"dead_letter"`, `TransientRetry` -> `"pending"`.
-pub fn settle_cloud_agent_wake_after_admit_tx<M: pika_core::traits::Meta>(
-    meta: &M,
-    row: &pika_core::catalog::CloudAgentInboxRow,
-    outcome: crate::cloud_edge::InternalAdmitSendOutcome,
-    now_ms: i64,
-) -> anyhow::Result<bool> {
-    let next_status = match outcome {
-        crate::cloud_edge::InternalAdmitSendOutcome::Delivered => "delivered",
-        crate::cloud_edge::InternalAdmitSendOutcome::PermanentReject => "dead_letter",
-        crate::cloud_edge::InternalAdmitSendOutcome::TransientRetry => {
-            let _ = meta.tx(|tx| {
-                pika_core::catalog::settle_cloud_agent_wake_tx(
-                    tx,
-                    &row.node_id,
-                    &row.session_id,
-                    row.controller_gen,
-                    row.event_seq,
-                    "pending",
-                    now_ms,
-                )
-            })?;
-            return Ok(false);
-        }
-    };
-    meta.tx(|tx| {
-        pika_core::catalog::settle_cloud_agent_wake_tx(
-            tx,
-            &row.node_id,
-            &row.session_id,
-            row.controller_gen,
-            row.event_seq,
-            next_status,
-            now_ms,
-        )
-    })
 }
 
 /// Formats a node daemon `cloud_agent.res` frame into an RPC response value or mapped `ApiError`.
@@ -1886,6 +1948,7 @@ pub fn next_control_plane_retry_alarm_ms(
     let next_delivery_retry = pika_core::catalog::next_delivery_retry_after_ms(r, now_ms)?;
     let next_scheduled_release =
         pika_core::catalog::earliest_pending_release_after_ms(r, now_ms)?;
+    let next_agent_question = pika_core::catalog::next_agent_question_due_ms(r, now_ms)?;
     Ok([
         next_room_retry,
         next_abort_retry,
@@ -1893,6 +1956,7 @@ pub fn next_control_plane_retry_alarm_ms(
         next_claim_expiry,
         next_delivery_retry,
         next_scheduled_release,
+        next_agent_question,
     ]
     .into_iter()
     .flatten()
@@ -2055,7 +2119,8 @@ mod wasm_do {
         prepare_wait_fired_admit_body, prepare_webhook_outbox_admit_body,
         request_search_busy_flush, resolve_room_logical_project_id,
         resolve_webhook_display_name, resolve_webhook_outbox_project_id,
-        retry_lagging_bot_epoch_syncs, should_arm_control_plane_alarm,
+        push_agent_question_answers, retry_lagging_bot_epoch_syncs,
+        should_arm_control_plane_alarm,
         settle_cloud_agent_wake_group_status_tx, settle_owner_answer_after_admit_tx,
         settle_room_delivery_after_admit_tx_with_ws,
         settle_schedule_after_admit_tx_with_ws, settle_wait_after_admit_tx,
@@ -3268,8 +3333,26 @@ mod wasm_do {
                         &resolve_req,
                     ) {
                         Ok(v) => {
-                            if let Some(at) = post_alarm {
+                            if v.item.kind != "agent_question"
+                                && let Some(at) = post_alarm
+                            {
                                 self.schedule_alarm_at(at).await?;
+                            }
+                            if v.item.kind == "agent_question"
+                                && let Some(node_id) = v.item.node_id.as_deref()
+                            {
+                                let pushed = push_agent_question_answers(
+                                    meta,
+                                    &ws_transport,
+                                    node_id,
+                                )
+                                .unwrap_or(0);
+                                if pushed > 0 {
+                                    self.schedule_alarm_at(
+                                        clock.now_ms().saturating_add(CONTROL_PLANE_ALARM_RETRY_MS),
+                                    )
+                                    .await?;
+                                }
                             }
                             CloudDoRpcResult::ok(v)
                         }
@@ -3291,9 +3374,26 @@ mod wasm_do {
                     let parsed: CloudConvToolRpcReq = parse_rpc!(&body);
                     let ws_transport = WasmWsTransport { state: &self.state };
                     let id_gen = WasmIdGen::default();
+                    let tool_name = parsed.tool.trim().to_owned();
                     let resp =
                         do_cloud_conv_tool(meta, &ws_transport, &clock, &id_gen, &parsed);
-                    if let Ok(Some(expiry)) = mailbox_alarm_ms(meta)
+                    let mut next_alarm = mailbox_alarm_ms(meta).ok().flatten();
+                    if tool_name == "agent_answer"
+                        && let Some(data) = &resp.data
+                        && let Some(item_id) = data.get("itemId").and_then(serde_json::Value::as_str)
+                        && let Ok(Some(item)) = meta.read(|r| catalog::get_attention_item(r, item_id))
+                        && let Some(node_id) = item.node_id.as_deref()
+                    {
+                        let pushed = push_agent_question_answers(meta, &ws_transport, node_id)
+                            .unwrap_or(0);
+                        if pushed > 0 {
+                            let retry = clock
+                                .now_ms()
+                                .saturating_add(CONTROL_PLANE_ALARM_RETRY_MS);
+                            next_alarm = Some(next_alarm.map_or(retry, |t| t.min(retry)));
+                        }
+                    }
+                    if let Some(expiry) = next_alarm
                         && let Err(err) = self.schedule_alarm_at(expiry).await
                     {
                         console_warn!(
@@ -4171,6 +4271,12 @@ mod wasm_do {
                     0
                 }
             };
+            let mut unconfirmed_question_answers = 0usize;
+            for nid in pika_backend::ws_hub::list_connected_control_node_ids(&ws_transport) {
+                if let Ok(n) = push_agent_question_answers(&counted_meta, &ws_transport, &nid) {
+                    unconfirmed_question_answers += n;
+                }
+            }
 
             let cloud_conv_dispatch_available =
                 worker_cfg.cloud_conv_any_active() && self.env.service("PIKA_CONV").is_ok();
@@ -4628,13 +4734,18 @@ mod wasm_do {
                                         &question,
                                     );
                                 }
-                            } else {
-                                let _ = settle_cloud_agent_wake_group_status_tx(
-                                    &counted_meta,
-                                    &group.rows,
-                                    "skipped",
-                                    clock.now_ms(),
-                                );
+                            } else if let Ok(handed) = settle_cloud_agent_wake_group_status_tx(
+                                &counted_meta,
+                                &group.rows,
+                                "skipped",
+                                clock.now_ms(),
+                            ) {
+                                for item in &handed {
+                                    pika_backend::ws_hub::broadcast_attention_item(
+                                        &ws_transport,
+                                        item,
+                                    );
+                                }
                             }
                         }
                         CloudAgentWakePrep::DeadLetter => {
@@ -4646,13 +4757,18 @@ mod wasm_do {
                                     crate::cloud_edge::InternalAdmitSendOutcome::PermanentReject,
                                     clock.now_ms(),
                                 );
-                            } else {
-                                let _ = settle_cloud_agent_wake_group_status_tx(
-                                    &counted_meta,
-                                    &group.rows,
-                                    "dead_letter",
-                                    clock.now_ms(),
-                                );
+                            } else if let Ok(handed) = settle_cloud_agent_wake_group_status_tx(
+                                &counted_meta,
+                                &group.rows,
+                                "dead_letter",
+                                clock.now_ms(),
+                            ) {
+                                for item in &handed {
+                                    pika_backend::ws_hub::broadcast_attention_item(
+                                        &ws_transport,
+                                        item,
+                                    );
+                                }
                             }
                         }
                         CloudAgentWakePrep::Ready { conv_id, mut body } => {
@@ -4690,12 +4806,19 @@ mod wasm_do {
                                         "pending"
                                     }
                                 };
-                                let _ = settle_cloud_agent_wake_group_status_tx(
+                                if let Ok(handed) = settle_cloud_agent_wake_group_status_tx(
                                     &counted_meta,
                                     &group.rows,
                                     status,
                                     clock.now_ms(),
-                                );
+                                ) {
+                                    for item in &handed {
+                                        pika_backend::ws_hub::broadcast_attention_item(
+                                            &ws_transport,
+                                            item,
+                                        );
+                                    }
+                                }
                             }
                         }
                     }
@@ -4703,6 +4826,18 @@ mod wasm_do {
                 remaining_cloud_agent_wakes_due = counted_meta
                     .read(|r| Ok(!catalog::list_pending_cloud_agent_wakes(r, clock.now_ms(), 1)?.is_empty()))
                     .unwrap_or(true);
+            }
+
+            // Hand Agent questions that waited 10 minutes for the Bot over to the owner.
+            let due_questions = counted_meta
+                .read(|r| catalog::due_agent_questions(r, clock.now_ms()))
+                .unwrap_or_default();
+            for question in due_questions {
+                if let Ok(Some(updated)) = counted_meta.tx(|tx| {
+                    catalog::hand_question_to_owner_tx(tx, &question.item_id, clock.now_ms())
+                }) {
+                    pika_backend::ws_hub::broadcast_attention_item(&ws_transport, &updated);
+                }
             }
 
             // Drain due `bot_webhook_outbox` rows into isolated `BotAutomated` `untrusted_external`
@@ -5177,7 +5312,7 @@ mod wasm_do {
                 defer_next_alarm_ms,
                 next_retry_alarm_ms,
                 queue_send_failed,
-                lagging_epoch_syncs,
+                lagging_epoch_syncs + unconfirmed_question_answers,
                 remaining_cloud_aborts_due,
                 remaining_waking_waits_due || remaining_cloud_agent_wakes_due,
                 remaining_bot_automations_due
@@ -5311,6 +5446,14 @@ mod wasm_do {
                 &att.conn_id,
                 &text,
             );
+            let mut unconfirmed_question_answers = 0usize;
+            if is_node_hello
+                && let Some(node_id) = att.node_id.as_deref()
+            {
+                unconfirmed_question_answers =
+                    push_agent_question_answers(&counted_meta, &ws_transport, node_id)
+                        .unwrap_or(0);
+            }
 
             // Arm immediate alarm when `cloud_agent.event` commits a pending wake, when `hello`
             // wakes a `node_online` Wait, when a `#room` `send` enqueues a Bot delivery, or the
@@ -5328,15 +5471,21 @@ mod wasm_do {
                     )? {
                         return Ok(Some(now));
                     }
+                    let mut next = if is_relay_send {
+                        pika_backend::ws_hub::next_relay_mailbox_expiry_ms(r)?
+                    } else {
+                        None
+                    };
                     if is_cloud_agent_event
                         && let Some(at) = next_control_plane_retry_alarm_ms(r, now)?
                     {
-                        return Ok(Some(at));
+                        next = Some(next.map_or(at, |t| t.min(at)));
                     }
-                    if is_relay_send {
-                        return pika_backend::ws_hub::next_relay_mailbox_expiry_ms(r);
+                    if unconfirmed_question_answers > 0 {
+                        let retry_at = now.saturating_add(CONTROL_PLANE_ALARM_RETRY_MS);
+                        next = Some(next.map_or(retry_at, |t| t.min(retry_at)));
                     }
-                    Ok(None)
+                    Ok(next)
                 })
                 .ok()
                 .flatten();

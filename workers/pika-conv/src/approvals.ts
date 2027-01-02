@@ -75,6 +75,7 @@ const SAFE_REPLAY_TOOLS = new Set([
 	"node_list",
 	"bot_ask",
 	"bot_item",
+	"agent_answer",
 	"bot_propose_memory",
 	"wait_create",
 	"wait_cancel",

@@ -699,18 +699,22 @@ pub fn parse_edge_attention_resolve(
     Ok((req, from))
 }
 
-/// The `from` place of an answer: a phone token always writes `phone`; another token may not.
+/// The `from` place of an answer: a phone token always writes `phone`; another token may not
+/// write a server-only place (`phone` or `bot`).
 pub fn answer_place(scope: TokenScope, from: Option<&str>) -> Result<Option<String>, ApiError> {
     match scope {
         TokenScope::Phone => Ok(Some("phone".to_owned())),
         TokenScope::Full => {
             let place = from.map(str::trim).filter(|s| !s.is_empty());
-            if place == Some("phone") {
-                return Err(ApiError::bad_request(
+            match place {
+                Some("phone") => Err(ApiError::bad_request(
                     "from \"phone\" is only written for a phone token",
-                ));
+                )),
+                Some("bot") => Err(ApiError::bad_request(
+                    "from \"bot\" is only written by the server",
+                )),
+                _ => Ok(place.map(str::to_owned)),
             }
-            Ok(place.map(str::to_owned))
         }
     }
 }
@@ -1046,6 +1050,15 @@ pub fn resolve_cloud_agent_wake_trigger_kind(
 /// Text of a waking `cloud_agent_inbox` result: who ran, what became of the turn, and the
 /// summary (a failure's reason) on the next line.
 pub fn agent_result_text(row: &CloudAgentInboxRow) -> String {
+    if row.event_type.as_deref() == Some("question_asked")
+        && let Some(summary) = row
+            .summary
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    {
+        return summary.to_owned();
+    }
     let who = match row
         .agent_id
         .as_deref()

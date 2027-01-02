@@ -4717,6 +4717,24 @@ pub fn do_cloud_conv_meta<M: Meta>(
                     )?;
                     attention_updates.extend(resolved);
                 }
+                if matches!(
+                    row.status,
+                    CloudConversationStatus::Idle | CloudConversationStatus::Error
+                ) {
+                    let with_bot = catalog::with_bot_agent_questions_of_chat(&t, &row.id)?;
+                    for question in with_bot {
+                        let Some(wake) = catalog::agent_question_wake(&t, &question)? else {
+                            continue;
+                        };
+                        if wake.wake_status == "delivered"
+                            && wake.event_type.as_deref() == Some("question_asked")
+                            && let Some(handed) =
+                                catalog::hand_question_to_owner_tx(&mut t, &question.item_id, now_ms)?
+                        {
+                            attention_updates.push(handed);
+                        }
+                    }
+                }
             }
         }
         Ok((outcome, attention_updates))
@@ -8328,7 +8346,7 @@ pub fn do_cloud_conv_tool<M: Meta>(
     const KNOWN_TOOLS: &[&str] = &[
         "room_read", "room_post", "relay_room", "relay_list", "relay_status", "relay_send",
         "recall_search", "recall_read", "recall_herder", "memory_forget", "bot_ask",
-        "bot_item",
+        "bot_item", "agent_answer",
     ];
     if !KNOWN_TOOLS.contains(&tool) {
         return CloudDoRpcResult::err(
@@ -8884,6 +8902,14 @@ pub fn do_cloud_conv_tool<M: Meta>(
             clock,
             &conv,
             &req.task_id,
+            args,
+        )
+        .map_err(bot_err_to_rpc),
+        "agent_answer" => crate::bots::answer_agent_question_tool(
+            meta,
+            ws_transport,
+            clock,
+            &conv,
             args,
         )
         .map_err(bot_err_to_rpc),

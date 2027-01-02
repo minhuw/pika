@@ -1395,7 +1395,7 @@ fn soul_md_8192_byte_boundary_and_4096_token_prompt_budget_boundary() {
 }
 
 #[test]
-fn proposer_owner_schedule_allow_ask_contract_matches_35_docs_25_nodocs() {
+fn proposer_owner_schedule_allow_ask_contract_matches_36_docs_26_nodocs() {
     use PolicyEffect::{Allow, Ask, Deny};
 
     let ctx = bot_ctx(
@@ -1406,8 +1406,9 @@ fn proposer_owner_schedule_allow_ask_contract_matches_35_docs_25_nodocs() {
     );
     let map = resolve_conversation_tool_effects(&ctx, None);
     assert_eq!(map.len(), CONVERSATION_RUNTIME_TOOLS.len());
-    assert_eq!(map.len(), 37);
+    assert_eq!(map.len(), 38);
     assert_eq!(map["bot_item"], Allow);
+    assert_eq!(map["agent_answer"], Allow);
     assert_eq!(map["memory_forget"], Deny);
     assert_eq!(map["document_edit"], Ask);
     assert_eq!(map["document_script"], Ask);
@@ -1424,9 +1425,9 @@ fn proposer_owner_schedule_allow_ask_contract_matches_35_docs_25_nodocs() {
         .copied()
         .filter(|tool| matches!(map[*tool], Allow | Ask))
         .collect();
-    assert_eq!(allow_or_ask.len(), 36);
+    assert_eq!(allow_or_ask.len(), 37);
     assert!(!allow_or_ask.contains(&"memory_forget"));
-    // 10 registered `DOCUMENT_TOOLS` + 25 non-document tools = 35 with docs; 25 without docs
+    // 10 registered `DOCUMENT_TOOLS` + 26 non-document tools = 36 with docs; 26 without docs
     // (`document_upload` is allowed in the Rust map but not registered in `pika-conv`).
     let doc_tools = [
         "document_list",
@@ -1452,7 +1453,7 @@ fn proposer_owner_schedule_allow_ask_contract_matches_35_docs_25_nodocs() {
             .iter()
             .filter(|tool| !doc_tools.contains(tool) && **tool != "document_upload")
             .count(),
-        25
+        26
     );
 }
 
@@ -1536,6 +1537,10 @@ fn every_rfc014_section_7_tool_maps_accurately_and_unknown_tools_fail_closed() {
     // Bot Control & Wait (strictly timer | node_online)
     assert_eq!(tool_to_capability("bot_ask", None).unwrap().capabilities(), &[BotReportNeed]);
     assert_eq!(tool_to_capability("bot_propose_memory", None).unwrap().capabilities(), &[BotReportNeed]);
+    assert_eq!(
+        tool_to_capability("agent_answer", None).unwrap().capabilities(),
+        &[Capability::AgentRead]
+    );
     assert_eq!(
         tool_to_capability(
             "wait_create",

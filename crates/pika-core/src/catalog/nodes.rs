@@ -492,7 +492,8 @@ pub fn get_node_by_token_hash(r: &dyn MetaRead, token_hash: &str) -> Result<Opti
 /// event of it can be replayed and no session of it can post. Inbox rows whose wake is still due stay
 /// until they are delivered. `agent_reads` stays too: its revisions are `MAX + 1`, and without the
 /// newest row a revision that clients have already passed would be given out again.
-pub fn delete_node_cloud_state_tx(tx: &mut dyn MetaTx, node_id: &str) -> Result<()> {
+pub fn delete_node_cloud_state_tx(tx: &mut dyn MetaTx, node_id: &str, now_ms: i64) -> Result<()> {
+    let _ = super::agent_questions::cancel_agent_questions_of_node_tx(tx, node_id, now_ms)?;
     for sql in [
         "DELETE FROM bot_node_epoch_acks WHERE node_id = ?1",
         "DELETE FROM cloud_agent_turn_bindings WHERE node_id = ?1",

@@ -2585,6 +2585,68 @@ export function createBotAskTool(host: CloudToolHost): ToolRegistration<any, any
 	});
 }
 
+export function createAgentAnswerTool(host: CloudToolHost): ToolRegistration<any, any, any> {
+	return defineTool({
+		name: "agent_answer",
+		description:
+			"Answer a question of an Agent that you manage. Leave out answers to pass it on to the owner: do that if you are not sure, or if the choice costs money or cannot be undone.",
+		parameters: {
+			type: "object",
+			properties: {
+				question: { type: "string", description: "The agentq_ id in the message" },
+				answers: {
+					type: "array",
+					minItems: 1,
+					maxItems: 3,
+					items: { type: "string" },
+					description: "One for each question, in order: the label of an option or your own words",
+				},
+			},
+			required: ["question"],
+			additionalProperties: false,
+		},
+		replay: "safe",
+		executionMode: "sequential",
+		outputLimits: { maxBytes: MAX_TOOL_OUTPUT_BYTES, retain: "head" },
+		async execute(args: JsonObject, api, context) {
+			const ownerKind = host.getOwnerKind?.() ?? "human";
+			if (ownerKind === "human") {
+				return {
+					isError: true,
+					output: [{ type: "text", text: 'policy_denied: "agent_answer" is only available in Bot conversations.' }],
+				};
+			}
+			const question = typeof args.question === "string" ? sanitizeWellFormed(args.question.trim()) : "";
+			const normalizedArgs: Record<string, unknown> = { question };
+			if (Array.isArray(args.answers)) {
+				normalizedArgs.answers = args.answers
+					.filter((answer): answer is string => typeof answer === "string")
+					.map((answer) => sanitizeWellFormed(answer));
+			}
+			const targetSummary =
+				normalizedArgs.answers !== undefined
+					? "Answer an Agent's question"
+					: "Pass an Agent's question to the owner";
+			const botGate = await resolveBotToolPolicy({
+				host,
+				toolName: "agent_answer",
+				replaySafety: "safe",
+				normalizedArgs,
+				frozenPolicyTarget: { toolName: "agent_answer" },
+				targetSummary,
+				api,
+				context,
+			});
+			if (botGate.kind === "park") return botGate.value;
+			if (botGate.kind === "return") return botGate.value;
+			const res = await callCloudConvTool({ host, tool: "agent_answer", args: normalizedArgs, api, context });
+			if (res.kind === "park") return res.value;
+			if (res.kind === "return") return res.value;
+			return { output: [{ type: "text", text: res.text }] };
+		},
+	});
+}
+
 export function createBotItemTool(host: CloudToolHost): ToolRegistration<any, any, any> {
 	return defineTool({
 		name: "bot_item",
@@ -2847,7 +2909,7 @@ export function createBotProposeMemoryTool(host: CloudToolHost): ToolRegistratio
  * Builds the Pika Cloud Conversation Pi Durable extension:
  * - Static `pika_cloud` system prompt section + fixed pinned `language` section (preserving prompt prefix caches!)
  * - `GenerationTask.beforeRequest` hook enforcing the `4 MiB` active context byte ceiling before EVERY LLM request
- * - Strictly gated tools (`memory_read`, `memory_save`, `mcp__magpie_web_search__web_search`, `cloud_mcp_list_tools`, `cloud_mcp_call`, `bot_ask`, `bot_item`, `bot_propose_memory`, document & cloud agent tools)
+ * - Strictly gated tools (`memory_read`, `memory_save`, `mcp__magpie_web_search__web_search`, `cloud_mcp_list_tools`, `cloud_mcp_call`, `bot_ask`, `bot_item`, `agent_answer`, `bot_propose_memory`, document & cloud agent tools)
  */
 export function createPikaCloudExtension(host: CloudAgentToolHost): Extension {
 	return defineExtension({
@@ -2860,6 +2922,7 @@ export function createPikaCloudExtension(host: CloudAgentToolHost): Extension {
 			createRemoteMcpTool(host),
 			createBotAskTool(host),
 			createBotItemTool(host),
+			createAgentAnswerTool(host),
 			createBotProposeMemoryTool(host),
 			createRoomReadTool(host),
 			createRoomPostTool(host),

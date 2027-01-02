@@ -19,7 +19,7 @@ use pika_core::util::sha256_hex;
 use pika_edge::cloud_edge::InternalAdmitSendOutcome;
 use pika_edge::durable_object::{
     CloudAgentWakePrep, answer_resolve_alarm_times, prepare_cloud_agent_wake_admit_body,
-    settle_cloud_agent_wake_after_admit_tx, settle_owner_answer_after_admit_tx,
+    settle_cloud_agent_wake_group_status_tx, settle_owner_answer_after_admit_tx,
 };
 use pika_edge::ws_hub::{WsAttachment, WsKind};
 use serde_json::{Value, json};
@@ -838,13 +838,14 @@ fn agent_wakes_are_unchanged() {
     assert_eq!(body["kind"], "agent_event");
     assert_eq!(body["content"], "agent:node_1/agent_1 finished after a hint of the owner.\ndone");
     assert_eq!(body["humanHinted"], true);
-    assert!(settle_cloud_agent_wake_after_admit_tx(
+    let handed = settle_cloud_agent_wake_group_status_tx(
         &h.meta,
-        &row,
-        InternalAdmitSendOutcome::Delivered,
+        std::slice::from_ref(&row),
+        "delivered",
         now + 1,
     )
-    .unwrap());
+    .unwrap();
+    assert!(handed.is_empty());
     let settled = h
         .meta
         .read(|r| catalog::get_cloud_agent_inbox_row(r, "node_1", "sess_agent", 1, 1))

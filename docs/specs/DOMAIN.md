@@ -83,7 +83,7 @@ Infrastructure primitives below the 7 user-facing nouns (never top-level domain 
    - Logical `project:<id>` memory scopes are distinct from physical `repo:`/`local:` keys so repos linked to multiple Projects never collide during search, `dream` source filtering, or deletion/GC.
    - **Multi-project Bot visibility:** A scoped `Conversation` (`project:A`) with `trustClass = owner_trusted` auto-injects `SOUL` + `bot:<id>` + `project:A` only and restricts `memory_read` to `project:A`. An unscoped `Conversation` (`projectId = null`) auto-injects `SOUL` + `bot:<id>` only and allows on-demand `memory_read` across the Bot's policy-permitted projects. `trustClass = untrusted_external` takes precedence over automatic project injection and never auto-injects private `user` or `project:*` memory.
 4. **Attention ("Needs you"):**
-   - One canonical `AttentionItem` projection and one multi-tab notification deduplicator covering agent approvals/interruptions, bot needs, and document review requests.
+   - One canonical `AttentionItem` projection and one multi-tab notification deduplicator covering agent approvals/interruptions, bot needs, document review requests, and questions of Agents under a Bot (`agent_question`, with `with_bot`/`open`/`answered` before the final states; only `open` notifies).
    - Client write durability (`@pika/outbox`) and server background job queues (`PIKA_CLOUD_JOBS`) are separate mechanisms and never mixed into attention state.
 5. **Orchestration:**
    - Core standardizes on two orthogonal primitives — **`Worker`** (async child execution with optional isolated worktree and one uniform completion event) and **`Board`** (shared task checklist) — plus one managed worktree namespace (`<git-common-dir>/pika/worktrees/<purpose>/<id>`).
@@ -123,6 +123,7 @@ Infrastructure primitives below the 7 user-facing nouns (never top-level domain 
 | Internal cross-worker authentication | Private `Edge → Docs`, `Edge → Conv`, and `Conv → Docs` Service Bindings trust reconstructed outbound identity headers (`Edge` builds fresh allowlisted `X-Pika-*` headers after route-specific auth — never global ingress stripping — `Conv → Docs` obtains concrete Rust decisions from `PikaDO` for argument-dependent Bot doc mutations, and CI/deploy gates enforce `workers_dev = false` and `preview_urls = false` on Docs/Conv); public-target `Conv → Edge` and `Docs → Edge` share `main`'s existing HMAC (`pika-tail` uses a shared-secret header) | None |
 | Bot items (`bot_items`: title, status, body, links, last 20 notes) & per-Bot `bot_item_no:<botId>` counter | `PikaDO` (`bot_items`, `settings`) | Bot Home and Board read models in clients |
 | Owner attention (`"Needs you"`) & tenant attention sequence | `PikaDO` (`attention_seq` cursor, closed-item log, & Needs-you projection; underlying truth in `ConversationDO` Approvals, `DocumentDO`, and local interactive Human `pika-node` prompts) | Canonical `AttentionItem` projection + single multi-tab notification deduplicator |
+| Agent questions (`agent_question`) & who answered first | `pika-node` daemon (`agent.ts` `askedQuestions`/`respond` decides first; the worker receipt closes it) | `PikaDO` `attention_items` copy (ordered answers through it, `unused` when a receipt replaces a different answer), Bot chat and Needs-you cards |
 
 ## 7. Target vs. Current Transition & Doc-Rot Enforcement
 

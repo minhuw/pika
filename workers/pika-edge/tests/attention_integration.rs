@@ -1146,6 +1146,8 @@ async fn a_phone_token_is_recorded_as_phone() {
     );
     let err = answer_place(TokenScope::Full, Some("phone")).unwrap_err();
     assert_eq!((err.status, err.code.as_str()), (400, "bad_request"));
+    let err = answer_place(TokenScope::Full, Some("bot")).unwrap_err();
+    assert_eq!((err.status, err.code.as_str()), (400, "bad_request"));
 
     let mut h = setup_edge_harness();
     let bot_resp = h
@@ -1169,6 +1171,9 @@ async fn a_phone_token_is_recorded_as_phone() {
     assert_eq!(from.as_deref(), Some("phone"));
     let bad = serde_json::to_vec(&json!({ "action": "answer", "answers": ["main"], "from": "phone" })).unwrap();
     let err = parse_edge_attention_resolve(&bad, TokenScope::Full).unwrap_err();
+    assert_eq!((err.status, err.code.as_str()), (400, "bad_request"));
+    let bot_place = serde_json::to_vec(&json!({ "action": "answer", "answers": ["main"], "from": "bot" })).unwrap();
+    let err = parse_edge_attention_resolve(&bot_place, TokenScope::Full).unwrap_err();
     assert_eq!((err.status, err.code.as_str()), (400, "bad_request"));
     let resp = h
         .post_json(

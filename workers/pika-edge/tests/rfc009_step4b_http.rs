@@ -1259,7 +1259,9 @@ async fn walk_every_route_through_the_real_preflight() {
         for &kind in ATTENTION_ITEM_KINDS {
             let allowed = matches!(
                 (action, kind),
-                ("approve" | "deny", "host_approval") | ("answer" | "dismiss", "bot_question")
+                ("approve" | "deny", "host_approval")
+                    | ("answer" | "dismiss", "bot_question")
+                    | ("answer" | "dismiss", "agent_question")
             );
             let refusal = phone_resolve_refusal(TokenScope::Phone, action, kind, None);
             assert_eq!(

@@ -391,8 +391,8 @@ pub fn get_bot_detail<M: Meta>(
             .collect();
         let needs: Vec<Value> = query_bot_attention_items(r, bot_id, None, 100)?
             .iter()
-            .map(attention_row_to_json)
-            .collect();
+            .map(|row| attention_row_to_json(r, row))
+            .collect::<anyhow::Result<Vec<_>>>()?;
         let pause_status = compute_bot_pause_drain_status(r, bot_id, &connected_refs)?
             .map(BotPauseDrainStatusView::from);
         Ok(Ok(json!({
@@ -551,16 +551,16 @@ pub fn delete_bot<M: Meta>(
     bot_id: &str,
 ) -> Result<Value, BotError> {
     let now_ms = clock.now_ms();
-    let (deleted, closed_items) = meta
+    let (deleted, closed_items, detached_questions) = meta
         .tx(|tx| {
             let seq_before = catalog::get_attention_seq(tx)? as i64;
-            let deleted = delete_bot_cascade(tx, bot_id, now_ms)?;
+            let (deleted, detached) = delete_bot_cascade(tx, bot_id, now_ms)?;
             let closed = if deleted {
                 list_attention_closed_since(tx, seq_before, 200)?
             } else {
                 Vec::new()
             };
-            Ok((deleted, closed))
+            Ok((deleted, closed, if deleted { detached } else { Vec::new() }))
         })
         .map_err(BotError::internal)?;
     if !deleted {
@@ -577,6 +577,9 @@ pub fn delete_bot<M: Meta>(
             entry.bot_id.as_deref(),
             entry.closed_at,
         );
+    }
+    for question in &detached_questions {
+        broadcast_attention_item(transport, question);
     }
     Ok(json!({ "ok": true, "deleted": true }))
 }
@@ -1404,8 +1407,8 @@ pub fn list_bot_needs<M: Meta>(
         }
         let needs: Vec<Value> = query_bot_attention_items(r, bot_id, state_filter, 200)?
             .iter()
-            .map(attention_row_to_json)
-            .collect();
+            .map(|row| attention_row_to_json(r, row))
+            .collect::<anyhow::Result<Vec<_>>>()?;
         Ok(Ok(json!({ "needs": needs })))
     })
     .map_err(BotError::internal)?

@@ -2,7 +2,7 @@
 //! notice written when an answer cannot be delivered.
 
 use pika_core::catalog::{self, AttentionItemRow, upsert_attention_item_monotone_tx};
-use pika_core::traits::{MetaRead, MetaTx};
+use pika_core::traits::{MetaRead, MetaReadExt, MetaTx};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -18,6 +18,7 @@ pub const ANSWER_PLACES: &[&str] = &[
     "bot_home",
     "item",
     "agent",
+    "bot",
     "phone",
 ];
 /// The `answers` array as JSON text may not exceed this many bytes.
@@ -39,9 +40,12 @@ pub struct Question {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Answered {
+    #[serde(default)]
     pub answers: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cancelled: bool,
 }
 
 fn metadata_questions(row: &AttentionItemRow) -> Option<Vec<Question>> {
@@ -79,10 +83,14 @@ pub fn questions_of(row: &AttentionItemRow) -> Vec<Question> {
     }]
 }
 
-/// The answers of a resolved row: the `{ answers, from? }` object when the resolution is that
-/// object, else one answer with the resolution text and no place.
+/// The answers of a resolved or answered row (also the final `dismissed` of an Agent question):
+/// the `{ answers, from? }` / `{ cancelled, from? }` object when the resolution is that object,
+/// else one answer with the resolution text and no place.
 pub fn answered_of(row: &AttentionItemRow) -> Option<Answered> {
-    if row.kind != "bot_question" || row.state != "resolved" {
+    let answered_state = (row.kind == "bot_question" && row.state == "resolved")
+        || (row.kind == "agent_question"
+            && matches!(row.state.as_str(), "answered" | "resolved" | "dismissed"));
+    if !answered_state {
         return None;
     }
     let text = row
@@ -96,6 +104,7 @@ pub fn answered_of(row: &AttentionItemRow) -> Option<Answered> {
     Some(Answered {
         answers: vec![text.to_owned()],
         from: None,
+        cancelled: false,
     })
 }
 
@@ -159,6 +168,7 @@ pub fn clean_answer(
     Ok(Answered {
         answers: cleaned,
         from: Some(place.to_owned()),
+        cancelled: false,
     })
 }
 
@@ -176,6 +186,23 @@ pub struct QuestionView {
     pub delivery: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub item: Option<QuestionItemView>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<QuestionAgentView>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unused: Option<Answered>,
+}
+
+/// The Agent and request behind an `agent_question`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QuestionAgentView {
+    pub node_id: String,
+    pub agent_id: String,
+    pub request_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub online: bool,
 }
 
 /// The item number a question row names, from its `metadata.itemNo`.
@@ -206,24 +233,79 @@ pub fn fill_question(
     row: &AttentionItemRow,
     view: &mut AttentionItemView,
 ) -> anyhow::Result<()> {
-    if row.kind != "bot_question" {
+    if row.kind != "bot_question" && row.kind != "agent_question" {
         return Ok(());
     }
+    // A question never shows its stored `resolution` text or JSON: the question fields carry the
+    // answers and their place, and a dismissed or cancelled one shows none.
+    view.resolution = None;
     let from_metadata = metadata_questions(row).is_some();
     view.question.questions = questions_of(row);
     if let Some(answered) = answered_of(row) {
-        view.question.answers = Some(answered.answers);
+        if !answered.cancelled && !answered.answers.is_empty() {
+            view.question.answers = Some(answered.answers);
+        }
         view.question.answered_from = answered.from;
-        view.resolution = None;
-        if let Some(wake) = catalog::get_cloud_agent_inbox_row(
-            r,
-            catalog::OWNER_ANSWER_NODE,
-            &row.item_id,
-            0,
-            1,
-        )? {
+        if row.kind == "bot_question"
+            && let Some(wake) = catalog::get_cloud_agent_inbox_row(
+                r,
+                catalog::OWNER_ANSWER_NODE,
+                &row.item_id,
+                0,
+                1,
+            )?
+        {
             view.question.delivery =
                 Some(delivery_of_wake_status(&wake.wake_status).to_owned());
+        }
+    }
+    if row.kind == "agent_question" {
+        view.question.delivery = match row.state.as_str() {
+            "answered" => Some("pending".to_owned()),
+            "resolved" => Some("delivered".to_owned()),
+            _ => None,
+        };
+        let meta = row
+            .metadata_json
+            .as_deref()
+            .and_then(|s| serde_json::from_str::<Value>(s).ok())
+            .unwrap_or(Value::Null);
+        let meta_str = |key: &str| -> Option<String> {
+            meta.get(key)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        };
+        if let (Some(agent_id), Some(request_id)) = (meta_str("agentId"), meta_str("requestId")) {
+            let node_id = row
+                .node_id
+                .clone()
+                .or_else(|| meta_str("nodeId"))
+                .unwrap_or_default();
+            let name = r
+                .query_scalar::<String>(
+                    "SELECT name FROM node_agents WHERE node_id = ?1 AND agent_id = ?2 LIMIT 1",
+                    &[
+                        pika_core::traits::SqlVal::Text(node_id.clone()),
+                        pika_core::traits::SqlVal::Text(agent_id.clone()),
+                    ],
+                )
+                .ok()
+                .flatten()
+                .filter(|s| !s.trim().is_empty());
+            view.question.agent = Some(QuestionAgentView {
+                node_id,
+                agent_id,
+                request_id,
+                name,
+                online: false,
+            });
+        }
+        if let Some(unused) = meta.get("unused")
+            && let Ok(parsed) = serde_json::from_value::<Answered>(unused.clone())
+        {
+            view.question.unused = Some(parsed);
         }
     }
     if from_metadata {
@@ -237,6 +319,17 @@ pub fn fill_question(
         view.question.item = Some(QuestionItemView { no, title });
     }
     Ok(())
+}
+
+/// Sets `agent.online` from the live node connections (handlers call this with the request's
+/// transport).
+pub fn fill_agent_online(
+    view: &mut AttentionItemView,
+    transport: &dyn crate::ws_hub::WsTransport,
+) {
+    if let Some(agent) = view.question.agent.as_mut() {
+        agent.online = crate::ws_hub::is_node_connected_online(transport, &agent.node_id);
+    }
 }
 
 /// Writes the `bot_failure` notice (`answer_failed:<questionId>`) of an undelivered answer:

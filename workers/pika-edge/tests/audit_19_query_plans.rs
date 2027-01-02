@@ -1701,10 +1701,16 @@ fn audit_19_v011_control_plane_query_plans() {
     let attention_close = case(
         "0.11.0 attention_items close for deleted conversation",
         rec.take(),
-        &[(
-            "FROM attention_items WHERE conv_id = ?1",
-            "SEARCH attention_items USING INDEX idx_attention_items_conv (conv_id=?)",
-        )],
+        &[
+            (
+                "FROM attention_items WHERE conv_id = ?1",
+                "SEARCH attention_items USING INDEX idx_attention_items_conv (conv_id=?)",
+            ),
+            (
+                "FROM attention_items WHERE kind = 'agent_question' AND conv_id = ?1",
+                "SEARCH attention_items USING INDEX idx_attention_items_conv (conv_id=?)",
+            ),
+        ],
         &[],
     );
     attention_close.check(&h.meta);
@@ -1765,4 +1771,261 @@ fn audit_19_v011_control_plane_query_plans() {
         &[attention_prune],
         &["0.11.0 attention_closed prune & next-deadline queries"],
     );
+
+    // 8. Bot item questions (commit 9) and Agent question reads/writes (commit 16) use their
+    //    indexes and never sort in a temporary B-tree.
+    h.meta
+        .tx(|tx| {
+            let item_question = catalog::AttentionItemRow {
+                item_id: "att_item_q_1".into(),
+                kind: "bot_question".into(),
+                conv_id: Some("cc_plan_1".into()),
+                bot_id: Some("bot_1".into()),
+                state: "open".into(),
+                tool_name: Some("bot_ask".into()),
+                frozen_policy_target_json: None,
+                target_summary: None,
+                expires_at: None,
+                proj_rev: 1,
+                created_at: NOW_MS,
+                updated_at: NOW_MS,
+                source: "conv".into(),
+                title: Some("Which branch?".into()),
+                body: None,
+                metadata_json: Some(
+                    json!({
+                        "questions": [{"question": "Which branch?", "options": [{"label": "main"}, {"label": "feature"}]}],
+                        "itemNo": 1
+                    })
+                    .to_string(),
+                ),
+                resolution: None,
+                resolved_at: None,
+                node_id: None,
+                doc_id: None,
+                priority: "normal".into(),
+                attention_seq: 0,
+            };
+            let _ = catalog::upsert_attention_item_monotone_tx(tx, &item_question)?;
+            let waiting = catalog::AttentionItemRow {
+                item_id: "agentq_plan_wait".into(),
+                kind: "agent_question".into(),
+                conv_id: Some("cc_plan_1".into()),
+                bot_id: Some("bot_1".into()),
+                state: "with_bot".into(),
+                tool_name: Some("ask_user".into()),
+                frozen_policy_target_json: None,
+                target_summary: None,
+                expires_at: None,
+                proj_rev: 1,
+                created_at: NOW_MS - catalog::AGENT_QUESTION_OWNER_AFTER_MS - 1,
+                updated_at: NOW_MS - catalog::AGENT_QUESTION_OWNER_AFTER_MS - 1,
+                source: "node".into(),
+                title: Some("Which branch?".into()),
+                body: None,
+                metadata_json: Some(
+                    json!({
+                        "questions": [{"question": "Which branch?", "options": [{"label": "main"}, {"label": "feature"}]}],
+                        "agentId": "agent_plan",
+                        "sessionId": "sess_q",
+                        "requestId": "req_plan",
+                        "controllerGen": 1,
+                        "eventSeq": 7
+                    })
+                    .to_string(),
+                ),
+                resolution: None,
+                resolved_at: None,
+                node_id: Some("node_plan".into()),
+                doc_id: None,
+                priority: "normal".into(),
+                attention_seq: 0,
+            };
+            let _ = catalog::upsert_attention_item_monotone_tx(tx, &waiting)?;
+            let answered = catalog::AttentionItemRow {
+                item_id: "agentq_plan_answered".into(),
+                state: "answered".into(),
+                metadata_json: Some(
+                    json!({
+                        "questions": [{"question": "Which branch?", "options": [{"label": "main"}, {"label": "feature"}]}],
+                        "agentId": "agent_plan",
+                        "sessionId": "sess_q",
+                        "requestId": "req_plan_answered",
+                        "controllerGen": 1,
+                        "eventSeq": 8
+                    })
+                    .to_string(),
+                ),
+                ..waiting
+            };
+            let _ = catalog::upsert_attention_item_monotone_tx(tx, &answered)?;
+            tx.execute(
+                "INSERT INTO cloud_agent_inbox ( \
+                    node_id, session_id, controller_gen, event_seq, conversation_id, bot_id, bot_epoch, \
+                    human_hinted, handed_off, summary, payload_json, catalog_status, wake_status, \
+                    occurrence_id, usage_recorded, created_at, updated_at, last_attempt_at, event_type, agent_id \
+                 ) VALUES ('node_plan','sess_q',1,7,'cc_plan_1','bot_1',1,0,0,'question','{}', \
+                    'applied','pending','agent_ev:node_plan:sess_q:1:7',0,?1,?1,NULL,'question_asked','agent_plan')",
+                &[SqlVal::Int(NOW_MS)],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    rec.read(|r| {
+        let _ = catalog::questions_of_bot_item(r, "bot_1", 1, 20)?;
+        let _ = catalog::list_open_bot_questions(r, "bot_1")?;
+        let _ = catalog::with_bot_agent_questions_of_chat(r, "cc_plan_1")?;
+        let _ = catalog::due_agent_questions(r, NOW_MS)?;
+        let _ = catalog::next_agent_question_due_ms(r, NOW_MS)?;
+        let _ = catalog::answered_agent_questions(r, "node_plan")?;
+        let wake_row = catalog::get_cloud_agent_inbox_row(r, "node_plan", "sess_q", 1, 7)?
+            .expect("seeded question wake");
+        let question = catalog::get_attention_item(r, "agentq_plan_wait")?
+            .expect("seeded agent question");
+        let _ = catalog::agent_question_wake(r, &question)?;
+        let _ = catalog::agent_question_for_wake(r, &wake_row)?;
+        Ok(())
+    })
+    .unwrap();
+    let agent_question_reads = case(
+        "agent questions & Bot item questions reads",
+        rec.take(),
+        &[
+            (
+                "FROM attention_items WHERE bot_id = ?1 AND kind = 'bot_question'",
+                "SEARCH attention_items USING INDEX idx_attention_items_bot_question (bot_id=?)",
+            ),
+            (
+                "FROM attention_items INDEXED BY idx_attention_items_conv WHERE kind = 'agent_question' AND conv_id = ?1 AND state = 'with_bot'",
+                "SEARCH attention_items USING INDEX idx_attention_items_conv (conv_id=?)",
+            ),
+            (
+                "FROM attention_items WHERE kind = 'agent_question' AND state = 'with_bot' AND created_at <= ?1",
+                "SEARCH attention_items USING INDEX idx_attention_items_agent_question_due (state=? AND created_at<?)",
+            ),
+            (
+                "SELECT created_at FROM attention_items WHERE kind = 'agent_question' AND state = 'with_bot'",
+                "SEARCH attention_items USING COVERING INDEX idx_attention_items_agent_question_due (state=?)",
+            ),
+            (
+                "FROM attention_items WHERE kind = 'agent_question' AND node_id = ?1 AND state = 'answered'",
+                "SEARCH attention_items USING INDEX idx_attention_items_agent_question_node (node_id=? AND state=?)",
+            ),
+            (
+                "FROM attention_items INDEXED BY idx_attention_items_conv WHERE kind = 'agent_question' AND conv_id = ?1 AND node_id = ?2",
+                "SEARCH attention_items USING INDEX idx_attention_items_conv (conv_id=?)",
+            ),
+            (
+                "FROM cloud_agent_inbox WHERE node_id = ?1 AND session_id = ?2 AND controller_gen = ?3 AND event_seq = ?4",
+                "SEARCH cloud_agent_inbox USING PRIMARY KEY (node_id=? AND session_id=? AND controller_gen=? AND event_seq=?)",
+            ),
+        ],
+        &[],
+    );
+    agent_question_reads.check(&h.meta);
+    for idx in [
+        "idx_attention_items_bot_question",
+        "idx_attention_items_agent_question_due",
+        "idx_attention_items_agent_question_node",
+    ] {
+        assert_broken_without(
+            idx,
+            std::slice::from_ref(&agent_question_reads),
+            &["agent questions & Bot item questions reads"],
+        );
+    }
+
+    rec.tx(|tx| {
+        let _ = catalog::hand_question_to_owner_tx(tx, "agentq_plan_wait", NOW_MS)?;
+        Ok(())
+    })
+    .unwrap();
+    let agent_question_hand = case(
+        "agent question hand-over",
+        rec.take(),
+        &[
+            (
+                "FROM attention_items WHERE item_id = ?1",
+                "SEARCH attention_items USING PRIMARY KEY (item_id=?)",
+            ),
+            (
+                "UPDATE attention_items SET state = ?2, resolution = ?3",
+                "SEARCH attention_items USING PRIMARY KEY (item_id=?)",
+            ),
+        ],
+        &[],
+    );
+    agent_question_hand.check(&h.meta);
+
+    rec.tx(|tx| {
+        let _ = catalog::cancel_agent_questions_of_node_tx(tx, "node_plan", NOW_MS)?;
+        Ok(())
+    })
+    .unwrap();
+    let agent_question_cancel = case(
+        "agent questions cancel for a removed node",
+        rec.take(),
+        &[
+            (
+                "FROM attention_items WHERE kind = 'agent_question' AND node_id = ?1",
+                "SEARCH attention_items USING INDEX idx_attention_items_agent_question_node (node_id=?)",
+            ),
+            (
+                "UPDATE attention_items SET state = ?2, resolution = ?3",
+                "SEARCH attention_items USING PRIMARY KEY (item_id=?)",
+            ),
+        ],
+        &[],
+    );
+    agent_question_cancel.check(&h.meta);
+    assert_broken_without(
+        "idx_attention_items_agent_question_node",
+        &[agent_question_cancel],
+        &["agent questions cancel for a removed node"],
+    );
+
+    rec.tx(|tx| {
+        let _ = catalog::detach_agent_questions_tx(tx, None, Some("cc_plan_1"), NOW_MS)?;
+        Ok(())
+    })
+    .unwrap();
+    let agent_question_detach_chat = case(
+        "agent questions detach for a deleted chat",
+        rec.take(),
+        &[
+            (
+                "FROM attention_items WHERE kind = 'agent_question' AND conv_id = ?1",
+                "SEARCH attention_items USING INDEX idx_attention_items_conv (conv_id=?)",
+            ),
+            (
+                "UPDATE attention_items SET conv_id = ?2, bot_id = ?3, state = ?4",
+                "SEARCH attention_items USING PRIMARY KEY (item_id=?)",
+            ),
+        ],
+        &[],
+    );
+    agent_question_detach_chat.check(&h.meta);
+
+    rec.tx(|tx| {
+        let _ = catalog::detach_agent_questions_tx(tx, Some("bot_1"), None, NOW_MS)?;
+        Ok(())
+    })
+    .unwrap();
+    let agent_question_detach_bot = case(
+        "agent questions detach for a deleted Bot",
+        rec.take(),
+        &[
+            (
+                "FROM attention_items WHERE kind = 'agent_question' AND bot_id = ?1",
+                "SEARCH attention_items USING INDEX idx_attention_items_bot_state (bot_id=?)",
+            ),
+            (
+                "UPDATE attention_items SET conv_id = ?2, bot_id = ?3, state = ?4",
+                "SEARCH attention_items USING PRIMARY KEY (item_id=?)",
+            ),
+        ],
+        &[],
+    );
+    agent_question_detach_bot.check(&h.meta);
 }

@@ -863,7 +863,7 @@ fn http_node_delete_inner<M: Meta>(
         }
         let updates = tracker.changes_tx(tx)?;
         set_node_document_access(tx, node_id, false, now_ms)?;
-        delete_node_cloud_state_tx(tx, node_id)?;
+        delete_node_cloud_state_tx(tx, node_id, now_ms)?;
         tx.execute("DELETE FROM nodes WHERE id = ?1", sql_params!(node_id))?;
         Ok(Some((hash, updates)))
     })

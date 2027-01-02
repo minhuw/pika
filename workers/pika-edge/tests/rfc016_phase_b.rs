@@ -50,7 +50,7 @@ use pika_edge::durable_object::{
     find_persistent_schedule_conversation,
     next_control_plane_retry_alarm_ms, prepare_cloud_agent_dispatch,
     prepare_cloud_agent_wake_admit_body, prepare_room_delivery_admit_body,
-    prepare_webhook_outbox_admit_body, resolve_room_logical_project_id, settle_cloud_agent_wake_after_admit_tx,
+    prepare_webhook_outbox_admit_body, resolve_room_logical_project_id, settle_cloud_agent_wake_group_status_tx,
     settle_wait_after_admit_tx, should_arm_control_plane_alarm,
     resolve_webhook_display_name, resolve_webhook_outbox_project_id, settle_room_delivery_after_admit_tx,
     settle_webhook_outbox_after_admit_tx,
@@ -2678,15 +2678,14 @@ async fn wait_retry_rotates_backs_off_and_arms_an_idle_alarm() {
             catalog::mark_cloud_agent_wake_in_flight_tx(tx, "node_rot", "sess_rot", 1, 1, wake_at)
         })
         .unwrap();
-    assert!(
-        !settle_cloud_agent_wake_after_admit_tx(
-            &h.meta,
-            &wake[0],
-            InternalAdmitSendOutcome::TransientRetry,
-            wake_at,
-        )
-        .unwrap()
-    );
+    let handed = settle_cloud_agent_wake_group_status_tx(
+        &h.meta,
+        &wake[0..1],
+        "pending",
+        wake_at,
+    )
+    .unwrap();
+    assert!(handed.is_empty());
     assert!(
         !h.meta
             .read(|r| should_arm_control_plane_alarm(r, wake_at, true, false, false))

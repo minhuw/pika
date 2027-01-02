@@ -2,8 +2,9 @@ use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use pika_core::catalog::{
-    AttentionItemRow, BotUsagePricingStatus, CloudAgentEventUsageInput, IncidentAttentionParams,
-    IngestCloudAgentEventParams, arbitrate_node_online_waits_tx, auto_resolve_open_attention_tx,
+    AgentQuestionEventParams, AttentionItemRow, BotUsagePricingStatus, CloudAgentEventUsageInput,
+    IncidentAttentionParams, IngestCloudAgentEventParams, arbitrate_node_online_waits_tx,
+    auto_resolve_open_attention_tx,
     compute_bot_pause_drain_status, delete_node_channels_for_conn, get_blob_setting,
     ingest_cloud_agent_event_tx, list_all_bot_min_epochs, list_pending_node_deletes,
     mark_relay_conn_offline, open_or_coalesce_incident_attention_tx, record_node_bot_epoch_ack_tx,
@@ -520,6 +521,58 @@ fn handle_cloud_control_ws_frame<M: Meta>(
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
         let usage = parse_cloud_agent_event_usage(val);
+        let question_event = match event_type.as_deref() {
+            Some("question_asked") => {
+                let request_id = val
+                    .get("requestId")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && s.len() <= 256)
+                    .map(str::to_owned);
+                let questions = val
+                    .get("questions")
+                    .cloned()
+                    .filter(|q| q.as_array().is_some_and(|a| !a.is_empty()));
+                match (request_id, questions) {
+                    (Some(request_id), Some(questions)) => Some(AgentQuestionEventParams {
+                        request_id,
+                        questions: Some(questions),
+                        answers: None,
+                        from: None,
+                    }),
+                    _ => None,
+                }
+            }
+            Some("question_closed") => {
+                let request_id = val
+                    .get("requestId")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && s.len() <= 256)
+                    .map(str::to_owned);
+                let answers = val.get("answers").and_then(Value::as_array).map(|list| {
+                    list.iter()
+                        .filter_map(Value::as_str)
+                        .map(|s| truncate_utf8_bytes(s, 32 * 1024))
+                        .collect::<Vec<_>>()
+                });
+                let from = val
+                    .get("from")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && s.len() <= 64)
+                    .map(str::to_owned);
+                request_id.map(|request_id| AgentQuestionEventParams {
+                    request_id,
+                    questions: None,
+                    answers,
+                    from,
+                })
+            }
+            _ => None,
+        };
+        let question_request_id = question_event.as_ref().map(|q| q.request_id.clone());
+        let question_event_kind = event_type.clone();
 
         let params = IngestCloudAgentEventParams {
             authenticated_node_id: nid.clone(),
@@ -535,13 +588,24 @@ fn handle_cloud_control_ws_frame<M: Meta>(
             handed_off,
             summary,
             event_type,
-            agent_id,
+            agent_id: agent_id.clone(),
+            question: question_event,
             usage,
         };
         // 2PC: if the conversation is under a tentative release/seal barrier, `ingest_*` returns a
         // transient retryable error that rolls back this TX — propagate it WITHOUT sending
         // `cloud_agent.event_ack` so the node retries after the barrier commits or aborts.
         let _outcome = meta.tx(|tx| ingest_cloud_agent_event_tx(tx, &params, now))?;
+        if matches!(
+            question_event_kind.as_deref(),
+            Some("question_asked" | "question_closed")
+        ) && let (Some(agent_id), Some(request_id)) = (agent_id.as_deref(), question_request_id.as_deref())
+        {
+            let item_id = pika_core::catalog::agent_question_item_id(nid, agent_id, request_id);
+            if let Ok(Some(row)) = meta.read(|r| pika_core::catalog::get_attention_item(r, &item_id)) {
+                broadcast_attention_item(transport, &row);
+            }
+        }
         send_json(
             transport,
             &att.conn_id,

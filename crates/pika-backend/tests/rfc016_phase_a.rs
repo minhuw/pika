@@ -4656,6 +4656,7 @@ fn dropped_abort_release_barrier_self_heals_via_repair_alarm_and_resumes_callbac
                     summary: Some("resumed callback".into()),
                     event_type: None,
                     agent_id: None,
+                    question: None,
                     usage: None,
                 },
                 clock.now_ms(),

@@ -1,0 +1,37 @@
+{
+  "item": {
+    "id": "agentq_2f6b0c9d8e7a6b5c4d3e2f1a0b9c8d7e",
+    "itemId": "agentq_2f6b0c9d8e7a6b5c4d3e2f1a0b9c8d7e",
+    "kind": "agent_question",
+    "source": "node",
+    "state": "open",
+    "priority": "normal",
+    "attentionSeq": 12,
+    "projRev": 2,
+    "convId": "cc_agent_question_1",
+    "botId": "bot_1",
+    "botName": "Mail Bot",
+    "nodeId": "node_1",
+    "title": "Which inbox should I clean?",
+    "createdAt": 1767000000000,
+    "updatedAt": 1767000001000,
+    "questions": [
+      {
+        "question": "Which inbox should I clean?",
+        "options": [{ "label": "Work" }, { "label": "Personal" }]
+      }
+    ],
+    "agent": {
+      "nodeId": "node_1",
+      "agentId": "agent_1",
+      "requestId": "req_1",
+      "name": "Mail Agent",
+      "online": true
+    }
+  },
+  "call": null,
+  "phoneApprove": {
+    "allowed": false,
+    "code": "approval_check_unavailable"
+  }
+}

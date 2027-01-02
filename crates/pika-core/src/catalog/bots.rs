@@ -260,7 +260,11 @@ pub fn list_bots(r: &dyn MetaRead, limit: usize) -> Result<Vec<BotV2Row>> {
 /// Keeps `cloud_agent_turn_bindings`: the Bot's sessions may still run on their nodes, and a session
 /// without a binding counts as `owner_trusted`. The bindings go with the node
 /// ([`super::delete_node_cloud_state_tx`]).
-pub fn delete_bot_cascade(tx: &mut dyn MetaTx, bot_id: &str, now_ms: i64) -> Result<bool> {
+pub fn delete_bot_cascade(
+    tx: &mut dyn MetaTx,
+    bot_id: &str,
+    now_ms: i64,
+) -> Result<(bool, Vec<AttentionItemRow>)> {
     let p = sql_params!(bot_id);
     let _ = cancel_bot_waits_tx(tx, bot_id, now_ms)?;
     tx.execute(
@@ -268,12 +272,16 @@ pub fn delete_bot_cascade(tx: &mut dyn MetaTx, bot_id: &str, now_ms: i64) -> Res
          WHERE bot_id = ?1 AND status = 'active'",
         sql_params!(bot_id, now_ms),
     )?;
+    // Agent questions survive the Bot: the Agent still waits, so detach them and hand them to
+    // the owner instead of tombstoning them with the Bot's other attention rows.
+    let detached_questions =
+        super::agent_questions::detach_agent_questions_tx(tx, Some(bot_id), None, now_ms)?;
     // Record deleted Bot attention items as `cancelled` tombstones in `attention_closed` with
     // strictly monotonic `attention_seq` BEFORE removing them from `attention_items`.
     let bot_attention_rows: Vec<(String, String, Option<String>)> = tx
         .query(
             "SELECT item_id, kind, conv_id FROM attention_items \
-             WHERE bot_id = ?1 ORDER BY attention_seq ASC, item_id ASC",
+             WHERE bot_id = ?1 AND kind != 'agent_question' ORDER BY attention_seq ASC, item_id ASC",
             p,
         )?
         .into_iter()
@@ -309,7 +317,7 @@ pub fn delete_bot_cascade(tx: &mut dyn MetaTx, bot_id: &str, now_ms: i64) -> Res
         "DELETE FROM cloud_abort_outbox WHERE bot_id = ?1",
         "DELETE FROM bot_node_epoch_acks WHERE bot_id = ?1",
         "DELETE FROM bot_items WHERE bot_id = ?1",
-        "DELETE FROM attention_items WHERE bot_id = ?1",
+        "DELETE FROM attention_items WHERE bot_id = ?1 AND kind != 'agent_question'",
         "DELETE FROM relay_cloud_deliveries WHERE bot_id = ?1",
     ] {
         tx.execute(sql, p)?;
@@ -320,7 +328,8 @@ pub fn delete_bot_cascade(tx: &mut dyn MetaTx, bot_id: &str, now_ms: i64) -> Res
         sql_params!(bot_id, now_ms),
     )?;
     super::schema::delete_setting(tx, &super::bot_items::bot_item_no_setting_key(bot_id))?;
-    Ok(tx.execute("DELETE FROM bots WHERE bot_id = ?1", p)? > 0)
+    let deleted = tx.execute("DELETE FROM bots WHERE bot_id = ?1", p)? > 0;
+    Ok((deleted, detached_questions))
 }
 
 // --- `bot_slugs` helpers ---
@@ -2814,6 +2823,7 @@ pub const ATTENTION_ITEM_KINDS: &[&str] = &[
     "node_offline",
     "doc_proposal",
     "doc_mention",
+    "agent_question",
 ];
 
 /// Canonical unified `AttentionItem.state` values (`RFC-016` Phase C).
@@ -2828,6 +2838,8 @@ pub const ATTENTION_ITEM_STATES: &[&str] = &[
     "unknown",
     "resolved",
     "dismissed",
+    "with_bot",
+    "answered",
 ];
 
 /// Canonical unified `AttentionItem.source` values (`RFC-016` Phase C).
@@ -2970,7 +2982,7 @@ pub enum LocalAttentionResolveError {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn record_attention_closed_tx(
+pub(super) fn record_attention_closed_tx(
     tx: &mut dyn MetaTx,
     item_id: &str,
     kind: &str,
@@ -2997,7 +3009,7 @@ fn record_attention_closed_tx(
     Ok(())
 }
 
-fn check_attention_row_bound(item: &AttentionItemRow) -> Result<()> {
+pub(super) fn check_attention_row_bound(item: &AttentionItemRow) -> Result<()> {
     let opt_len = |v: &Option<String>| v.as_ref().map_or(0, String::len);
     assert_row_bound(
         "attention_items",
@@ -3761,7 +3773,7 @@ pub fn close_attention_items_for_conv_tx(
         let batch = tx.query_map(
             &format!(
                 "SELECT {} FROM {} \
-                 WHERE conv_id = ?1 \
+                 WHERE conv_id = ?1 AND kind != 'agent_question' \
                    AND state NOT IN ('completed', 'denied', 'expired', 'cancelled', 'unknown', 'resolved', 'dismissed') \
                  ORDER BY item_id ASC \
                  LIMIT ?2",
@@ -3822,6 +3834,10 @@ pub fn close_attention_items_for_conv_tx(
             break;
         }
     }
+    // Questions of Agents stay with the Agent when the chat is deleted; the owner can still
+    // answer them.
+    let detached = super::agent_questions::detach_agent_questions_tx(tx, None, Some(conv_id), now_ms)?;
+    closed.extend(detached);
     Ok(closed)
 }
 
@@ -4098,6 +4114,15 @@ pub struct CloudAgentEventUsageInput {
     pub period_key: Option<String>,
 }
 
+/// The question-specific fields of a `question_asked` or `question_closed` event.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AgentQuestionEventParams {
+    pub request_id: String,
+    pub questions: Option<serde_json::Value>,
+    pub answers: Option<Vec<String>>,
+    pub from: Option<String>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct IngestCloudAgentEventParams {
     pub authenticated_node_id: String,
@@ -4114,6 +4139,7 @@ pub struct IngestCloudAgentEventParams {
     pub summary: Option<String>,
     pub event_type: Option<String>,
     pub agent_id: Option<String>,
+    pub question: Option<AgentQuestionEventParams>,
     pub usage: Option<CloudAgentEventUsageInput>,
 }
 
@@ -4312,12 +4338,90 @@ pub fn ingest_cloud_agent_event_tx(
         ),
     )?;
 
+    // Agent questions: `question_asked` records the `agent_question` (and hands it to the owner
+    // at once when the Bot cannot answer), `question_closed` applies the worker receipt and
+    // never wakes the Bot. A close before its question fails without an ACK.
+    let event_type = params
+        .event_type
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let mut question_wake_text: Option<String> = None;
+    let mut question_handed_immediately = false;
+    if catalog_applied {
+        if event_type == Some("question_asked") {
+            let agent_id = params
+                .agent_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| anyhow::anyhow!("question_asked requires agentId"))?;
+            let question = params
+                .question
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("question_asked requires question fields"))?;
+            let questions = question
+                .questions
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("question_asked requires questions"))?;
+            let questions_json = serde_json::to_string(questions)?;
+            let item_id = super::agent_questions::agent_question_item_id(
+                node_id, agent_id, &question.request_id,
+            );
+            let recorded = super::agent_questions::record_agent_question_tx(
+                tx,
+                &super::agent_questions::RecordAgentQuestionParams {
+                    node_id: node_id.to_owned(),
+                    agent_id: agent_id.to_owned(),
+                    session_id: session_id.to_owned(),
+                    request_id: question.request_id.clone(),
+                    controller_gen: params.controller_gen,
+                    event_seq: params.event_seq,
+                    conv_id: resolved_conv_id.clone(),
+                    bot_id: resolved_bot_id.clone(),
+                    bot_epoch: resolved_bot_epoch,
+                    questions_json: questions_json.clone(),
+                },
+                now_ms,
+            )?;
+            question_handed_immediately = recorded.state != "with_bot";
+            question_wake_text = Some(
+                super::agent_questions::agent_question_wake_text(
+                    &item_id,
+                    node_id,
+                    agent_id,
+                    &questions_json,
+                ),
+            );
+        } else if event_type == Some("question_closed") {
+            let agent_id = params
+                .agent_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| anyhow::anyhow!("question_closed requires agentId"))?;
+            let question = params
+                .question
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("question_closed requires question fields"))?;
+            let _ = super::agent_questions::close_agent_question_tx(
+                tx,
+                node_id,
+                agent_id,
+                &question.request_id,
+                question.answers.as_deref(),
+                question.from.as_deref(),
+                now_ms,
+            )?;
+        }
+    }
+
     // Sink 2 (`wake`): check owning conversation & Bot epoch freshness.
     let bot_row = match resolved_bot_id.as_deref() {
         Some(bid) => get_bot_by_id(tx, bid)?,
         None => None,
     };
-    let (wake_status, occurrence_id) = match resolved_conv_id.as_deref() {
+    let (mut wake_status, mut occurrence_id) = match resolved_conv_id.as_deref() {
         None => ("skipped", None),
         Some(cid) => {
             let occ = format!(
@@ -4362,6 +4466,15 @@ pub fn ingest_cloud_agent_event_tx(
             }
         }
     };
+
+    if event_type == Some("question_closed") {
+        wake_status = "skipped";
+        occurrence_id = None;
+    } else if event_type == Some("question_asked")
+        && (question_handed_immediately || !catalog_applied)
+    {
+        wake_status = "skipped";
+    }
 
     // Sink 3 (`usage`): append-only billing ledger runs EVEN when catalog or wake is skipped!
     let mut usage_recorded = false;
@@ -4410,7 +4523,15 @@ pub fn ingest_cloud_agent_event_tx(
         handed_off: params.handed_off,
         // Only a pending wake reads the summary, and nothing reads the payload: the row stays for
         // good, because it is what a late replay of the event is recognized by.
-        summary: params.summary.clone().filter(|_| wake_status == "pending"),
+        summary: if wake_status == "pending" {
+            if event_type == Some("question_asked") {
+                question_wake_text
+            } else {
+                params.summary.clone()
+            }
+        } else {
+            None
+        },
         payload_json: "{}".to_owned(),
         catalog_status: catalog_status.to_owned(),
         wake_status: wake_status.to_owned(),

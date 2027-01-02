@@ -2251,6 +2251,7 @@ async fn scheduled_release_backoff_and_wake_guard() {
                     summary: Some("finished in-flight turn".into()),
                     event_type: None,
                     agent_id: None,
+                    question: None,
                     usage: None,
                 },
                 now_ms,
