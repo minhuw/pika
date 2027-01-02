@@ -3465,9 +3465,12 @@ async function runWorkerMain(): Promise<void> {
 	): Promise<Record<string, unknown>> => {
 		if (!runtime) return Promise.reject(new Error("worker not initialized"));
 		const session = runtime.session;
-		// Ensure any unmatched trailing toolCall from a prior crash is closed with a synthetic interrupted result
-		repairUnmatchedTrailingToolCalls(session.sessionManager);
-		flushSessionEntries();
+		// Ensure any unmatched trailing toolCall from a prior crash is closed with a synthetic interrupted result,
+		// but never while a live turn is streaming (an in-flight tool call has not persisted its toolResult yet).
+		if (!session.isStreaming) {
+			repairUnmatchedTrailingToolCalls(session.sessionManager);
+			flushSessionEntries();
+		}
 
 		if (options?.resetMaxTurns && maxTurnsState) {
 			maxTurnsState.completedTurns = 0;
@@ -3513,16 +3516,22 @@ async function runWorkerMain(): Promise<void> {
 				if (!isBusy && !session.isStreaming && (pendingModelsRefresh || modelsRefreshInFlight)) {
 					await flushPendingModelsRefresh();
 				}
-				await ensureProjectTrust(session);
+				if (!session.isStreaming) {
+					await ensureProjectTrust(session);
+				}
 				await session.prompt(promptText, {
 					...(command.images ? { images: command.images } : {}),
-					...(command.streamingBehavior ? { streamingBehavior: command.streamingBehavior } : {}),
+					streamingBehavior: command.streamingBehavior ?? (options?.dataOnly ? "followUp" : "steer"),
 					source: "rpc",
 					preflightResult: (disposition) => {
 						if (disposition === "started") {
 							isBusy = true;
 							clearIdleTimer();
 							emitStatus("running", session);
+						} else if (disposition === "queued") {
+							isBusy = true;
+							clearIdleTimer();
+							emitStatus(effectiveRunState(session), session);
 						} else if (disposition === "handled") {
 							settleIdleIfReady(session);
 						}
@@ -3633,12 +3642,38 @@ async function runWorkerMain(): Promise<void> {
 					replyOk(await runPromptCommand(command, cloudTurn));
 					return;
 				case "steer":
-					await session.steer(command.message, command.images);
-					replyOk();
+					if (session.isStreaming) {
+						await session.steer(command.message, command.images);
+						replyOk();
+					} else {
+						replyOk(
+							await runPromptCommand(
+								{
+									message: command.message,
+									...(command.images ? { images: command.images } : {}),
+									streamingBehavior: "steer",
+								},
+								cloudTurn,
+							),
+						);
+					}
 					return;
 				case "follow_up":
-					await session.followUp(command.message, command.images);
-					replyOk();
+					if (session.isStreaming) {
+						await session.followUp(command.message, command.images);
+						replyOk();
+					} else {
+						replyOk(
+							await runPromptCommand(
+								{
+									message: command.message,
+									...(command.images ? { images: command.images } : {}),
+									streamingBehavior: "followUp",
+								},
+								cloudTurn,
+							),
+						);
+					}
 					return;
 				case "abort":
 					await session.abort();

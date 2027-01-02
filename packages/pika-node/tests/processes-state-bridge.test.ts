@@ -136,6 +136,62 @@ await import(${JSON.stringify(agentHostUrl)});
 	return file;
 }
 
+/**
+ * Real `agent-host` worker that holds a real `process-event` notice turn inside
+ * `before_agent_start` (after Pi marks `isStreaming = true` and before `agent_start`
+ * emits `runState: "running"`) until `/release-notice` runs. Forces the exact
+ * notice-vs-prompt race without sleeps.
+ */
+function writeNoticeGateWorker(dir: string): string {
+	const file = join(dir, "notice-gate-worker.mjs");
+	const agentHostUrl = new URL("../src/agent-host.ts", import.meta.url).href;
+	const manifestUrl = new URL("../../agent-modules/manifest.ts", import.meta.url).href;
+	writeFileSync(
+		file,
+		`import { fileURLToPath } from "node:url";
+const manifest = await import(${JSON.stringify(manifestUrl)});
+const realPikaModule = manifest.AGENT_MODULE_FACTORIES["./pika/index.ts"];
+manifest.AGENT_MODULE_FACTORIES["./pika/index.ts"] = (host) => {
+	const realFactory = realPikaModule(host);
+	return (pi) => {
+		realFactory(pi);
+		let releaseNotice = null;
+		let releasedEarly = false;
+		pi.registerCommand("release-notice", {
+			description: "Release held process-event notice turn",
+			handler: async () => {
+				if (releaseNotice) {
+					const fn = releaseNotice;
+					releaseNotice = null;
+					fn();
+				} else {
+					releasedEarly = true;
+				}
+			},
+		});
+		pi.on("before_agent_start", async (event, ctx) => {
+			if (event.messageType === "custom" && event.message?.customType === "process-event") {
+				ctx.ui.notify("NOTICE_TURN_HELD", "info");
+				if (releasedEarly) {
+					releasedEarly = false;
+					return undefined;
+				}
+				await new Promise((resolve) => {
+					releaseNotice = resolve;
+				});
+			}
+			return undefined;
+		});
+	};
+};
+process.argv[1] = fileURLToPath(${JSON.stringify(agentHostUrl)});
+await import(${JSON.stringify(agentHostUrl)});
+`,
+		"utf8",
+	);
+	return file;
+}
+
 describe("projectProcessesForWire hygiene & bounds", () => {
 	it("preserves raw statuses, strips host-only paths/keys, redacts secrets, and bounds rows/strings", () => {
 		const longCommand = `echo ${"x".repeat(4_000)}`;
@@ -1040,6 +1096,350 @@ describe("processes_state bridge (real agent-host + processes module)", () => {
 			}
 		}
 	}, 90_000);
+
+	it("queues a prompt without streamingBehavior when a process-exit notice starts a turn and runs it once", async () => {
+		const env = makeEnv({
+			server: null,
+			config: { sandbox: { enabled: false } },
+			agentOptions: { workerPath: REAL_AGENT_WORKER, injectFauxProvider: true, skipAgentModules: false },
+		});
+		env.restart({ agentOptions: { workerPath: writeNoticeGateWorker(env.workspace.dir) } });
+		const client = env.connect("admin");
+		const { agent } = await client.request<{ agent: AgentInfo }>("agent.spawn", {
+			profile: { kind: "coding", cwd: env.workspace.dir },
+			name: "Notice Prompt Race",
+		});
+		await client.request("agent.attach", { agentId: agent.agentId });
+
+		const exitFlag = join(env.workspace.dir, "exit-quick-task.flag");
+		const exitScript = join(env.workspace.dir, "wait-and-exit.mjs");
+		writeFileSync(
+			exitScript,
+			`import { existsSync } from "node:fs";
+const flag = process.argv[2];
+const timer = setInterval(() => {
+	if (existsSync(flag)) {
+		clearInterval(timer);
+		process.exit(0);
+	}
+}, 15);
+`,
+			"utf8",
+		);
+		await promptAndCollect(
+			client,
+			agent.agentId,
+			`__FAUX_CALL_TOOL__ process_start ${JSON.stringify({
+				name: "quick-task",
+				kind: "task",
+				command: `node ${JSON.stringify(exitScript)} ${JSON.stringify(exitFlag)}`,
+			})}`,
+		);
+		await until(
+			async () => {
+				const { agents } = await client.request<{ agents: AgentInfo[] }>("agent.list", {});
+				return agents.find((item) => item.agentId === agent.agentId)?.runState === "idle";
+			},
+			10_000,
+			"worker idle before triggering quick-task exit",
+		);
+		const heldWait = client.inbox.waitFor(
+			(m) =>
+				m.type === "agent.event" &&
+				m.agentId === agent.agentId &&
+				(m.event as { type?: string; message?: string }).type === "notify" &&
+				(m.event as { message?: string }).message === "NOTICE_TURN_HELD",
+			15_000,
+			"process-event notice turn held in before_agent_start",
+		);
+		writeFileSync(exitFlag, "exit\n", "utf8");
+		await heldWait;
+
+		// At this exact point Pi has already started the notice turn (isStreaming === true)
+		// while agent_start has not fired yet, so the daemon and browser still see runState === "idle"
+		// and the web composer dispatches `{ type: "prompt" }` with no `streamingBehavior`.
+		const beforeList = await client.request<{ agents: AgentInfo[] }>("agent.list", {});
+		expect(beforeList.agents.find((item) => item.agentId === agent.agentId)?.runState).toBe("idle");
+
+		const ownerText = "owner follow-up during process notice";
+		const queued = await client.request<{ response: { data?: Record<string, unknown> }; agent?: AgentInfo }>(
+			"agent.command",
+			{
+				agentId: agent.agentId,
+				command: { type: "prompt", message: ownerText, messageId: "owner-notice-race-1" },
+			},
+		);
+		expect(queued.response.data?.disposition).toBe("queued");
+		expect(queued.agent?.runState).toBe("running");
+
+		// Duplicate messageId replay must not queue the message a second time.
+		const replay = await client.request<{ response: { data?: Record<string, unknown> } }>("agent.command", {
+			agentId: agent.agentId,
+			command: { type: "prompt", message: ownerText, messageId: "owner-notice-race-1" },
+		});
+		expect(replay.response.data?.disposition).toBe("queued");
+
+		// A subsequent default owner steer must not overtake the earlier raced prompt.
+		const secondOwnerText = "subsequent default steer after raced prompt";
+		await client.request("agent.command", {
+			agentId: agent.agentId,
+			command: { type: "steer", message: secondOwnerText },
+		});
+
+		const settledIdle = client.inbox.next(
+			(m) =>
+				m.type === "agent.status" &&
+				(m.agent as AgentInfo).agentId === agent.agentId &&
+				(m.agent as AgentInfo).runState === "idle",
+			15_000,
+			"idle after notice turn and queued owner prompts finish",
+		);
+		const releaseReply = await client.request<{ response: { data?: Record<string, unknown> } }>("agent.command", {
+			agentId: agent.agentId,
+			command: { type: "prompt", message: "/release-notice" },
+		});
+		expect(releaseReply.response.data?.disposition).toBe("handled");
+		await settledIdle;
+
+		// Inspect the persisted branch from a fresh attach: notice ran, then ownerText, then secondOwnerText, each once.
+		const inspector = env.connect("admin");
+		const attached = await inspector.request<{ entries: Array<{ type: string; customType?: string; message?: { role?: string; content?: Array<{ type?: string; text?: string }> } }> }>(
+			"agent.attach",
+			{ agentId: agent.agentId },
+		);
+		const textOf = (entry: (typeof attached.entries)[number]): string =>
+			Array.isArray(entry.message?.content)
+				? entry.message.content.filter((b) => b.type === "text" && typeof b.text === "string").map((b) => b.text).join("")
+				: "";
+		const noticeIndex = attached.entries.findIndex(
+			(e) => e.type === "custom_message" && e.customType === "process-event",
+		);
+		expect(noticeIndex).toBeGreaterThan(-1);
+		const ownerIndices = attached.entries
+			.map((e, i) => (e.type === "message" && e.message?.role === "user" && textOf(e) === ownerText ? i : -1))
+			.filter((i) => i !== -1);
+		expect(ownerIndices).toHaveLength(1);
+		const ownerIndex = ownerIndices[0]!;
+		expect(ownerIndex).toBeGreaterThan(noticeIndex);
+		const secondOwnerIndices = attached.entries
+			.map((e, i) => (e.type === "message" && e.message?.role === "user" && textOf(e) === secondOwnerText ? i : -1))
+			.filter((i) => i !== -1);
+		expect(secondOwnerIndices).toHaveLength(1);
+		const secondOwnerIndex = secondOwnerIndices[0]!;
+		expect(secondOwnerIndex).toBeGreaterThan(ownerIndex);
+		const replyAfterSecond = attached.entries
+			.slice(secondOwnerIndex + 1)
+			.find((e) => e.type === "message" && e.message?.role === "assistant");
+		expect(replyAfterSecond).toBeDefined();
+		expect(textOf(replyAfterSecond!)).toContain("faux reply");
+	}, 60_000);
+
+	it("queues a prompt during an in-flight tool call without injecting a synthetic interrupted toolResult or clobbering waiting_input", async () => {
+		const env = realWorkerEnv();
+		const client = env.connect("admin");
+		const { agent } = await client.request<{ agent: AgentInfo }>("agent.spawn", {
+			profile: { kind: "coding", cwd: env.workspace.dir },
+			name: "Prompt During Tool",
+		});
+		await client.request("agent.attach", { agentId: agent.agentId });
+
+		await client.request("agent.command", {
+			agentId: agent.agentId,
+			command: {
+				type: "prompt",
+				message: `__FAUX_CALL_TOOL__ ask_user ${JSON.stringify({
+					title: "Decision",
+					questions: [{ id: "q1", prompt: "Pick one", options: [{ id: "a", label: "Alpha" }, { id: "b", label: "Beta" }] }],
+				})}`,
+			},
+		});
+		const waiting = await client.inbox.waitFor(
+			(m) =>
+				m.type === "agent.status" &&
+				(m.agent as AgentInfo).agentId === agent.agentId &&
+				(m.agent as AgentInfo).runState === "waiting_input" &&
+				(m.agent as AgentInfo).pendingRequests.length === 1,
+			15_000,
+			"waiting_input for ask_user",
+		);
+		const requestId = (waiting.agent as AgentInfo).pendingRequests[0]!.id;
+
+		const queuedText = "follow-up sent while ask_user is open";
+		const queued = await client.request<{ response: { data?: Record<string, unknown> }; agent?: AgentInfo }>(
+			"agent.command",
+			{
+				agentId: agent.agentId,
+				command: { type: "prompt", message: queuedText },
+			},
+		);
+		expect(queued.response.data?.disposition).toBe("queued");
+		expect(queued.agent?.runState).toBe("waiting_input");
+		expect(queued.agent?.pendingRequests.map((r) => r.id)).toEqual([requestId]);
+
+		const idleAfterAll = client.inbox.next(
+			(m) =>
+				m.type === "agent.status" &&
+				(m.agent as AgentInfo).agentId === agent.agentId &&
+				(m.agent as AgentInfo).runState === "idle",
+			15_000,
+			"idle after ask_user answer and queued prompt",
+		);
+		await client.request("agent.respond", {
+			agentId: agent.agentId,
+			requestId,
+			response: { answers: [{ questionId: "q1", selected: ["a"] }] },
+		});
+		await idleAfterAll;
+
+		const inspector = env.connect("admin");
+		const attached = await inspector.request<{
+			entries: Array<{
+				type: string;
+				message?: { role?: string; isError?: boolean; content?: Array<{ type?: string; text?: string }> };
+			}>;
+		}>("agent.attach", { agentId: agent.agentId });
+		const textOf = (entry: (typeof attached.entries)[number]): string =>
+			Array.isArray(entry.message?.content)
+				? entry.message.content.filter((b) => b.type === "text" && typeof b.text === "string").map((b) => b.text).join("")
+				: "";
+		const toolResults = attached.entries.filter((e) => e.type === "message" && e.message?.role === "toolResult");
+		expect(toolResults).toHaveLength(1);
+		expect(toolResults[0]!.message?.isError).toBe(false);
+		expect(textOf(toolResults[0]!)).not.toContain("Interrupted: agent host exited");
+		expect(textOf(toolResults[0]!)).toContain("Alpha");
+
+		const queuedUsers = attached.entries.filter(
+			(e) => e.type === "message" && e.message?.role === "user" && textOf(e) === queuedText,
+		);
+		expect(queuedUsers).toHaveLength(1);
+		const lastEntry = attached.entries.at(-1);
+		expect(lastEntry?.type).toBe("message");
+		expect(lastEntry?.message?.role).toBe("assistant");
+		expect(textOf(lastEntry!)).toContain("faux reply");
+	}, 60_000);
+
+	it("starts a turn when steer or follow_up arrives after the worker has already become idle", async () => {
+		const env = realWorkerEnv();
+		const client = env.connect("admin");
+		const { agent } = await client.request<{ agent: AgentInfo }>("agent.spawn", {
+			profile: { kind: "coding", cwd: env.workspace.dir },
+			name: "Steer FollowUp When Idle",
+		});
+		await client.request("agent.attach", { agentId: agent.agentId });
+
+		for (const [type, text] of [
+			["steer", "steer after turn ended"],
+			["follow_up", "follow_up after turn ended"],
+		] as const) {
+			const idleWait = client.inbox.next(
+				(m) =>
+					m.type === "agent.status" &&
+					(m.agent as AgentInfo).agentId === agent.agentId &&
+					(m.agent as AgentInfo).runState === "idle",
+				15_000,
+				`idle after ${type} on idle worker`,
+			);
+			const res = await client.request<{ response: { data?: Record<string, unknown> } }>("agent.command", {
+				agentId: agent.agentId,
+				command: { type, message: text },
+			});
+			expect(res.response.data?.disposition).toBe("started");
+			await idleWait;
+		}
+
+		const inspector = env.connect("admin");
+		const attached = await inspector.request<{
+			entries: Array<{ type: string; message?: { role?: string; content?: Array<{ type?: string; text?: string }> } }>;
+		}>("agent.attach", { agentId: agent.agentId });
+		const userTexts = attached.entries
+			.filter((e) => e.type === "message" && e.message?.role === "user")
+			.map((e) => (e.message?.content ?? []).filter((b) => b.type === "text").map((b) => b.text).join(""));
+		expect(userTexts).toEqual(["steer after turn ended", "follow_up after turn ended"]);
+	}, 60_000);
+
+	it("does not abort or end a running turn when /compact is sent as steer", async () => {
+		const env = realWorkerEnv();
+		const client = env.connect("admin");
+		const { agent } = await client.request<{ agent: AgentInfo }>("agent.spawn", {
+			profile: { kind: "coding", cwd: env.workspace.dir },
+			name: "Steer Slash Command",
+		});
+		await client.request("agent.attach", { agentId: agent.agentId });
+
+		await client.request("agent.command", {
+			agentId: agent.agentId,
+			command: {
+				type: "prompt",
+				message: `__FAUX_CALL_TOOL__ ask_user ${JSON.stringify({
+					title: "Keep going",
+					questions: [{ id: "q1", prompt: "Choose", options: [{ id: "a", label: "Alpha" }, { id: "b", label: "Beta" }] }],
+				})}`,
+			},
+		});
+		const waiting = await client.inbox.waitFor(
+			(m) =>
+				m.type === "agent.status" &&
+				(m.agent as AgentInfo).agentId === agent.agentId &&
+				(m.agent as AgentInfo).runState === "waiting_input" &&
+				(m.agent as AgentInfo).pendingRequests.length === 1,
+			15_000,
+			"waiting_input before /compact steer",
+		);
+		const requestId = (waiting.agent as AgentInfo).pendingRequests[0]!.id;
+
+		// /compact typed while the agent is working arrives as steer: it must queue for the model
+		// without invoking compactSession() or aborting the active turn.
+		await client.request("agent.command", {
+			agentId: agent.agentId,
+			command: { type: "steer", message: "/compact" },
+		});
+
+		const duringList = await client.request<{ agents: AgentInfo[] }>("agent.list", {});
+		const liveAgent = duringList.agents.find((item) => item.agentId === agent.agentId);
+		expect(liveAgent?.runState).toBe("waiting_input");
+		expect(liveAgent?.pendingRequests.map((r) => r.id)).toEqual([requestId]);
+
+		const idleAfterAll = client.inbox.next(
+			(m) =>
+				m.type === "agent.status" &&
+				(m.agent as AgentInfo).agentId === agent.agentId &&
+				(m.agent as AgentInfo).runState === "idle",
+			15_000,
+			"idle after answering ask_user and draining steered /compact",
+		);
+		await client.request("agent.respond", {
+			agentId: agent.agentId,
+			requestId,
+			response: { answers: [{ questionId: "q1", selected: ["a"] }] },
+		});
+		await idleAfterAll;
+
+		const inspector = env.connect("admin");
+		const attached = await inspector.request<{
+			entries: Array<{
+				type: string;
+				message?: { role?: string; isError?: boolean; content?: Array<{ type?: string; text?: string }> };
+			}>;
+		}>("agent.attach", { agentId: agent.agentId });
+		const textOf = (entry: (typeof attached.entries)[number]): string =>
+			Array.isArray(entry.message?.content)
+				? entry.message.content.filter((b) => b.type === "text" && typeof b.text === "string").map((b) => b.text).join("")
+				: "";
+		expect(attached.entries.some((e) => e.type === "compaction")).toBe(false);
+		const toolResults = attached.entries.filter((e) => e.type === "message" && e.message?.role === "toolResult");
+		expect(toolResults).toHaveLength(1);
+		expect(toolResults[0]!.message?.isError).toBe(false);
+		expect(textOf(toolResults[0]!)).toContain("Alpha");
+		const compactIndex = attached.entries.findIndex(
+			(e) => e.type === "message" && e.message?.role === "user" && textOf(e) === "/compact",
+		);
+		expect(compactIndex).toBeGreaterThan(-1);
+		const replyAfterCompact = attached.entries
+			.slice(compactIndex + 1)
+			.find((e) => e.type === "message" && e.message?.role === "assistant");
+		expect(replyAfterCompact).toBeDefined();
+		expect(textOf(replyAfterCompact!)).toContain("faux reply");
+	}, 60_000);
 });
 
 describe("agent.attach snapshot replay & cache invalidation", () => {
