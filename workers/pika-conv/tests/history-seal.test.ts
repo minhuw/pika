@@ -244,21 +244,32 @@ async function statusOf(uid: string, convId: string): Promise<{ status: string; 
 	return (await r.json()) as { status: string; sealed: boolean; sealInProgress: boolean };
 }
 
-/** A provider stream that settles a short DO-context delay after seal aborts it. */
-function useAbortDelayedStream(onStarted: () => void, delayMs = 150): void {
+/** A provider stream that settles only after the test releases it, polling from a DO-context timer. */
+function useAbortDelayedStream(onStarted: () => void): { release: () => void } {
+	let release = false;
 	setTestProviderStreamFactory((model, _ctx, opts) => {
 		const s = createAssistantMessageEventStream();
 		onStarted();
 		opts?.signal?.addEventListener("abort", () => {
 			// The timer is created inside ConversationDO's own I/O context.
-			setTimeout(() => {
+			const finish = () => {
+				if (!release) {
+					setTimeout(finish, 5);
+					return;
+				}
 				const msg = makeAssistant(model, "aborted");
 				s.push({ type: "error", reason: "aborted", error: msg });
 				s.end(msg);
-			}, delayMs);
+			};
+			setTimeout(finish, 5);
 		});
 		return s;
 	});
+	return {
+		release: () => {
+			release = true;
+		},
+	};
 }
 
 async function waitForSealInProgress(uid: string, convId: string): Promise<void> {
@@ -436,7 +447,7 @@ describe("Seal bound, expiry, and repair behind a seal (0.13.0)", () => {
 		const turnStarted = new Promise<void>((r) => {
 			started = r;
 		});
-		useAbortDelayedStream(started, 150);
+		const streamGate = useAbortDelayedStream(started);
 		expect(
 			(await signedFetch(uid, convPurge, "POST", "/messages", { body: { requestId: "purge-1", text: "hold seal" } })).status,
 		).toBe(202);
@@ -444,6 +455,7 @@ describe("Seal bound, expiry, and repair behind a seal (0.13.0)", () => {
 		const sealPromise = signedFetch(uid, convPurge, "POST", "/__internal/seal");
 		await waitForSealInProgress(uid, convPurge);
 		const purgePromise = signedFetch(uid, convPurge, "POST", "/__internal/purge");
+		streamGate.release();
 		const seal = await sealPromise;
 		expect(seal.status).toBe(409);
 		expect(await seal.json()).toMatchObject({ error: "history_unavailable" });
@@ -511,7 +523,7 @@ describe("Seal bound, expiry, and repair behind a seal (0.13.0)", () => {
 		const turnStarted = new Promise<void>((r) => {
 			started = r;
 		});
-		useAbortDelayedStream(started, 150);
+		const streamGate = useAbortDelayedStream(started);
 		expect(
 			(await signedFetch(uid, convPurge, "POST", "/messages", { body: { requestId: "purge-exp", text: "hold seal" } })).status,
 		).toBe(202);
@@ -521,6 +533,7 @@ describe("Seal bound, expiry, and repair behind a seal (0.13.0)", () => {
 		});
 		await waitForSealInProgress(uid, convPurge);
 		const purgePromise = signedFetch(uid, convPurge, "POST", "/__internal/purge");
+		streamGate.release();
 		const seal = await sealPromise;
 		expect(seal.status).toBe(409);
 		expect(await seal.json()).toMatchObject({ error: "seal_attempt_expired" });
@@ -554,7 +567,7 @@ describe("Seal bound, expiry, and repair behind a seal (0.13.0)", () => {
 		const turnStarted = new Promise<void>((r) => {
 			started = r;
 		});
-		useAbortDelayedStream(started, 150);
+		const streamGate = useAbortDelayedStream(started);
 		expect(
 			(await signedFetch(uid, convId, "POST", "/messages", { body: { requestId: "repair-1", text: "hold seal" } })).status,
 		).toBe(202);
@@ -574,6 +587,7 @@ describe("Seal bound, expiry, and repair behind a seal (0.13.0)", () => {
 		expect(await repair.json()).toMatchObject({ error: "archive_repair_in_progress" });
 		expect(sealDone).toBe(false);
 
+		streamGate.release();
 		const seal = await sealPromise;
 		expect(seal.status).toBe(200);
 		const repairAfter = await signedFetch(uid, convId, "POST", "/__internal/archive-repair", {

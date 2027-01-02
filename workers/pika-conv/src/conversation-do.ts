@@ -87,11 +87,17 @@ import {
 	HISTORY_COLUMNS,
 	HISTORY_DDL,
 	HISTORY_GET_TIMEOUT_MS,
+	HISTORY_MAX_CONSECUTIVE_FAILURES,
+	HISTORY_PUT_TIMEOUT_MS,
 	type HistoryBucket,
 	HistoryReader,
 	HistoryUnavailableError,
+	HistoryWriter,
+	historyPass,
 	historyPrefix,
+	purgeHistory,
 	SEAL_MAX_HISTORY_SEGMENTS,
+	SEGMENT_TARGET_BYTES,
 	SealAttemptExpiredError,
 } from "./history.ts";
 import {
@@ -558,8 +564,19 @@ export class ConversationDO extends DurableObject<Env> {
 	#sealPendingCount = 0;
 	#sseHub: CloudSseHub | undefined;
 	#historyReader: HistoryReader | undefined;
+	#historyWriter: HistoryWriter | undefined;
 	#historyBucketForTest: HistoryBucket | null | undefined;
 	#historyGetTimeoutMs = HISTORY_GET_TIMEOUT_MS;
+	#historyTargetBytes = SEGMENT_TARGET_BYTES;
+	#historyPutTimeoutMs = HISTORY_PUT_TIMEOUT_MS;
+	#historyMaxSegments = 8;
+	#historyNextAt: number | null = null;
+	#historyAttempts = 0;
+	#historyPassInFlight: Promise<void> | undefined;
+	#historyPassToken: object | undefined;
+	#historyLastResult: "again" | "busy" | "rest" | "error" | undefined;
+	#historyHalted = false;
+	#historyResetRequested = false;
 	#sseIdleCloseMs = SSE_IDLE_CLOSE_MS;
 
 	// RFC-014 / RFC-016 approval & cold-reload state
@@ -617,6 +634,9 @@ export class ConversationDO extends DurableObject<Env> {
 		simulateEvictAfterReceiptForTest?: ((approvalId: string) => boolean) | null;
 		historyBucket?: HistoryBucket | null;
 		historyGetTimeoutMs?: number;
+		historyTargetBytes?: number;
+		historyPutTimeoutMs?: number;
+		historyMaxSegments?: number;
 		resetOpenHandlesForTest?: boolean;
 	}): void {
 		if (opts.now) this.#clock = opts.now;
@@ -679,6 +699,15 @@ export class ConversationDO extends DurableObject<Env> {
 			this.#historyGetTimeoutMs = opts.historyGetTimeoutMs;
 			this.#historyReader = undefined;
 		}
+		if (opts.historyTargetBytes !== undefined) {
+			this.#historyTargetBytes = opts.historyTargetBytes;
+		}
+		if (opts.historyPutTimeoutMs !== undefined) {
+			this.#historyPutTimeoutMs = opts.historyPutTimeoutMs;
+		}
+		if (opts.historyMaxSegments !== undefined) {
+			this.#historyMaxSegments = opts.historyMaxSegments;
+		}
 		if (opts.resetOpenHandlesForTest) {
 			this.#commitObs?.detach();
 			this.#commitObs = undefined;
@@ -695,6 +724,12 @@ export class ConversationDO extends DurableObject<Env> {
 			this.#coldRecoveryChecked = false;
 			this.#hostSchemaEnsured = false;
 			this.#historyReader = undefined;
+			this.#historyWriter = undefined;
+			this.#historyNextAt = null;
+			this.#historyAttempts = 0;
+			this.#historyLastResult = undefined;
+			this.#historyHalted = false;
+			this.#historyResetRequested = false;
 		}
 	}
 
@@ -803,17 +838,133 @@ export class ConversationDO extends DurableObject<Env> {
 		return row !== undefined;
 	}
 
+	#historyBucket(): HistoryBucket | undefined {
+		return this.#historyBucketForTest !== undefined ? (this.#historyBucketForTest ?? undefined) : this.env.PIKA_HISTORY;
+	}
+
 	#historyReaderFor(meta: HostMetaRow): HistoryReader {
 		if (!this.#historyReader) {
-			const bucket = this.#historyBucketForTest !== undefined ? (this.#historyBucketForTest ?? undefined) : this.env.PIKA_HISTORY;
 			this.#historyReader = new HistoryReader(
 				this.#ensureDb(),
-				bucket,
+				this.#historyBucket(),
 				historyPrefix(meta.uid, meta.conversation_id),
 				{ getTimeoutMs: this.#historyGetTimeoutMs },
 			);
 		}
 		return this.#historyReader;
+	}
+
+	#historyWriterFor(): HistoryWriter {
+		this.#historyWriter ??= new HistoryWriter();
+		return this.#historyWriter;
+	}
+
+	/** Starts one history pass in the background when none is running. Nothing awaits it. */
+	#kickHistory(gen: number, resetFailures = false): void {
+		if (this.#purged || this.#lifecycleGen !== gen) return;
+		if (this.#historyHalted) return;
+		if (resetFailures) this.#historyResetRequested = true;
+		if (this.#historyPassInFlight) return;
+		const token = {};
+		this.#historyPassToken = token;
+		const run = (async () => {
+			try {
+				await this.#runHistoryPass(gen);
+			} catch {
+				// #runHistoryPass records errors itself; a pass never throws into waitUntil.
+			} finally {
+				if (this.#historyPassToken === token) {
+					this.#historyPassInFlight = undefined;
+					this.#historyPassToken = undefined;
+				}
+			}
+			if (!this.#purged && this.#lifecycleGen === gen) {
+				if (this.#historyResetRequested && !this.#historyHalted) {
+					this.#kickHistory(gen);
+				}
+				await this.#reconcileAlarm().catch(() => {});
+			}
+		})();
+		this.#historyPassInFlight = run;
+		this.ctx.waitUntil(run);
+	}
+
+	async #runHistoryPass(gen: number): Promise<void> {
+		if (this.#purged || this.#lifecycleGen !== gen) return;
+		const db = this.#ensureDb();
+		if (this.#historyResetRequested) {
+			this.#historyResetRequested = false;
+			await db.run(`UPDATE host_meta SET history_failures = 0 WHERE singleton = 1`);
+		}
+		const meta = await this.#readHostMeta();
+		if (!meta || meta.sealed === 1) {
+			this.#historyNextAt = null;
+			return;
+		}
+		let result: "again" | "busy" | "rest";
+		try {
+			result = await historyPass({
+				db,
+				bucket: this.#historyBucket(),
+				prefix: historyPrefix(meta.uid, meta.conversation_id),
+				writer: this.#historyWriterFor(),
+				now: () => this.#now(),
+				stopped: () => this.#purged || this.#lifecycleGen !== gen,
+				maxSegments: this.#historyMaxSegments,
+				target: this.#historyTargetBytes,
+				putTimeoutMs: this.#historyPutTimeoutMs,
+			});
+		} catch (err) {
+			// Errors here are logged once and never set #storageFullDetected. Five in a row rest until the next open or compaction.
+			this.#historyLastResult = "error";
+			const reason = err instanceof Error ? err.message : String(err);
+			console.warn(`history pass failed: ${reason}`);
+			let failures = 1;
+			try {
+				failures = await db.transaction(async (tx) => {
+					await tx.run(`UPDATE host_meta SET history_failures = history_failures + 1 WHERE singleton = 1`);
+					const row = await tx.get<{ history_failures: number }>(
+						`SELECT history_failures FROM host_meta WHERE singleton = 1`,
+					);
+					return row?.history_failures ?? 1;
+				});
+			} catch {
+				// The pass still backs off in memory if the counter could not be stored.
+				failures = Math.max(1, meta.history_failures + 1);
+			}
+			this.#historyNextAt =
+				failures >= HISTORY_MAX_CONSECUTIVE_FAILURES ? null : this.#now() + computeBackoffMs(failures - 1);
+			return;
+		}
+		if (this.#purged || this.#lifecycleGen !== gen) return;
+		this.#historyLastResult = result;
+		if (meta.history_failures !== 0) {
+			await db.run(`UPDATE host_meta SET history_failures = 0 WHERE singleton = 1`).catch(() => {});
+		}
+		if (result === "again") {
+			this.#historyAttempts = 0;
+			this.#historyNextAt = this.#now() + 1_000;
+		} else if (result === "busy") {
+			this.#historyAttempts += 1;
+			this.#historyNextAt = this.#now() + computeBackoffMs(this.#historyAttempts - 1);
+		} else {
+			this.#historyAttempts = 0;
+			this.#historyNextAt = null;
+		}
+	}
+
+	/** Test helper: run one history pass to completion (joining an in-flight pass) and return its result. */
+	async _historyPassForTest(): Promise<string | undefined> {
+		const gen = this.#lifecycleGen;
+		if (this.#historyPassInFlight) {
+			await this.#historyPassInFlight;
+			return this.#historyLastResult;
+		}
+		await this.#runHistoryPass(gen);
+		if (!this.#purged && this.#lifecycleGen === gen) {
+			await this.#reconcileAlarm().catch(() => {});
+		}
+		return this.#historyLastResult;
 	}
 
 	async #readHostMeta(): Promise<HostMetaRow | null> {
@@ -885,6 +1036,7 @@ export class ConversationDO extends DurableObject<Env> {
 			history_evicted_to: row.history_evicted_to ?? 0,
 			history_evicting: row.history_evicting ?? 0,
 			history_put_at: row.history_put_at ?? null,
+			history_failures: row.history_failures ?? 0,
 		};
 		return this.#metaCache;
 	}
@@ -1336,6 +1488,15 @@ export class ConversationDO extends DurableObject<Env> {
 				} catch {} // table/column absent on pre-upgrade DOs: no budget rows to flush
 			}
 
+			// 10. t_history (unsealed chats: due time, or 60 s from now while a pass runs)
+			if (meta.sealed === 0 && !this.#historyHalted) {
+				if (this.#historyPassInFlight) {
+					terms.push(now + 60_000);
+				} else if (this.#historyNextAt !== null) {
+					terms.push(Math.max(now + 1_000, this.#historyNextAt));
+				}
+			}
+
 			if (terms.length === 0) {
 				await this.ctx.storage.deleteAlarm();
 			} else {
@@ -1500,7 +1661,7 @@ export class ConversationDO extends DurableObject<Env> {
 	// -------------------------------------------------------------------------
 	// Harness Opening (Lazy, try/catch wrapped, Models hydrated BEFORE open!)
 
-	async #ensureOpen(): Promise<{ harness: Harness; conversation: Conversation; meta: HostMetaRow }> {
+	async #ensureOpen(fromAlarm = false): Promise<{ harness: Harness; conversation: Conversation; meta: HostMetaRow }> {
 		if (this.#purged) {
 			throw new Error("conversation_purged");
 		}
@@ -1516,7 +1677,7 @@ export class ConversationDO extends DurableObject<Env> {
 			return { harness: this.#harness, conversation: this.#conversation, meta };
 		}
 		if (!this.#openPromise) {
-			this.#openPromise = this.#openInternal(meta).finally(() => {
+			this.#openPromise = this.#openInternal(meta, fromAlarm).finally(() => {
 				this.#openPromise = undefined;
 			});
 		}
@@ -1534,7 +1695,7 @@ export class ConversationDO extends DurableObject<Env> {
 		};
 	}
 
-	async #openInternal(initialMeta: HostMetaRow): Promise<void> {
+	async #openInternal(initialMeta: HostMetaRow, fromAlarm = false): Promise<void> {
 		const gen = this.#lifecycleGen;
 		try {
 			if (this.#onOpenAttemptForTest) {
@@ -1762,12 +1923,14 @@ export class ConversationDO extends DurableObject<Env> {
 				advance: (pub) => {
 					const observedNow = this.#now();
 					let sawEntry = false;
+					let sawHeadEntry = false;
 					let sawLiveTerminal = false;
 					let liveFailureDetail: string | null = null;
 					let sawInboxChange = false;
 					for (const change of pub.changes) {
 						if (change.type === "entry") {
 							sawEntry = true;
+							if (change.value.head !== undefined) sawHeadEntry = true;
 							const entryId = Number(change.value.id);
 							if (!this.#pendingObservedTimes.has(entryId)) {
 								this.#pendingObservedTimes.set(entryId, observedNow);
@@ -1791,6 +1954,9 @@ export class ConversationDO extends DurableObject<Env> {
 						}
 					}
 					if (this.#purged || this.#lifecycleGen !== gen) return;
+					if (sawHeadEntry) {
+						this.#kickHistory(gen, true);
+					}
 					if (sawEntry) {
 						this.#hasUnprojectedHint = true;
 					}
@@ -1868,6 +2034,9 @@ export class ConversationDO extends DurableObject<Env> {
 				() => (this.#metaCache?.exec_paused ?? 0) === 1,
 				() => this.#metaCache?.history_evicted_to ?? 0,
 			);
+			if (initialMeta.sealed === 0 && !fromAlarm) {
+				this.#kickHistory(gen, true);
+			}
 		} catch (err) {
 			this.#noteStorageError(err);
 			if (isSchemaSkewError(err)) {
@@ -4837,7 +5006,7 @@ export class ConversationDO extends DurableObject<Env> {
 				const currentMeta = await this.#readHostMeta();
 				if (currentMeta && currentMeta.sealed === 0 && currentMeta.released === 0 && currentMeta.exec_paused === 0) {
 					try {
-						const { harness } = await this.#ensureOpen();
+						const { harness } = await this.#ensureOpen(true);
 						if (currentMeta.budget_yield_pending === 1) {
 							budgetYieldResumed = true;
 							await this.#ensureDb().transaction(async (tx) => {
@@ -4884,6 +5053,16 @@ export class ConversationDO extends DurableObject<Env> {
 					await this.#runProjectionSerialized(gen).catch((e) => {
 						this.#noteStorageError(e);
 					});
+				}
+				// 4b. Copy old history when the history pass is due.
+				if (
+					!this.#purged &&
+					this.#lifecycleGen === gen &&
+					!this.#historyHalted &&
+					this.#historyNextAt !== null &&
+					this.#now() >= this.#historyNextAt
+				) {
+					this.#kickHistory(gen);
 				}
 				// 5. Reconcile single-owner host_approvals (open expiry/cutoff, cold-reload exec_recovery),
 				// emit held Pause cutoff ACK once zero executing approvals remain, and sync dirty projections!
@@ -7354,18 +7533,27 @@ export class ConversationDO extends DurableObject<Env> {
 			this.#commitObs?.detach();
 			this.#commitObs = undefined;
 
+			const conversation = this.#conversation;
+			const projectInFlight = this.#projectInFlight;
+			const flushInFlight = this.#flushInFlight;
+			const historyPass = this.#historyPassInFlight;
+			const harness = this.#harness;
 			const cleanup = async () => {
-				if (this.#conversation) {
-					await this.#conversation.abort(BACKGROUND_CONTEXT, { background: true }).catch(() => {});
+				if (conversation) {
+					await conversation.abort(BACKGROUND_CONTEXT, { background: true }).catch(() => {});
 				}
-				if (this.#projectInFlight) {
-					await this.#projectInFlight.catch(() => {});
+				if (projectInFlight) {
+					await projectInFlight.catch(() => {});
 				}
-				if (this.#flushInFlight) {
-					await this.#flushInFlight.catch(() => {});
+				if (flushInFlight) {
+					await flushInFlight.catch(() => {});
 				}
-				if (this.#harness) {
-					await this.#harness.close(BACKGROUND_CONTEXT).catch(() => {});
+				// Close the old harness before waiting for the pass; the race may already have cleared #harness.
+				if (harness) {
+					await harness.close(BACKGROUND_CONTEXT).catch(() => {});
+				}
+				if (historyPass) {
+					await historyPass.catch(() => {});
 				}
 			};
 
@@ -7395,11 +7583,41 @@ export class ConversationDO extends DurableObject<Env> {
 			this.#storageFullDetected = false;
 			this.#hostSchemaEnsured = false;
 			this.#historyReader = undefined;
+			this.#historyWriter = undefined;
+			this.#historyNextAt = null;
+			this.#historyAttempts = 0;
+			this.#historyLastResult = undefined;
+			this.#historyHalted = false;
+			this.#historyResetRequested = false;
 			this.#coldRecoveryChecked = false;
 			this.#nextApprovalSyncRetryAt = null;
 			this.#approvalSyncRetryAttempts = 0;
 			this.#activeBudget = null;
 			this.#pendingObservedTimes.clear();
+
+			// Just before deleteAll: remove this chat's history objects. If any step fails the database stays.
+			try {
+				let purgePrefix: string | undefined;
+				const db = this.#ensureDb();
+				const metaTable = await db.get(
+					`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'host_meta'`,
+				);
+				if (metaTable) {
+					const row = await db.get<{ uid: string; conversation_id: string }>(
+						`SELECT uid, conversation_id FROM host_meta WHERE singleton = 1`,
+					);
+					if (row) purgePrefix = historyPrefix(row.uid, row.conversation_id);
+				}
+				if (purgePrefix) {
+					await purgeHistory(db, this.#historyBucket(), purgePrefix, this.#now());
+				}
+			} catch (err) {
+				// Keep the database for the next retry; no new copy starts in this object after a failed purge.
+				this.#purged = false;
+				this.#historyHalted = true;
+				this.#historyNextAt = null;
+				throw err;
+			}
 
 			// Atomically wipe both SQLite and DO alarm!
 			await this.ctx.storage.deleteAll();

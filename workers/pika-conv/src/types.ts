@@ -473,6 +473,7 @@ export interface HostMetaRow {
 	history_evicted_to: number;
 	history_evicting: number;
 	history_put_at: number | null;
+	history_failures: number;
 }
 
 export interface HostApprovalRow {

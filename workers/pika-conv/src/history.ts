@@ -1,14 +1,25 @@
+import type { SqliteDatabase } from "@earendil-works/chord/sqlite";
 import type { EntryRecord } from "@earendil-works/pi-durable";
-import type { SqliteReader } from "./rescue.ts";
+import { encodeCanonicalExportEntryLine, type SqliteReader } from "./rescue.ts";
 
 export const SEGMENT_TARGET_BYTES = 1024 * 1024;
 export const HISTORY_GET_TIMEOUT_MS = 5_000;
+export const HISTORY_PUT_TIMEOUT_MS = 30_000;
+export const HISTORY_LIST_TIMEOUT_MS = 5_000;
+export const HISTORY_DELETE_TIMEOUT_MS = 5_000;
+export const HISTORY_AMBIGUOUS_PUT_MS = 60_000;
+export const HISTORY_MAX_CONSECUTIVE_FAILURES = 5;
 export const SEAL_MAX_HISTORY_SEGMENTS = 1_000;
+const SEGMENT_MAX_ROWS = 512;
+const LINE_START = '{"type":"pi_entry","entry":';
+const LINE_END = "}\n";
+const LINE_OVERHEAD = LINE_START.length + LINE_END.length;
+const encoder = new TextEncoder();
 
 export interface HistoryBucket {
 	put(key: string, value: Uint8Array, options: { sha256: string }): Promise<{ size: number } | null>;
 	get(key: string): Promise<{ arrayBuffer(): Promise<ArrayBuffer> } | null>;
-	list(options: { prefix: string; cursor?: string }): Promise<{ objects: { key: string }[]; truncated: boolean; cursor?: string }>;
+	list(options: { prefix: string; cursor?: string; limit?: number }): Promise<{ objects: { key: string }[]; truncated: boolean; cursor?: string }>;
 	delete(keys: string[]): Promise<void>;
 }
 
@@ -35,6 +46,7 @@ export const HISTORY_COLUMNS = [
 	"history_evicted_to INTEGER NOT NULL DEFAULT 0",
 	"history_evicting INTEGER NOT NULL DEFAULT 0",
 	"history_put_at INTEGER",
+	"history_failures INTEGER NOT NULL DEFAULT 0",
 ];
 
 /**
@@ -306,6 +318,188 @@ export class HistoryReader {
 			this.#kept = { last: s.last_id, lines };
 		}
 		return this.#kept.lines;
+	}
+}
+// #endregion
+
+// #region writer
+export class HistoryWriter {
+	#upload: Promise<unknown> | undefined;
+
+	/**
+	 * Copies the next segment below the cut, or returns `"none"` when there is nothing to copy and `"busy"`
+	 * while this object's PUT is still open (unsettled and less than 60 s after `history_put_at`).
+	 */
+	async copyNext(
+		db: SqliteDatabase,
+		bucket: HistoryBucket | undefined,
+		prefix: string,
+		stopped: () => boolean,
+		now: () => number,
+		target = SEGMENT_TARGET_BYTES,
+		putTimeoutMs = HISTORY_PUT_TIMEOUT_MS,
+	): Promise<Segment | "none" | "busy"> {
+		const meta = await db.get<{ history_put_at?: number | null }>(`SELECT * FROM host_meta WHERE singleton = 1`);
+		const putAt = meta?.history_put_at ?? null;
+		if (this.#upload !== undefined && (putAt === null || now() - putAt < HISTORY_AMBIGUOUS_PUT_MS)) {
+			return "busy";
+		}
+		const top = await db.get<{ id: number | null }>(`SELECT MAX(last_id) AS id FROM host_history_segments`);
+		const after = top?.id ?? 0;
+		const cut = await historyCut(db);
+		if (cut <= after) return "none";
+		const sizes = await db.all<{ id: number; n: number }>(
+			`SELECT id, octet_length(record) AS n FROM pi_entries
+			 WHERE conversation_id = 1 AND id > ? AND id < ? ORDER BY id LIMIT ?`,
+			after,
+			cut,
+			SEGMENT_MAX_ROWS,
+		);
+		if (sizes.length === 0) return "none";
+		const take = fitting(sizes.map((s) => s.n + LINE_OVERHEAD), SEGMENT_MAX_ROWS, target);
+		const last = sizes[take - 1]!.id;
+		const rows = await db.all<{ record: string }>(
+			`SELECT record FROM pi_entries WHERE conversation_id = 1 AND id > ? AND id <= ? ORDER BY id`,
+			after,
+			last,
+		);
+		let body: Uint8Array;
+		try {
+			body = encoder.encode(rows.map((r) => encodeCanonicalExportEntryLine(JSON.parse(r.record) as EntryRecord)).join(""));
+		} catch (err) {
+			const msg = err instanceof Error ? err.message : String(err);
+			throw new HistoryUnavailableError(`entry row cannot be parsed: ${msg}`);
+		}
+		const s: Segment = {
+			last_id: last,
+			after_id: after,
+			first_id: sizes[0]!.id,
+			entry_count: rows.length,
+			bytes: body.byteLength,
+			sha256: await sha256Hex(body),
+		};
+		if (!bucket) throw new HistoryUnavailableError("no history bucket is bound");
+		const key = segmentKey(prefix, s);
+		// Purge asks R2 only when this mark or a ledger row exists, so it must be there before the first byte leaves.
+		await db.run(`UPDATE host_meta SET history_put_at = ? WHERE singleton = 1`, now());
+		const putPromise = bucket.put(key, body, { sha256: s.sha256 });
+		this.#upload = putPromise;
+		const settled = () => {
+			if (this.#upload === putPromise) this.#upload = undefined;
+		};
+		putPromise.then(settled, settled);
+		let stored: { size: number } | null;
+		try {
+			stored = await withTimeout(
+				putPromise,
+				putTimeoutMs,
+				() => new HistoryUnavailableError(`PUT ${key} timed out`),
+			);
+		} catch (err) {
+			if (err instanceof HistoryUnavailableError) throw err;
+			const msg = err instanceof Error ? err.message : String(err);
+			throw new HistoryUnavailableError(`PUT ${key} failed: ${msg}`);
+		}
+		if (stored?.size !== s.bytes) {
+			throw new HistoryUnavailableError(`PUT ${key} stored ${stored?.size ?? 0} bytes, expected ${s.bytes}`);
+		}
+		if (stopped()) return "none";
+		await db.run(
+			`INSERT INTO host_history_segments (last_id, after_id, first_id, entry_count, bytes, sha256) VALUES (?, ?, ?, ?, ?, ?)`,
+			s.last_id,
+			s.after_id,
+			s.first_id,
+			s.entry_count,
+			s.bytes,
+			s.sha256,
+		);
+		return s;
+	}
+}
+
+export interface PassOptions {
+	db: SqliteDatabase;
+	bucket: HistoryBucket | undefined;
+	prefix: string;
+	writer: HistoryWriter;
+	now: () => number;
+	stopped: () => boolean;
+	maxSegments?: number;
+	target?: number;
+	putTimeoutMs?: number;
+}
+
+/** One background pass. `"again"`: more to do now. `"busy"`: retry later. `"rest"`: wait for the next compaction or open. */
+export async function historyPass(o: PassOptions): Promise<"again" | "busy" | "rest"> {
+	const max = o.maxSegments ?? 8;
+	let copied = 0;
+	for (;;) {
+		if (o.stopped()) return "rest";
+		if (copied >= max) return "again";
+		const result = await o.writer.copyNext(
+			o.db,
+			o.bucket,
+			o.prefix,
+			o.stopped,
+			o.now,
+			o.target,
+			o.putTimeoutMs,
+		);
+		if (result === "busy") return "busy";
+		if (result === "none") return "rest";
+		copied++;
+	}
+}
+// #endregion
+
+// #region purge
+/**
+ * Removes the objects before the caller wipes the database; throws to keep the purge pending.
+ * A chat that never sent anything does not need the bucket, and a halted init (tables, no host_meta row) sent nothing.
+ */
+export async function purgeHistory(
+	db: SqliteDatabase,
+	bucket: HistoryBucket | undefined,
+	prefix: string,
+	now: number,
+): Promise<void> {
+	const table = await db.get(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'host_history_segments'`);
+	if (!table) return;
+	const sent = await db.get<{ put_at: number | null; copied: number }>(
+		`SELECT history_put_at AS put_at, EXISTS (SELECT 1 FROM host_history_segments) AS copied FROM host_meta WHERE singleton = 1`,
+	);
+	if (!sent) return;
+	if (sent.put_at === null && sent.copied === 0) return;
+	if (sent.put_at !== null && now - sent.put_at < HISTORY_AMBIGUOUS_PUT_MS) {
+		throw new HistoryUnavailableError("an upload may still be under way");
+	}
+	if (!bucket) throw new HistoryUnavailableError("no history bucket is bound");
+	for (;;) {
+		let page: { objects: { key: string }[] };
+		try {
+			page = await withTimeout(
+				bucket.list({ prefix, limit: 1_000 }),
+				HISTORY_LIST_TIMEOUT_MS,
+				() => new HistoryUnavailableError(`LIST ${prefix} timed out`),
+			);
+		} catch (err) {
+			if (err instanceof HistoryUnavailableError) throw err;
+			const msg = err instanceof Error ? err.message : String(err);
+			throw new HistoryUnavailableError(`LIST ${prefix} failed: ${msg}`);
+		}
+		if (page.objects.length === 0) break;
+		const keys = page.objects.slice(0, 1_000).map((o) => o.key);
+		try {
+			await withTimeout(
+				bucket.delete(keys),
+				HISTORY_DELETE_TIMEOUT_MS,
+				() => new HistoryUnavailableError(`DELETE ${prefix} timed out`),
+			);
+		} catch (err) {
+			if (err instanceof HistoryUnavailableError) throw err;
+			const msg = err instanceof Error ? err.message : String(err);
+			throw new HistoryUnavailableError(`DELETE ${prefix} failed: ${msg}`);
+		}
 	}
 }
 // #endregion
