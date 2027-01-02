@@ -126,10 +126,11 @@ export function QuestionCard({
 
 	const otherRow = allowOther && (
 		<div
+			data-disabled={disabled ? "" : undefined}
 			className={cn(
 				"group/opt flex items-start gap-2.5 rounded-sm border px-3 py-2 transition-colors",
 				draft.otherActive
-					? "border-ink/45 bg-soft"
+					? "border-ink/45 bg-soft data-disabled:border-line"
 					: disabled
 						? "border-line bg-page"
 						: "border-line bg-page hover:border-line-strong hover:bg-sidebar/55",

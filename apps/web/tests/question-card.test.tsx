@@ -3,6 +3,7 @@ import { useState } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { AskUserQuestion } from "../src/nodes/contract";
 import type { AnswerToQuestion } from "../src/nodes/message-drafts";
+import { Keycap } from "../src/components/Keycap";
 import { AskUserCard } from "../src/nodes/workspace/AskUserCard";
 import { EMPTY_QUESTION_DRAFT, QuestionCard } from "../src/nodes/workspace/QuestionCard";
 
@@ -282,6 +283,32 @@ describe("QuestionCard", () => {
 		fireEvent.click(otherToggle);
 		expect(read()).toMatchObject({ selected: ["lint"], otherActive: false });
 		expect(otherToggle.getAttribute("aria-checked")).toBe("false");
+	});
+
+	it("marks disabled rows so keycaps fade and the selected edge returns to the normal line", () => {
+		const { container } = render(
+			<QuestionCard
+				question={MULTI}
+				draft={{ selected: ["lint"], otherActive: true, otherText: "" }}
+				onDraftChange={vi.fn()}
+				disabled
+				optionEnd={() => <Keycap token="1" active />}
+				otherEnd={<Keycap token="3" active />}
+			/>,
+		);
+		const option = container.querySelector<HTMLElement>("[data-ask-user-option='lint']")!;
+		expect(option.hasAttribute("data-disabled")).toBe(true);
+		expect(option.hasAttribute("data-checked")).toBe(true);
+		expect(option.className).toContain("data-checked:data-disabled:border-line");
+		const optionCap = option.querySelector<HTMLElement>("[data-keycap]")!;
+		expect(optionCap.className).toContain("group-data-disabled/opt:bg-sidebar/80");
+		expect(optionCap.className).toContain("group-data-disabled/opt:text-faint");
+
+		const other = container.querySelector<HTMLElement>("[data-ask-user-other='qm']")!;
+		expect(other.hasAttribute("data-disabled")).toBe(true);
+		expect(other.className).toContain("data-disabled:border-line");
+		expect(other.className).toContain("bg-soft");
+		expect(other.querySelector<HTMLElement>("[data-keycap]")!.className).toContain("group-data-disabled/opt:text-faint");
 	});
 
 	it("without options it is a text field", () => {

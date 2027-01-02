@@ -12,7 +12,7 @@ import { cn } from "./utils";
 export type OptionRowKind = "single" | "multi";
 
 const OPTION_ROW_BASE =
-	"group/opt flex w-full items-start gap-2.5 rounded-sm border border-line bg-page px-3 py-2 text-left transition-colors not-data-disabled:hover:border-line-strong not-data-disabled:hover:bg-sidebar/55 data-checked:border-ink/45 data-checked:bg-soft data-checked:not-data-disabled:hover:border-ink/45 data-checked:not-data-disabled:hover:bg-soft";
+	"group/opt flex w-full items-start gap-2.5 rounded-sm border border-line bg-page px-3 py-2 text-left transition-colors not-data-disabled:hover:border-line-strong not-data-disabled:hover:bg-sidebar/55 data-checked:border-ink/45 data-checked:bg-soft data-disabled:border-line data-checked:data-disabled:border-line data-checked:not-data-disabled:hover:border-ink/45 data-checked:not-data-disabled:hover:bg-soft";
 
 const GLYPH_BASE =
 	"mt-0.5 inline-flex size-4 shrink-0 items-center justify-center border border-line-strong bg-page transition-colors group-data-checked/opt:border-accent group-data-checked/opt:bg-accent group-data-disabled/opt:border-faint group-data-disabled/opt:bg-soft group-data-checked/opt:group-data-disabled/opt:border-faint group-data-checked/opt:group-data-disabled/opt:bg-faint";

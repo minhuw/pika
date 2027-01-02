@@ -265,11 +265,14 @@ export function Keycap({
 				tone === "inverted" && "bg-tip-ink/15 text-tip-ink",
 				tone === "ghost" && "border border-line/80 bg-page/75 text-muted",
 				tone === "subtle" &&
-					(active
-						? "border border-blue/35 bg-blue/10 text-blue"
-						: elevated
-							? "border border-line-strong bg-soft text-ink"
-							: "border border-line bg-sidebar/80 text-subtle"),
+					cn(
+						active
+							? "border border-blue/35 bg-blue/10 text-blue"
+							: elevated
+								? "border border-line-strong bg-soft text-ink"
+								: "border border-line bg-sidebar/80 text-subtle",
+						"group-data-disabled/opt:border-line group-data-disabled/opt:bg-sidebar/80 group-data-disabled/opt:text-faint",
+					),
 				className,
 			)}
 		>

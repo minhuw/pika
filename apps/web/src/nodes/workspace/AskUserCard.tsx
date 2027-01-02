@@ -357,12 +357,13 @@ export function AskUserCard({ agentId, requestId, title, payload, busy = false, 
 									disabled={busy}
 									data-ask-user-tab={q.id}
 									data-ask-user-answered={answered ? "true" : "false"}
-									className="h-6 rounded-xs px-2 text-meta text-muted hover:bg-hover/65 hover:text-ink data-active:bg-page data-active:font-medium data-active:text-ink"
+									className="group/tab h-6 rounded-xs px-2 text-meta text-muted hover:bg-hover/65 hover:text-ink data-active:bg-page data-active:font-medium data-active:text-ink"
 								>
 									<span
 										className={cn(
 											"inline-flex size-4 shrink-0 items-center justify-center rounded-full font-mono text-meta leading-none tnum",
 											answered ? "bg-green-soft text-green" : "bg-code text-subtle",
+											"group-disabled/tab:bg-code group-disabled/tab:text-faint group-data-disabled/tab:bg-code group-data-disabled/tab:text-faint",
 										)}
 										aria-hidden="true"
 									>

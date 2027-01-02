@@ -72,7 +72,7 @@ function ThreadRow({
 				<span
 					className={cn(
 						"min-w-0 flex-1 truncate text-ui",
-						unread ? "font-semibold text-ink" : selected ? "font-medium text-ink" : "text-muted",
+						unread ? "font-semibold text-ink" : selected ? "font-medium text-ink" : "text-ink",
 						item.kind === "dm" && !item.named && "mono",
 					)}
 				>
