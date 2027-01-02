@@ -209,7 +209,7 @@ describe("answers that were typed and not sent", () => {
 		await waitFor(() => expect(card()).not.toBeNull());
 		expect(q<HTMLInputElement>("[data-ask-user-note]")?.value).toBe("Only for now");
 		fireEvent.click(q("[data-ask-user-tab=where]")!);
-		await waitFor(() => expect(q("[data-ask-user-option=pg]")?.getAttribute("data-selected")).toBe("true"));
+		await waitFor(() => expect(q("[data-ask-user-option=pg]")?.getAttribute("aria-checked")).toBe("true"));
 		fireEvent.click(q("[data-ask-user-tab=why]")!);
 		await waitFor(() => expect(q<HTMLTextAreaElement>("[data-ask-user-text-input]")?.value).toBe("It is there already"));
 	};

@@ -1,95 +1,128 @@
 /**
- * A question's option row: radio or checkbox glyph, label, optional detail, `Recommended` badge and
- * a trailing slot (for example a keycap or an action). A tap selects; it never sends.
+ * A question's option row built on Base UI `RadioGroupItem` (`kind="single"`) and `Checkbox`
+ * (`kind="multi"`): 16 px selection glyph, label, optional detail, `Recommended` badge and a
+ * trailing slot (for example a keycap or an action). A tap selects; it never sends.
  */
-import type { ReactNode } from "react";
+import type { KeyboardEvent, ReactNode } from "react";
 import { Icon, uiIcon } from "../icons";
-import { Pressable, type PressableProps } from "./pressable";
+import { Checkbox, CheckboxIndicator, type CheckboxProps } from "./checkbox";
+import { RadioGroupIndicator, RadioGroupItem, type RadioGroupItemProps } from "./radio-group";
 import { cn } from "./utils";
 
 export type OptionRowKind = "single" | "multi";
 
-function SelectionGlyph({ kind, checked }: { kind: OptionRowKind; checked: boolean }) {
-	if (kind === "single") {
-		return (
-			<span
-				aria-hidden="true"
-				className={cn(
-					"mt-0.5 inline-flex size-4 shrink-0 items-center justify-center rounded-full border transition-colors",
-					checked ? "border-accent bg-accent" : "border-line-strong bg-page",
-				)}
-			>
-				{checked && <span className="size-1.5 rounded-full bg-on-accent" />}
-			</span>
-		);
+const OPTION_ROW_BASE =
+	"group/opt flex w-full items-start gap-2.5 rounded-sm border border-line bg-page px-3 py-2 text-left transition-colors not-data-disabled:hover:border-line-strong not-data-disabled:hover:bg-sidebar/55 data-checked:border-ink/45 data-checked:bg-soft data-checked:not-data-disabled:hover:border-ink/45 data-checked:not-data-disabled:hover:bg-soft";
+
+const GLYPH_BASE =
+	"mt-0.5 inline-flex size-4 shrink-0 items-center justify-center border border-line-strong bg-page transition-colors group-data-checked/opt:border-accent group-data-checked/opt:bg-accent group-data-disabled/opt:border-faint group-data-disabled/opt:bg-soft group-data-checked/opt:group-data-disabled/opt:border-faint group-data-checked/opt:group-data-disabled/opt:bg-faint";
+
+function handleEnterKey(event: KeyboardEvent<HTMLElement> & { preventBaseUIHandler: () => void }, disabled: boolean | undefined) {
+	if (event.key !== "Enter") return;
+	event.preventBaseUIHandler();
+	if (!disabled && !event.metaKey && !event.ctrlKey && !event.altKey && !event.shiftKey) {
+		event.preventDefault();
+		event.currentTarget.click();
 	}
-	return (
-		<span
-			aria-hidden="true"
-			className={cn(
-				"mt-0.5 inline-flex size-4 shrink-0 items-center justify-center rounded-xs border transition-colors",
-				checked ? "border-accent bg-accent text-on-accent" : "border-line-strong bg-page",
-			)}
-		>
-			{checked && <Icon name="check" {...uiIcon(14)} />}
-		</span>
-	);
 }
 
-export interface OptionRowProps extends Omit<PressableProps, "children" | "onClick" | "role" | "aria-checked"> {
-	kind: OptionRowKind;
-	checked: boolean;
+interface OptionRowShared {
 	label: string;
 	detail?: string;
 	recommended?: boolean;
 	badge?: string;
 	end?: ReactNode;
 	disabled?: boolean;
-	onSelect: () => void;
+	className?: string;
 }
 
-export function OptionRow({
-	kind,
-	checked,
+export type OptionRowProps =
+	| (OptionRowShared &
+			Omit<RadioGroupItemProps<string>, "children" | "className" | "value" | "disabled" | "bare"> & {
+				kind: "single";
+				value: string;
+			})
+	| (OptionRowShared &
+			Omit<CheckboxProps, "children" | "className" | "checked" | "onCheckedChange" | "disabled"> & {
+				kind: "multi";
+				checked: boolean;
+				onSelect: () => void;
+			});
+
+function OptionRowBody({
 	label,
 	detail,
 	recommended,
 	badge,
 	end,
-	disabled,
-	onSelect,
-	className,
-	...props
-}: OptionRowProps) {
+}: Pick<OptionRowShared, "label" | "detail" | "recommended" | "badge" | "end">) {
 	return (
-		<Pressable
-			role={kind === "single" ? "radio" : "checkbox"}
-			aria-checked={checked}
-			disabled={disabled}
-			onClick={onSelect}
-			data-slot="option-row"
-			data-selected={checked ? "true" : "false"}
-			className={cn(
-				"group/opt flex w-full cursor-pointer items-start gap-2.5 rounded-sm border px-3 py-2 text-left transition-colors disabled:cursor-default",
-				checked ? "border-ink/45 bg-soft" : "border-line bg-page hover:border-line-strong hover:bg-sidebar/55",
-				className,
-			)}
-			{...props}
-		>
-			<SelectionGlyph kind={kind} checked={checked} />
+		<>
 			<span className="min-w-0 flex-1">
 				<span className="flex flex-wrap items-center gap-1.5">
-					<span className="text-ui font-medium text-ink">{label}</span>
+					<span className="text-ui font-medium text-ink group-data-disabled/opt:text-faint">{label}</span>
 					{recommended && (
-						<span className="rounded-xs bg-green-soft px-1.5 py-px font-sans text-meta font-medium text-green">Recommended</span>
+						<span className="rounded-xs bg-green-soft px-1.5 py-px font-sans text-meta font-medium text-green group-data-disabled/opt:bg-soft group-data-disabled/opt:text-faint">
+							Recommended
+						</span>
 					)}
-					{badge && <span className="rounded-xs bg-code px-1.5 py-px font-mono text-meta text-muted">{badge}</span>}
+					{badge && (
+						<span className="rounded-xs bg-code px-1.5 py-px font-mono text-meta text-muted group-data-disabled/opt:text-faint">
+							{badge}
+						</span>
+					)}
 				</span>
-				{detail && <span className="mt-0.5 block text-meta text-muted">{detail}</span>}
+				{detail && <span className="mt-0.5 block text-meta text-muted group-data-disabled/opt:text-faint">{detail}</span>}
 			</span>
 			{end && <span className="ml-auto mt-px shrink-0">{end}</span>}
-		</Pressable>
+		</>
 	);
 }
 
-export { SelectionGlyph };
+export function OptionRow(props: OptionRowProps) {
+	if (props.kind === "single") {
+		const { kind: _kind, value, label, detail, recommended, badge, end, disabled, className, onKeyDown, ...rest } = props;
+		return (
+			<RadioGroupItem
+				bare
+				value={value}
+				disabled={disabled}
+				data-slot="option-row"
+				className={cn(OPTION_ROW_BASE, className)}
+				onKeyDown={(event) => {
+					onKeyDown?.(event);
+					if (!event.defaultPrevented) handleEnterKey(event, disabled);
+				}}
+				{...rest}
+			>
+				<span aria-hidden="true" className={cn(GLYPH_BASE, "rounded-full")}>
+					<RadioGroupIndicator className="size-1.5 rounded-full bg-on-accent" />
+				</span>
+				<OptionRowBody label={label} detail={detail} recommended={recommended} badge={badge} end={end} />
+			</RadioGroupItem>
+		);
+	}
+
+	const { kind: _kind, checked, onSelect, label, detail, recommended, badge, end, disabled, className, onKeyDown, ...rest } = props;
+	return (
+		<Checkbox
+			checked={checked}
+			disabled={disabled}
+			onCheckedChange={() => onSelect()}
+			data-slot="option-row"
+			className={cn(OPTION_ROW_BASE, className)}
+			onKeyDown={(event) => {
+				onKeyDown?.(event);
+				if (!event.defaultPrevented) handleEnterKey(event, disabled);
+			}}
+			{...rest}
+		>
+			<span aria-hidden="true" className={cn(GLYPH_BASE, "rounded-xs text-on-accent")}>
+				<CheckboxIndicator>
+					<Icon name="check" {...uiIcon(14)} />
+				</CheckboxIndicator>
+			</span>
+			<OptionRowBody label={label} detail={detail} recommended={recommended} badge={badge} end={end} />
+		</Checkbox>
+	);
+}

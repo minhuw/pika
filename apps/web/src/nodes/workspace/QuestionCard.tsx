@@ -3,10 +3,26 @@
  * A tap selects; it never sends. `AskUserCard` wraps it with tabs, keys, note and footer, and
  * passes its key caps as `optionEnd` and `otherEnd`.
  */
-import { type ReactNode, type RefObject, useRef } from "react";
-import { cn, Input, OptionRow, Pressable, SelectionGlyph, Textarea } from "../../components/ui";
+import { type KeyboardEvent, type ReactNode, type RefObject, useRef } from "react";
+import { Icon, uiIcon } from "../../components/icons";
+import { Checkbox, CheckboxIndicator, cn, Input, OptionRow, RadioGroup, RadioGroupItem, Textarea } from "../../components/ui";
 import type { AskUserOption, AskUserQuestion } from "../contract";
 import type { AnswerToQuestion } from "../message-drafts";
+
+const OTHER_RADIO_VALUE = "__other__";
+const optionRadioValue = (optionId: string) => `opt:${optionId}`;
+
+const OTHER_GLYPH_CLASS =
+	"mt-0.5 inline-flex size-4 shrink-0 items-center justify-center border border-line-strong bg-page text-on-accent transition-colors data-checked:border-accent data-checked:bg-accent data-disabled:border-faint data-disabled:bg-soft data-checked:data-disabled:border-faint data-checked:data-disabled:bg-faint data-checked:data-disabled:text-on-accent";
+
+function handleOtherToggleEnter(event: KeyboardEvent<HTMLElement> & { preventBaseUIHandler: () => void }, disabled: boolean) {
+	if (event.key !== "Enter") return;
+	event.preventBaseUIHandler();
+	if (!disabled && !event.metaKey && !event.ctrlKey && !event.altKey && !event.shiftKey) {
+		event.preventDefault();
+		event.currentTarget.click();
+	}
+}
 
 export const EMPTY_QUESTION_DRAFT: AnswerToQuestion = { selected: [], otherActive: false, otherText: "" };
 
@@ -87,6 +103,106 @@ export function QuestionCard({
 		onDraftChange(changeOtherTextDraft(draft, kind, value));
 	};
 
+	const selectedOptionId = kind === "single" ? draft.selected.find((id) => options.some((opt) => opt.id === id)) : undefined;
+	const radioValue =
+		kind === "single"
+			? draft.otherActive && allowOther
+				? OTHER_RADIO_VALUE
+				: selectedOptionId !== undefined
+					? optionRadioValue(selectedOptionId)
+					: null
+			: null;
+
+	const handleRadioChange = (next: string | null) => {
+		if (disabled || kind !== "single" || next === null) return;
+		if (next === OTHER_RADIO_VALUE) {
+			if (!draft.otherActive) onDraftChange(toggleOtherDraft(draft, "single"));
+			return;
+		}
+		if (next.startsWith("opt:")) {
+			selectOption(next.slice(4));
+		}
+	};
+
+	const otherRow = allowOther && (
+		<div
+			className={cn(
+				"group/opt flex items-start gap-2.5 rounded-sm border px-3 py-2 transition-colors",
+				draft.otherActive
+					? "border-ink/45 bg-soft"
+					: disabled
+						? "border-line bg-page"
+						: "border-line bg-page hover:border-line-strong hover:bg-sidebar/55",
+			)}
+			onClick={(event) => {
+				if (disabled) return;
+				const target = event.target instanceof Element ? event.target : null;
+				if (target?.closest("[data-ask-user-other-toggle]") || target?.closest("input")) return;
+				if (!draft.otherActive) onDraftChange(toggleOtherDraft(draft, kind));
+				otherRef.current?.focus();
+			}}
+			data-ask-user-other={question.id}
+			data-selected={draft.otherActive ? "true" : "false"}
+		>
+			{kind === "single" ? (
+				<RadioGroupItem
+					value={OTHER_RADIO_VALUE}
+					aria-label="Other custom answer"
+					disabled={disabled}
+					{...(!disabled && radioValue !== null ? { tabIndex: radioValue === OTHER_RADIO_VALUE ? 0 : -1 } : {})}
+					onClick={() => {
+						if (!disabled) queueMicrotask(() => otherRef.current?.focus());
+					}}
+					onKeyDown={(event) => handleOtherToggleEnter(event, disabled)}
+					data-ask-user-other-toggle=""
+					className={cn(OTHER_GLYPH_CLASS, "rounded-full")}
+				/>
+			) : (
+				<Checkbox
+					checked={draft.otherActive}
+					disabled={disabled}
+					onCheckedChange={() => toggleOther()}
+					onKeyDown={(event) => handleOtherToggleEnter(event, disabled)}
+					aria-label="Other custom answer"
+					data-ask-user-other-toggle=""
+					className={cn(OTHER_GLYPH_CLASS, "rounded-xs")}
+				>
+					<CheckboxIndicator>
+						<Icon name="check" {...uiIcon(14)} />
+					</CheckboxIndicator>
+				</Checkbox>
+			)}
+			<div className="min-w-0 flex-1">
+				<Input
+					ref={otherRef}
+					type="text"
+					value={draft.otherText}
+					disabled={disabled}
+					placeholder={question.placeholder ?? "Other — type a custom answer…"}
+					onClick={() => {
+						if (!draft.otherActive) onDraftChange(toggleOtherDraft(draft, kind));
+					}}
+					onFocus={(event) => {
+						event.stopPropagation();
+					}}
+					onKeyDown={(event) => {
+						if (event.key.startsWith("Arrow") || event.key === "Home" || event.key === "End") {
+							event.stopPropagation();
+						}
+					}}
+					onChange={(e) => changeOtherText(e.target.value)}
+					data-ask-user-other-input={question.id}
+					className="h-auto border-0 bg-transparent px-0 py-0 shadow-none focus:border-transparent focus:shadow-none disabled:bg-transparent"
+				/>
+			</div>
+			{otherEnd && (
+				<span className="mt-px shrink-0" data-ask-user-keycap={String(options.length + 1)}>
+					{otherEnd}
+				</span>
+			)}
+		</div>
+	);
+
 	return (
 		<div className={cn("bg-page px-3.5 py-3", className)} data-ask-user-question={question.id} data-question-card={question.id}>
 			<div className="flex flex-wrap items-baseline gap-2">
@@ -110,14 +226,59 @@ export function QuestionCard({
 						className="min-h-0 resize-y bg-page transition-colors"
 					/>
 				</div>
+			) : kind === "single" ? (
+				<RadioGroup<string | null>
+					key={question.id}
+					value={radioValue}
+					disabled={disabled}
+					onValueChange={handleRadioChange}
+					onKeyDownCapture={(event) => {
+						const target = event.target instanceof HTMLElement ? event.target : null;
+						if (
+							event.key === "ArrowLeft" ||
+							event.key === "ArrowRight" ||
+							(target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA"))
+						) {
+							event.preventBaseUIHandler();
+						}
+					}}
+					onKeyDown={(event) => {
+						if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
+							event.preventBaseUIHandler();
+						}
+					}}
+					aria-label={question.prompt}
+					className="mt-2.5 gap-1.5"
+				>
+					{options.map((opt, idx) => {
+						const itemValue = optionRadioValue(opt.id);
+						return (
+							<OptionRow
+								key={opt.id}
+								kind="single"
+								value={itemValue}
+								label={opt.label}
+								detail={opt.description}
+								recommended={opt.recommended}
+								badge={opt.badge}
+								end={optionEnd?.(opt, idx)}
+								disabled={disabled}
+								{...(!disabled && radioValue !== null ? { tabIndex: radioValue === itemValue ? 0 : -1 } : {})}
+								data-ask-user-option={opt.id}
+							/>
+						);
+					})}
+
+					{otherRow}
+				</RadioGroup>
 			) : (
-				<div className="mt-2.5 space-y-1.5" role={kind === "single" ? "radiogroup" : "group"} aria-label={question.prompt}>
+				<div className="mt-2.5 space-y-1.5" role="group" aria-label={question.prompt}>
 					{options.map((opt, idx) => {
 						const checked = draft.selected.includes(opt.id);
 						return (
 							<OptionRow
 								key={opt.id}
-								kind={kind}
+								kind="multi"
 								checked={checked}
 								label={opt.label}
 								detail={opt.description}
@@ -131,47 +292,7 @@ export function QuestionCard({
 						);
 					})}
 
-					{allowOther && (
-						<div
-							className={cn(
-								"group/opt flex items-start gap-2.5 rounded-sm border px-3 py-2 transition-colors",
-								draft.otherActive ? "border-ink/45 bg-soft" : "border-line bg-page hover:border-line-strong hover:bg-sidebar/55",
-							)}
-							data-ask-user-other={question.id}
-							data-selected={draft.otherActive ? "true" : "false"}
-						>
-							<Pressable
-								role={kind === "single" ? "radio" : "checkbox"}
-								aria-checked={draft.otherActive}
-								aria-label="Other custom answer"
-								disabled={disabled}
-								onClick={toggleOther}
-								data-ask-user-other-toggle=""
-							>
-								<SelectionGlyph kind={kind} checked={draft.otherActive} />
-							</Pressable>
-							<div className="min-w-0 flex-1">
-								<Input
-									ref={otherRef}
-									type="text"
-									value={draft.otherText}
-									disabled={disabled}
-									placeholder={question.placeholder ?? "Other — type a custom answer…"}
-									onFocus={() => {
-										if (!draft.otherActive) toggleOther();
-									}}
-									onChange={(e) => changeOtherText(e.target.value)}
-									data-ask-user-other-input={question.id}
-									className="h-auto border-0 bg-transparent px-0 py-0 shadow-none focus:border-transparent focus:shadow-none disabled:bg-transparent"
-								/>
-							</div>
-							{otherEnd && (
-								<span className="mt-px shrink-0" data-ask-user-keycap={String(options.length + 1)}>
-									{otherEnd}
-								</span>
-							)}
-						</div>
-					)}
+					{otherRow}
 				</div>
 			)}
 

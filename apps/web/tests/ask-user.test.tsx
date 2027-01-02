@@ -98,7 +98,7 @@ describe("ask_user interactive UI card, normalization, and Worklog renderer", ()
 
 		// Global Alt+1 / Cmd+1 selects SQLite even without clicking the card first.
 		fireEvent.keyDown(window, { code: "Digit1", key: "¡", altKey: true });
-		expect(card.querySelector("[data-ask-user-option='sqlite']")?.getAttribute("data-selected")).toBe("true");
+		expect(card.querySelector("[data-ask-user-option='sqlite']")?.getAttribute("aria-checked")).toBe("true");
 		expect(card.querySelector("[data-ask-user-progress]")?.textContent).toBe("1/3");
 		expect(submitBtn.disabled).toBe(true); // Q2 is still required
 
@@ -106,7 +106,7 @@ describe("ask_user interactive UI card, normalization, and Worklog renderer", ()
 		fireEvent.click(card.querySelector("[data-ask-user-next]")!);
 		expect(card.querySelector("[data-ask-user-prompt]")?.textContent).toBe("Pick extras");
 		fireEvent.keyDown(window, { code: "Digit1", key: "1", metaKey: true });
-		expect(card.querySelector("[data-ask-user-option='filter']")?.getAttribute("data-selected")).toBe("true");
+		expect(card.querySelector("[data-ask-user-option='filter']")?.getAttribute("aria-checked")).toBe("true");
 		const otherInput = card.querySelector<HTMLInputElement>("[data-ask-user-other-input='features']")!;
 		fireEvent.change(otherInput, { target: { value: "Export CSV" } });
 

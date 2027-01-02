@@ -16,7 +16,7 @@ export { Autocomplete, AutocompleteInput, AutocompleteItem, AutocompleteList } f
 export { Badge, badgeVariants } from "./badge";
 export { Button, type ButtonProps, buttonVariants, IconButton, type IconButtonProps } from "./button";
 export { Callout, DismissibleNotice, type Tone } from "./callout";
-export { Checkbox } from "./checkbox";
+export { Checkbox, CheckboxIndicator, type CheckboxIndicatorProps, type CheckboxProps } from "./checkbox";
 export { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "./collapsible";
 export {
 	Combobox,
@@ -91,7 +91,7 @@ export {
 } from "./form-field";
 export { INPUT, Input, type InputProps } from "./input";
 export { ModalSurface, type ModalSurfaceProps } from "./modal-surface";
-export { OptionRow, type OptionRowKind, type OptionRowProps, SelectionGlyph } from "./option-row";
+export { OptionRow, type OptionRowKind, type OptionRowProps } from "./option-row";
 export { PAGE_COLUMN, Page, PageTitle } from "./page";
 export { PaneHeader, type PaneHeaderProps } from "./pane-header";
 export { Popover, PopoverContent, PopoverTrigger } from "./popover";
@@ -99,7 +99,14 @@ export { PortalContainer, usePortalContainer } from "./portal";
 export { Pressable, type PressableProps, pressableVariants } from "./pressable";
 export { PreviewCard, PreviewCardContent, PreviewCardTrigger } from "./preview-card";
 export { Properties, type Property } from "./properties";
-export { RadioGroup, RadioGroupItem, type RadioGroupItemProps, type RadioGroupProps } from "./radio-group";
+export {
+	RadioGroup,
+	RadioGroupIndicator,
+	type RadioGroupIndicatorProps,
+	RadioGroupItem,
+	type RadioGroupItemProps,
+	type RadioGroupProps,
+} from "./radio-group";
 export { SaveBar, type SaveBarProps } from "./save-bar";
 export {
 	Disclosure,
