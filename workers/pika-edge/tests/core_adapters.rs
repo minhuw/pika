@@ -679,12 +679,19 @@ async fn alarm_tick_runs_full_maintenance_daily_reconcile_and_ws() {
         })
         .unwrap();
 
+    let expired = pika_edge::ws_hub::expire_relay_mailbox(
+        &env.meta,
+        None,
+        now_ms,
+        ws_state::RELAY_TTL_MS,
+    )
+    .unwrap();
+    assert_eq!(expired, 1);
     let report = env.alarm_tick().await.unwrap();
     assert_eq!(report.sealed_count, 1);
     assert!(report.flushed_hot);
     assert_eq!(report.repriced.as_ref().unwrap().processed, 2);
     assert_eq!(report.reconciled_orphans, 1);
-    assert_eq!(report.ws_pruned.expired_mailbox, 1);
     assert_eq!(report.ws_pruned.expired_remembered, 1);
     assert_eq!(report.ws_pruned.expired_rate_limits, 1);
     assert_eq!(report.ws_pruned.dead_relay_conns, vec!["conn-dead-relay"]);

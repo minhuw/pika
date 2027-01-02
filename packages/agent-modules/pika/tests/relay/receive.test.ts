@@ -132,23 +132,34 @@ it("holds expiry notices during a manual compaction and delivers each once in or
 	expect(notices[0]).toBeGreaterThan(entries.findIndex((e) => e.type === "compaction"));
 });
 
+it("ignores an expiry status for a message this session did not send", async () => {
+	const h = await s.online();
+	await converse(h);
+	expire(h.id, "msg-not-mine");
+	await sleep(300);
+	expect(h.sent).toEqual([]);
+});
+
 it("holds an expiry notice during a tree summary and delivers it on the target branch", async () => {
 	const h = await s.online();
 	const id = h.id;
 	await converse(h);
 	const target = h.session.sessionManager.getBranch().find((e) => e.type === "message" && e.message.role === "assistant")!;
+	s.relay.recorded.add("offline-session");
+	await h.ask("/relay send offline-session gone");
+	const expired = s.relay.routed.at(-1)!.id;
 	const summary = gate();
 	setReplies(h, summary.step, "noted");
 	const navigation = h.session.navigateTree(target.id, { summarize: true });
 	await summary.started;
-	expire(id, "msg-expired");
+	expire(id, expired);
 	await sleep(300);
 	expect([h.sent, h.session.isStreaming]).toEqual([[], false]);
 	summary.release();
 	expect(await navigation).toMatchObject({ cancelled: false });
 	await waitReply(h, "noted");
 	await sleep(300);
-	expect(handed(h)).toEqual([[NOTICE_TYPE, "msg-expired"]]);
+	expect(handed(h)).toEqual([[NOTICE_TYPE, expired]]);
 	const branch = h.session.sessionManager.getBranch();
 	const summarized = branch.findIndex((e) => e.type === "branch_summary");
 	expect(summarized).toBeGreaterThan(branch.findIndex((e) => e.id === target.id));
@@ -159,11 +170,14 @@ it("delivers a held expiry notice once when the session reconnects before compac
 	const h = await s.online();
 	const id = h.id;
 	await converse(h);
+	s.relay.recorded.add("offline-session");
+	await h.ask("/relay send offline-session gone");
+	const expired = s.relay.routed.at(-1)!.id;
 	const summary = gate();
 	setReplies(h, summary.step, "noted");
 	const compaction = h.session.compact();
 	await summary.started;
-	expire(id, "msg-expired");
+	expire(id, expired);
 	await sleep(50);
 	s.relay.close(id, 1006, "dropped");
 	await h.session.extensionRunner.getCommand("relay")!.handler("on", { ui: { notify() {} }, sessionManager: h.session.sessionManager } as never);
@@ -174,7 +188,7 @@ it("delivers a held expiry notice once when the session reconnects before compac
 	await compaction;
 	await waitReply(h, "noted");
 	await sleep(300);
-	expect(handed(h)).toEqual([[NOTICE_TYPE, "msg-expired"]]);
+	expect(handed(h)).toEqual([[NOTICE_TYPE, expired]]);
 	expect(s.welcomed(id)).toHaveLength(2);
 });
 
@@ -183,11 +197,14 @@ it("drops a held expiry notice when the session is replaced", async () => {
 	const h = await s.online({ extensions: [(pi) => { pi.on("session_before_switch", async () => { await new Promise<void>((resolve) => { replace = resolve; }); }); }] });
 	const id = h.id;
 	await converse(h);
+	s.relay.recorded.add("offline-session");
+	await h.ask("/relay send offline-session gone");
+	const expired = s.relay.routed.at(-1)!.id;
 	const summary = gate();
 	setReplies(h, summary.step);
 	const compaction = h.session.compact();
 	await summary.started;
-	expire(id, "msg-expired");
+	expire(id, expired);
 	await sleep(50);
 	const replaced = h.runtime.newSession();
 	await waitFor(() => replace !== undefined, 5_000, "session_before_switch");

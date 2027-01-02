@@ -11,11 +11,14 @@ use common::{json_body, send_json, test_config};
 use pika::ServerRuntime;
 use pika::http::router;
 use pika::users::UserHandle;
-use pika_backend::handlers::DispatchEffects;
+use pika::ws::WsOut;
+use pika_backend::handlers::{DispatchEffects, WsAcceptPlan};
 use pika_backend::jobs::JobMessage;
 use pika_backend::platform::MemOpClass;
+use pika_backend::ws_hub::{MAILBOX_TTL_MS, WsAttachment, WsKind};
 use pika_core::catalog;
 use pika_core::traits::{Clock, Meta, MetaReadExt, SqlVal};
+use pika_core::ws_state::RelayPresenceRow;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
@@ -316,5 +319,118 @@ async fn audit_16_large_import_is_flushed_without_waiting_for_the_interval() {
     server.rt.jobs.enqueue(JobMessage::SweepGc { uid: UID.to_owned(), req_id: None });
     let took = server.wait_until("flushes", INTERVAL / 2, || left() == 0).await;
     assert!(splits() >= 2, "{} splits after {took:?}", splits());
+    server.rt.shutdown().await;
+}
+
+/// The native maintenance tick expires an overdue queued message and tells its sender's socket.
+#[tokio::test(flavor = "multi_thread")]
+async fn audit_16_maintenance_tick_expires_mailbox_and_tells_the_sender() {
+    let server = Server::start().await;
+    let now = now_ms();
+    let sender = "sess-sender";
+    let target = "sess-target";
+    let attachment = WsAttachment {
+        conn_id: "conn-sender".into(),
+        kind: WsKind::Node,
+        accepted_at_ms: now,
+        last_seen_ms: now,
+        hello_done: true,
+        node_id: Some("node-1".into()),
+        token_hash: Some("token".into()),
+        owner_token_hash: None,
+        owner_token_id: None,
+        owner_session_hash: None,
+        capabilities: Vec::new(),
+        pairing_gen: None,
+        tenant_id: None,
+    };
+    let tags = attachment.tags();
+    let (_, _, mut rx) = server.user.ws.register(WsAcceptPlan {
+        attachment,
+        tags,
+        initial_frames: Vec::new(),
+    });
+    let from = json!({
+        "kind": "session",
+        "sessionId": sender,
+        "device": "device-1",
+        "deviceName": "Device One",
+    })
+    .to_string();
+    let to = json!({ "sessionId": target }).to_string();
+    let old = now - MAILBOX_TTL_MS - 1_000;
+    server
+        .user
+        .meta
+        .tx(|tx| {
+            catalog::upsert_relay_presence(
+                tx,
+                &RelayPresenceRow {
+                    session_id: sender.into(),
+                    node_id: "node-1".into(),
+                    conn_id: Some("conn-sender".into()),
+                    token_hash: "token".into(),
+                    host: "host".into(),
+                    name: None,
+                    title: None,
+                    cwd: "/work".into(),
+                    project: "proj".into(),
+                    model: None,
+                    busy: false,
+                    pi_version: None,
+                    connected_at: now - 1_000,
+                    state_since: now - 1_000,
+                    last_seen_at: now,
+                    remembered_until_ms: now + MAILBOX_TTL_MS,
+                    remembered_seq: 1,
+                },
+            )?;
+            tx.execute(
+                "INSERT INTO relay_events (id, at, from_json, to_json, mentions_json, status, urgent, hops, text) \
+                 VALUES (?1, ?2, ?3, ?4, '[]', 'queued', 0, 0, 'old')",
+                &[
+                    SqlVal::Text("m-old".into()),
+                    SqlVal::Int(old),
+                    SqlVal::Text(from.clone()),
+                    SqlVal::Text(to.clone()),
+                ],
+            )?;
+            tx.execute(
+                "INSERT INTO relay_mailbox (id, session_id, from_json, to_json, mentions_json, text, urgent, hops, sent_at) \
+                 VALUES (?1, ?2, ?3, ?4, '[]', 'old', 0, 0, ?5)",
+                &[
+                    SqlVal::Text("m-old".into()),
+                    SqlVal::Text(target.into()),
+                    SqlVal::Text(from),
+                    SqlVal::Text(to),
+                    SqlVal::Int(old),
+                ],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    server.request_at(now);
+    server
+        .wait_until("expired mailbox", Duration::from_secs(2), || {
+            server.count("SELECT COUNT(*) FROM relay_mailbox") == 0
+        })
+        .await;
+    let frame = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+        .await
+        .expect("status frame within timeout")
+        .expect("connection open");
+    let WsOut::Text(text) = frame else {
+        panic!("expected text frame");
+    };
+    let value: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(value["type"], "status");
+    assert_eq!(value["status"], "expired");
+    assert_eq!(value["id"], "m-old");
+    assert_eq!(value["sessionId"], sender);
+    assert_eq!(value["to"]["sessionId"], target);
+    assert_eq!(
+        server.count("SELECT COUNT(*) FROM relay_events WHERE id = 'm-old' AND status = 'expired'"),
+        1
+    );
     server.rt.shutdown().await;
 }

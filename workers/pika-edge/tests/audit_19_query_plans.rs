@@ -412,6 +412,11 @@ const REBOUND_REPO: Allowed = allow(
     "sorts at most the few project_repos links for one repo_key",
 );
 const NODES: Allowed = allow("FROM nodes", "SCAN nodes", "a user has a handful of nodes, and at most 500 are read");
+const RELAY_HANDLES: Allowed = allow(
+    "SELECT session_id, handle FROM relay_handles",
+    "SCAN relay_handles",
+    "one row for each session handle, bounded by the session limit",
+);
 
 /// The hidden set reads the partial indexes of the private links and follows the forks from there. It
 /// never walks `sessions`.
@@ -1118,6 +1123,50 @@ async fn audit_19_alarm_plan() {
     plan_case(&idle, "idle").check(idle.meta());
     let busy = busy_fixture().await;
     plan_case(&busy, "busy").check(busy.meta());
+}
+
+#[tokio::test]
+async fn audit_19_mailbox_expiry() {
+    let h = limited_harness();
+    h.clock.set(NOW_MS);
+    let now = h.clock.now_ms();
+    let old = now - pika_core::ws_state::RELAY_TTL_MS - 1;
+    let from = json!({ "sessionId": "s-sender" }).to_string();
+    let to = json!({ "sessionId": "s-target" }).to_string();
+    h.meta
+        .tx(|tx| {
+            tx.execute(
+                "INSERT INTO relay_events (id, at, from_json, to_json, mentions_json, status, urgent, hops, text) \
+                 VALUES (?1, ?2, ?3, ?4, '[]', 'queued', 0, 0, 'old')",
+                &[text("m-old"), SqlVal::Int(old), text(&from), text(&to)],
+            )?;
+            tx.execute(
+                "INSERT INTO relay_mailbox (id, session_id, from_json, to_json, mentions_json, text, urgent, hops, sent_at) \
+                 VALUES (?1, ?2, ?3, ?4, '[]', 'old', 0, 0, ?5)",
+                &[text("m-old"), text("s-target"), text(&from), text(&to), SqlVal::Int(old)],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let rec = RecordingMeta::new(&h.meta);
+    let expired = pika_backend::ws_hub::expire_relay_mailbox(
+        &rec,
+        Some(&h.ws),
+        now,
+        pika_core::ws_state::RELAY_TTL_MS,
+    )
+    .unwrap();
+    assert_eq!(expired, 1);
+    case(
+        "mailbox expiry",
+        rec.take(),
+        &[(
+            "SELECT id FROM relay_mailbox WHERE sent_at <= ?1",
+            "SEARCH relay_mailbox USING INDEX idx_relay_mailbox_sent_at (sent_at<?)",
+        )],
+        &[&[NODES, RELAY_HANDLES]],
+    )
+    .check(&h.meta);
 }
 
 #[tokio::test]

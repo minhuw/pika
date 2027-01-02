@@ -45,7 +45,7 @@ export interface Welcome { type: "welcome"; device: string; deviceName?: string;
 
 interface BaseMessage { id: string; from: Sender; text: string; urgent: boolean; replyTo?: string; hops: number }
 export interface MessageFrame extends BaseMessage { type: "message"; toHandle?: string; room?: string; mentions?: string[]; sentAt: string | number }
-export interface StatusFrame { type: "status"; id: string; status: "delivered" | "expired"; to: Target; at: string | number }
+export interface StatusFrame { type: "status"; id: string; status: "delivered" | "expired"; sessionId?: string; to: Target; at: string | number }
 
 export type SentFrame =
 	| {

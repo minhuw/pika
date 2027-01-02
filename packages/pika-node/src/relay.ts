@@ -1351,8 +1351,12 @@ export class RelayV2Client {
 					: typeof forwarded.sessionId === "string"
 						? forwarded.sessionId
 						: undefined;
+			const isStatus = forwarded.type === "status";
 			for (const h of this.#handles.values()) {
-				if (!targetSession || h.sessionId === targetSession) {
+				const matches = isStatus
+					? targetSession !== undefined && h.sessionId === targetSession
+					: !targetSession || h.sessionId === targetSession;
+				if (matches) {
 					if (this.#chatrooms.ingestFrame(h.sessionId, forwarded, "in")) {
 						this.#options.onChatroomsChanged?.(h.sessionId);
 					}

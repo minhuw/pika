@@ -1599,6 +1599,47 @@ pub fn should_arm_control_plane_alarm(
             && !pika_core::catalog::list_due_relay_cloud_deliveries(r, now_ms, 1)?.is_empty()))
 }
 
+/// The alarm time after a WebSocket frame: now for control-plane work due now, else the oldest
+/// mailbox expiry for a relay send, or none when there is nothing to wake for.
+pub fn alarm_after_ws_message(
+    r: &dyn pika_core::traits::MetaRead,
+    now_ms: i64,
+    is_cloud_agent_event: bool,
+    is_node_hello: bool,
+    is_relay_send: bool,
+) -> anyhow::Result<Option<i64>> {
+    if should_arm_control_plane_alarm(r, now_ms, is_cloud_agent_event, is_node_hello, is_relay_send)?
+    {
+        return Ok(Some(now_ms));
+    }
+    if is_relay_send {
+        return pika_backend::ws_hub::next_relay_mailbox_expiry_ms(r);
+    }
+    Ok(None)
+}
+
+/// The alarm time after a `/__internal/cloud-conv-tools` write: the oldest mailbox expiry, if any.
+pub fn mailbox_alarm_ms<M: pika_core::traits::Meta>(meta: &M) -> anyhow::Result<Option<i64>> {
+    meta.read(|r| pika_backend::ws_hub::next_relay_mailbox_expiry_ms(r))
+}
+
+/// Expires relay mailbox rows (telling their senders over the live sockets), then plans the alarm.
+pub fn plan_alarm_with_ws<M: pika_core::traits::Meta>(
+    cfg: &pika_core::EngineConfig,
+    meta: &M,
+    transport: &dyn pika_backend::ws_hub::WsTransport,
+    now_ms: i64,
+    uid: &str,
+) -> anyhow::Result<AlarmPlan> {
+    pika_backend::ws_hub::expire_relay_mailbox(
+        meta,
+        Some(transport),
+        now_ms,
+        pika_backend::ws_hub::MAILBOX_TTL_MS,
+    )?;
+    plan_alarm_jobs(cfg, meta, now_ms, uid).map_err(anyhow::Error::new)
+}
+
 /// Reads the earliest future (`> now_ms`) retry or schedule wakeup across
 /// `relay_cloud_deliveries`, `cloud_abort_outbox`, and `bot_automations` after an alarm
 /// drain pass so transient backoff retries and newly advanced schedules are never stranded
@@ -1777,12 +1818,13 @@ mod wasm_do {
         do_doc_batch_admit_resolve, do_doc_batch_recipient_resolve,
         find_persistent_schedule_conversation,
         format_cloud_agent_res_for_rpc, format_owner_assign_response,
-        next_control_plane_retry_alarm_ms, plan_alarm_jobs, prepare_cloud_agent_wake_admit_body,
+        alarm_after_ws_message, mailbox_alarm_ms, next_control_plane_retry_alarm_ms,
+        plan_alarm_with_ws, prepare_cloud_agent_wake_admit_body,
         prepare_room_delivery_admit_body,
         prepare_wait_fired_admit_body, prepare_webhook_outbox_admit_body,
         request_search_busy_flush, resolve_room_logical_project_id,
         resolve_webhook_display_name, resolve_webhook_outbox_project_id,
-        retry_lagging_bot_epoch_syncs, should_arm_control_plane_alarm,
+        retry_lagging_bot_epoch_syncs,
         settle_cloud_agent_wake_after_admit_tx, settle_room_delivery_after_admit_tx_with_ws,
         settle_schedule_after_admit_tx_with_ws, settle_wait_after_admit_tx,
         settle_webhook_outbox_after_admit_tx_with_ws, validate_js_date_ms,
@@ -3008,6 +3050,13 @@ mod wasm_do {
                     let id_gen = WasmIdGen::default();
                     let resp =
                         do_cloud_conv_tool(meta, &ws_transport, &clock, &id_gen, &parsed);
+                    if let Ok(Some(expiry)) = mailbox_alarm_ms(meta)
+                        && let Err(err) = self.schedule_alarm_at(expiry).await
+                    {
+                        console_warn!(
+                            "do_cloud_conv_tool: arming alarm after send failed: {err}"
+                        );
+                    }
                     json_response(200, &resp)
                 }
                 "/__internal/cloud-conv-node-turn-verify" => {
@@ -3772,7 +3821,7 @@ mod wasm_do {
 
             // RFC-007 §3.2 & RFC-010 §4.1.3: Pure-SQLite alarm planner (0 R2 calls in DO);
             // enqueues R2 jobs onto PIKA_JOBS and cloud maintenance onto PIKA_CLOUD_JOBS.
-            let plan = plan_alarm_jobs(&cfg, &counted_meta, now_ms, &uid)
+            let plan = plan_alarm_with_ws(&cfg, &counted_meta, &ws_transport, now_ms, &uid)
                 .map_err(|e| worker::Error::RustError(format!("alarm plan failed: {e}")))?;
             if plan.alert_over_22h {
                 console_warn!("pika tombstone GC SLA alert (>22h) for uid={uid}");
@@ -4967,10 +5016,11 @@ mod wasm_do {
             );
 
             // Arm immediate alarm when `cloud_agent.event` commits a pending wake, when `hello`
-            // wakes a `node_online` Wait, or when a `#room` `send` enqueues a Bot delivery.
-            let should_arm_alarm = counted_meta
+            // wakes a `node_online` Wait, when a `#room` `send` enqueues a Bot delivery, or the
+            // oldest mailbox message's expiry for a relay send.
+            let alarm_at = counted_meta
                 .read(|r| {
-                    should_arm_control_plane_alarm(
+                    alarm_after_ws_message(
                         r,
                         clock.now_ms(),
                         is_cloud_agent_event,
@@ -4978,9 +5028,10 @@ mod wasm_do {
                         is_relay_send,
                     )
                 })
-                .unwrap_or(false);
-            if should_arm_alarm {
-                let _ = self.schedule_alarm_at(clock.now_ms()).await;
+                .ok()
+                .flatten();
+            if let Some(at) = alarm_at {
+                let _ = self.schedule_alarm_at(at).await;
             }
 
             self.finish_do_event(start_ms, trigger, Some(counters.as_ref()));

@@ -8,6 +8,9 @@ use common::{SqliteTestMeta, WorkerHarness, body_str, json_body};
 use pika_backend::handlers::{HandlerContext, HttpRequest, handle_http_request_with_ctx};
 use pika_backend::maintenance::plan_alarm_jobs;
 use pika_backend::ws_hub::{on_alarm_ws, on_ws_message};
+use pika_edge::durable_object::{
+    alarm_after_ws_message, mailbox_alarm_ms, plan_alarm_with_ws,
+};
 use pika_core::traits::{Clock, IdGen, Meta, MetaRead, MetaReadExt, MetaTx, SqlRow, SqlVal};
 use pika_core::util::hmac_sha256;
 use serde_json::{Value, json};
@@ -454,6 +457,156 @@ async fn audit_22_a_queued_event_stays_until_it_expires() {
     relay.post_to_room(ROOM, "the next one").await;
     assert_eq!(relay.event_status(&id), None);
     assert_eq!(relay.event_seqs(), seqs(103..=602));
+}
+
+async fn post_relay_effects(h: &WorkerHarness, body: Value) -> (Value, Option<i64>) {
+    let req = HttpRequest {
+        method: "POST".to_owned(),
+        rel_path: "/api/v1/relay/messages".to_owned(),
+        query: String::new(),
+        headers: vec![("content-type".to_owned(), "application/json".to_owned())],
+        body: body.to_string().into_bytes(),
+        url_scheme: "https".to_owned(),
+        explicit_user_mount: false,
+        peer_ip: None,
+    };
+    let (resp, effects) = handle_http_request_with_ctx(
+        &h.worker_cfg, &h.engine_cfg, &h.meta, &h.objs, &h.codec, &h.clock, &h.id_gen, &h.sems,
+        &h.prices, &h.ws, None, &HandlerContext::default(), "default", &req,
+    )
+    .await;
+    assert_eq!(resp.status, 200, "{}", body_str(&resp));
+    (json_body(&resp), effects.schedule_alarm_ms)
+}
+
+#[tokio::test]
+async fn audit_22_the_alarm_expires_a_queued_message_on_time_and_tells_the_sender() {
+    let relay = Relay::new().await;
+    let sent_at = relay.h.clock.now_ms();
+    let empty_plan = plan_alarm_jobs(&relay.h.engine_cfg, &relay.h.meta, sent_at, "default").unwrap();
+    assert_eq!(empty_plan.next_alarm_ms, None, "empty mailbox arms no alarm");
+    let id = relay.send_direct("are you there?");
+    let plan = plan_alarm_jobs(&relay.h.engine_cfg, &relay.h.meta, sent_at, "default").unwrap();
+    assert_eq!(plan.next_alarm_ms, Some(sent_at + RELAY_TTL_MS));
+    assert_eq!(relay.event_status(&id).as_deref(), Some("queued"));
+
+    let now = relay.h.clock.advance(RELAY_TTL_MS);
+    let plan =
+        plan_alarm_with_ws(&relay.h.engine_cfg, &relay.h.meta, &relay.h.ws, now, "default")
+            .unwrap();
+    assert_eq!(relay.event_status(&id).as_deref(), Some("expired"));
+    assert_eq!(relay.statuses(), [(id.clone(), "expired".to_owned())]);
+    assert_eq!(plan.next_alarm_ms, None);
+
+    // A second alarm sends no second notice.
+    plan_alarm_with_ws(&relay.h.engine_cfg, &relay.h.meta, &relay.h.ws, now, "default").unwrap();
+    assert!(relay.statuses().is_empty());
+}
+
+#[tokio::test]
+async fn audit_22_all_three_send_paths_arm_the_mailbox_expiry() {
+    // 1. HTTP POST /relay/messages.
+    let relay = Relay::new().await;
+    let h = &relay.h;
+    let (_, room_alarm) = post_relay_effects(h, json!({ "room": ROOM, "text": "nobody" })).await;
+    assert_eq!(room_alarm, None, "empty mailbox");
+    let sent_at = h.clock.advance(1_000);
+    let (body, alarm) = post_relay_effects(h, json!({ "to": TARGET, "text": "over HTTP" })).await;
+    assert_eq!(body["status"], "delivered");
+    assert_eq!(alarm, Some(sent_at + RELAY_TTL_MS));
+
+    // 2. WebSocket `send` frame.
+    let ws_relay = Relay::new().await;
+    let sender_cid = ws_relay.sender_cid.clone();
+    let h = &ws_relay.h;
+    let ws_sent_at = h.clock.now_ms();
+    let frame = json!({
+        "type": "send",
+        "clientId": "c2",
+        "fromSessionId": SENDER,
+        "to": TARGET,
+        "text": "over the socket",
+    });
+    on_ws_message(
+        &h.meta,
+        &h.ws,
+        &h.clock,
+        &h.id_gen,
+        &sender_cid,
+        &frame.to_string(),
+    )
+    .unwrap();
+    let ws_alarm = h
+        .meta
+        .read(|r| alarm_after_ws_message(r, ws_sent_at, false, false, true))
+        .unwrap();
+    assert_eq!(ws_alarm, Some(ws_sent_at + RELAY_TTL_MS));
+
+    // 3. The cloud-conv-tools decision uses the same oldest mailbox expiry.
+    let mail_alarm = mailbox_alarm_ms(&h.meta).unwrap();
+    assert_eq!(mail_alarm, Some(ws_sent_at + RELAY_TTL_MS));
+}
+
+#[tokio::test]
+async fn audit_22_expiry_repeats_past_500_rows_and_handles_late_and_second_receipts() {
+    let relay = Relay::new().await;
+    let now = relay.h.clock.now_ms();
+    relay.h.exec(
+        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 501) \
+         INSERT INTO relay_events \
+         (id, at, from_json, to_json, mentions_json, status, urgent, hops, text) \
+         SELECT 'exp-' || i, ?1, '{\"sessionId\":\"sess-sender\"}', '{\"sessionId\":\"sess-target\"}', \
+                '[]', 'queued', 0, 0, 'old' FROM n",
+        &[SqlVal::Int(now)],
+    );
+    relay.h.exec(
+        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 501) \
+         INSERT INTO relay_mailbox \
+         (id, session_id, from_json, to_json, mentions_json, text, urgent, hops, sent_at) \
+         SELECT 'exp-' || i, ?1, '{\"sessionId\":\"sess-sender\"}', '{\"sessionId\":\"sess-target\"}', \
+                '[]', 'old', 0, 0, ?2 FROM n",
+        &[text(TARGET), SqlVal::Int(now)],
+    );
+    relay.drain();
+    let expiry = relay.h.clock.advance(RELAY_TTL_MS);
+    plan_alarm_with_ws(&relay.h.engine_cfg, &relay.h.meta, &relay.h.ws, expiry, "default")
+        .unwrap();
+    let mailbox_left: i64 = relay
+        .h
+        .meta
+        .read(|r| r.query_scalar::<i64>("SELECT COUNT(*) FROM relay_mailbox", &[]))
+        .unwrap()
+        .unwrap_or(0);
+    assert_eq!(mailbox_left, 0);
+    let expired_events: i64 = relay
+        .h
+        .meta
+        .read(|r| {
+            r.query_scalar::<i64>(
+                "SELECT COUNT(*) FROM relay_events WHERE status = 'expired'",
+                &[],
+            )
+        })
+        .unwrap()
+        .unwrap_or(0);
+    assert_eq!(expired_events, 501);
+    let notices = relay.statuses();
+    assert_eq!(notices.len(), 501);
+    assert!(notices.iter().all(|(_, status)| status == "expired"));
+
+    // A receipt after expiry turns the event into delivered; a second receipt does nothing.
+    let id = relay.send_direct("late receipt");
+    let expiry2 = relay.h.clock.advance(RELAY_TTL_MS);
+    plan_alarm_with_ws(&relay.h.engine_cfg, &relay.h.meta, &relay.h.ws, expiry2, "default")
+        .unwrap();
+    assert_eq!(relay.statuses(), [(id.clone(), "expired".to_owned())]);
+    assert_eq!(relay.event_status(&id).as_deref(), Some("expired"));
+    relay.ack(&id);
+    assert_eq!(relay.statuses(), [(id.clone(), "delivered".to_owned())]);
+    assert_eq!(relay.event_status(&id).as_deref(), Some("delivered"));
+    relay.ack(&id);
+    assert!(relay.statuses().is_empty());
+    assert_eq!(relay.event_status(&id).as_deref(), Some("delivered"));
 }
 
 // =========================================================================

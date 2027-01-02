@@ -38,6 +38,12 @@ pub struct WsConnRx {
     queued_bytes: Arc<AtomicUsize>,
 }
 
+impl WsConnRx {
+    pub async fn recv(&mut self) -> Option<WsOut> {
+        self.rx.recv().await
+    }
+}
+
 struct ConnEntry {
     attachment: WsAttachment,
     tags: Vec<String>,

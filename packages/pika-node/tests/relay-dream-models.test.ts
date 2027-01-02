@@ -121,6 +121,80 @@ describe("RelayV2Client batching, wakeup, and restart-safe dedupe", () => {
 		relay.stop();
 	});
 
+	it("forwards a status frame only to the worker of its sending session", async () => {
+		const home = tempHome();
+		cleanups.push(() => home.cleanup());
+		ensureDirs(home);
+		const catalog: CatalogAgentRecord[] = [
+			{
+				agentId: "a1",
+				sessionId: "sess-one",
+				rootSessionId: "sess-one",
+				cwd: "/tmp",
+				realCwd: "/tmp",
+				archived: false,
+				pinned: false,
+				generation: 1,
+				leafId: null,
+				createdAt: 1,
+				updatedAt: 1,
+				runState: "hibernated",
+			},
+			{
+				agentId: "a2",
+				sessionId: "sess-two",
+				rootSessionId: "sess-two",
+				cwd: "/tmp",
+				realCwd: "/tmp",
+				archived: false,
+				pinned: false,
+				generation: 1,
+				leafId: null,
+				createdAt: 1,
+				updatedAt: 1,
+				runState: "hibernated",
+			},
+		];
+		const relay = new RelayV2Client({
+			paths: home,
+			getServer: () => undefined,
+			getCatalog: () => catalog,
+			deliverMessage: async () => {},
+			sendRaw: () => true,
+		});
+		relay.onTransportOpen();
+		const bridge = relay.createWorkerBridge();
+		const first: Record<string, unknown>[] = [];
+		const second: Record<string, unknown>[] = [];
+		bridge.onConnect("a1", "sess-one", "h-1", {}, (frame) => first.push(frame), () => {});
+		bridge.onConnect("a2", "sess-two", "h-2", {}, (frame) => second.push(frame), () => {});
+		first.length = 0;
+		second.length = 0;
+
+		const status = {
+			type: "status",
+			id: "m-1",
+			messageId: "m-1",
+			status: "expired",
+			sessionId: "sess-one",
+			to: { sessionId: "sess-two" },
+			at: 1,
+		};
+		await relay.handleIncomingFrame(status);
+		expect(first.filter((frame) => frame.type === "status")).toEqual([status]);
+		expect(second.filter((frame) => frame.type === "status")).toEqual([]);
+
+		// No worker has that session id: nobody is woken.
+		await relay.handleIncomingFrame({ ...status, id: "m-2", messageId: "m-2", sessionId: "sess-missing" });
+		expect([...first, ...second].filter((frame) => frame.type === "status")).toEqual([status]);
+
+		// A sender without a session id (web/Bot) wakes nobody either.
+		const { sessionId: _, ...noSender } = status;
+		await relay.handleIncomingFrame({ ...noSender, id: "m-3", messageId: "m-3" });
+		expect([...first, ...second].filter((frame) => frame.type === "status")).toEqual([status]);
+		relay.stop();
+	});
+
 	it("wakes on 1:1 & @mentions, persists (sessionId, messageId) before ack, and never double-runs across restarts", async () => {
 		const home = tempHome();
 		const ws = tempWorkspace();

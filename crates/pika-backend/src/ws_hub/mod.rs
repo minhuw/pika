@@ -159,6 +159,7 @@ impl HubHttpError {
 
 pub use agents::http_agents_list;
 pub use alarms::{has_pending_hello_sockets, on_alarm_ws, on_alarm_ws_with_ttl};
+pub use delivery::{expire_relay_mailbox, next_relay_mailbox_expiry_ms};
 pub use boards::{http_relay_board_detail, http_relay_room_boards};
 pub use cloud_agent::{
     CloudAgentControllerRef, CloudAgentDispatchOp, CloudAgentDispatchReq, CloudAuthorityContext,

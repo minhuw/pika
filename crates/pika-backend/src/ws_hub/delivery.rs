@@ -10,7 +10,7 @@ use pika_core::traits::{IdGen, Meta, MetaRead, MetaReadExt, MetaTx, SqlVal};
 use pika_core::util::cut_bytes as cut_utf8_bytes;
 use serde_json::{Value, json};
 
-use super::{WsTransport, broadcast_room_updated};
+use super::{MAILBOX_TTL_MS, WsTransport, broadcast_room_updated};
 use super::handles::{handle_of_tx, load_session_handles_tx, session_by_handle_tx};
 use super::helpers::{enrich_labels, load_device_names, send_json, set_opt, val_str};
 
@@ -117,7 +117,7 @@ pub(super) fn handle_relay_ack<M: Meta>(
             )?
         };
         let ev_updated = tx.execute(
-            "UPDATE relay_events SET status = 'delivered', delivered_at = ?1 WHERE id = ?2 AND status = 'queued'",
+            "UPDATE relay_events SET status = 'delivered', delivered_at = ?1 WHERE id = ?2 AND status IN ('queued', 'expired')",
             sql_params!(now, msg_id),
         )?;
         if mb_deleted == 0 && ev_updated == 0 {
@@ -135,7 +135,8 @@ pub(super) fn handle_relay_ack<M: Meta>(
         let dev_names = load_device_names(tx)?;
         let handles = load_session_handles_tx(tx)?;
         enrich_labels(&mut to_val, &dev_names, &handles);
-        let sender_conns = if let Some(s_sid) = val_str(&from_val, &["sessionId"]) {
+        let sender_sid = val_str(&from_val, &["sessionId"]).map(str::to_owned);
+        let sender_conns = if let Some(s_sid) = sender_sid.as_deref() {
             tx.query_col::<String>(
                 "SELECT conn_id FROM relay_presence WHERE session_id = ?1 AND conn_id IS NOT NULL LIMIT 64",
                 sql_params!(s_sid),
@@ -143,10 +144,10 @@ pub(super) fn handle_relay_ack<M: Meta>(
         } else {
             Vec::new()
         };
-        Ok(Some((sender_conns, to_val)))
+        Ok(Some((sender_conns, sender_sid, to_val)))
     })?;
-    if let Some((sender_conns, to_val)) = ack_info {
-        let frame = json!({
+    if let Some((sender_conns, sender_sid, to_val)) = ack_info {
+        let mut frame = json!({
             "type": "status",
             "id": msg_id,
             "messageId": msg_id,
@@ -154,6 +155,9 @@ pub(super) fn handle_relay_ack<M: Meta>(
             "to": to_val,
             "at": now,
         });
+        if let Some(sid) = sender_sid {
+            frame["sessionId"] = json!(sid);
+        }
         let text = frame.to_string();
         for scid in sender_conns {
             transport.send_text(&scid, &text);
@@ -1040,7 +1044,17 @@ pub(super) fn resolve_direct_target_or_handle_tx(
     Ok(Some((sid, found)))
 }
 
-pub(super) fn expire_relay_mailbox<M: Meta>(
+/// The earliest expiry of a message still in `relay_mailbox`: its `sent_at` plus the TTL.
+pub fn next_relay_mailbox_expiry_ms(r: &dyn MetaRead) -> anyhow::Result<Option<i64>> {
+    let sent_at = r
+        .query_opt("SELECT MIN(sent_at) FROM relay_mailbox", &[])?
+        .map(|row| row.get_opt_i64(0))
+        .transpose()?
+        .flatten();
+    Ok(sent_at.map(|ts| ts.saturating_add(MAILBOX_TTL_MS)))
+}
+
+pub fn expire_relay_mailbox<M: Meta>(
     meta: &M,
     transport: Option<&dyn WsTransport>,
     now_ms: i64,
@@ -1059,101 +1073,113 @@ pub(super) fn expire_relay_mailbox<M: Meta>(
     }
 
     let notify_senders = transport.is_some();
-    let (deleted, notices) = meta.tx(|tx| {
-        let expired_ids: Vec<String> = tx.query_col(
-            "SELECT DISTINCT id FROM relay_mailbox WHERE sent_at <= ?1 LIMIT 500",
-            sql_params!(cutoff),
-        )?;
-        if expired_ids.is_empty() {
-            return Ok((0usize, Vec::new()));
-        }
-        let deleted = tx.execute(
-            "DELETE FROM relay_mailbox WHERE sent_at <= ?1",
-            sql_params!(cutoff),
-        )?;
-
-        let mut pending_notices: Vec<(String, String, Value)> = Vec::new();
-        let mut sender_sids: BTreeSet<String> = BTreeSet::new();
-        let (dev_names, handles) = if notify_senders {
-            (load_device_names(tx)?, load_session_handles_tx(tx)?)
-        } else {
-            (BTreeMap::new(), HashMap::new())
-        };
-
-        for chunk in chunk_params(&expired_ids, 0, 1) {
-            let ph = placeholders(1, chunk.len());
-            let params: Vec<SqlVal> = chunk.iter().cloned().map(SqlVal::Text).collect();
-            if notify_senders {
-                let select_sql = format!(
-                    "SELECT id, from_json, to_json FROM relay_events WHERE status = 'queued' AND id IN ({ph})"
-                );
-                for r in tx.query(&select_sql, &params)? {
-                    let msg_id = r.get_str(0)?.to_owned();
-                    let from_val: Value =
-                        serde_json::from_str(r.get_str(1)?).unwrap_or(Value::Null);
-                    let mut to_val: Value =
-                        serde_json::from_str(r.get_str(2)?).unwrap_or(Value::Null);
-                    enrich_labels(&mut to_val, &dev_names, &handles);
-                    if let Some(s_sid) = val_str(&from_val, &["sessionId"]) {
-                        sender_sids.insert(s_sid.to_owned());
-                        pending_notices.push((s_sid.to_owned(), msg_id, to_val));
-                    }
-                }
+    let mut total_deleted = 0usize;
+    loop {
+        let (deleted, read_count, notices) = meta.tx(|tx| {
+            let expired_ids: Vec<String> = tx.query_col(
+                "SELECT id FROM relay_mailbox WHERE sent_at <= ?1 LIMIT 500",
+                sql_params!(cutoff),
+            )?;
+            let read_count = expired_ids.len();
+            if expired_ids.is_empty() {
+                return Ok((0usize, 0usize, Vec::new()));
             }
-            let update_sql = format!(
-                "UPDATE relay_events SET status = 'expired' WHERE status = 'queued' AND id IN ({ph})"
-            );
-            tx.execute(&update_sql, &params)?;
-        }
-
-        let mut conns_by_sid: HashMap<String, Vec<String>> = HashMap::new();
-        if notify_senders && !sender_sids.is_empty() {
-            let sids_vec: Vec<String> = sender_sids.into_iter().collect();
-            for chunk in chunk_params(&sids_vec, 0, 1) {
+            let mut deleted = 0usize;
+            for chunk in chunk_params(&expired_ids, 0, 1) {
                 let ph = placeholders(1, chunk.len());
                 let params: Vec<SqlVal> = chunk.iter().cloned().map(SqlVal::Text).collect();
-                let sql = format!(
-                    "SELECT session_id, conn_id FROM relay_presence \
-                     WHERE conn_id IS NOT NULL AND session_id IN ({ph})"
+                let delete_sql = format!("DELETE FROM relay_mailbox WHERE id IN ({ph})");
+                deleted += tx.execute(&delete_sql, &params)?;
+            }
+
+            let mut pending_notices: Vec<(String, String, Value)> = Vec::new();
+            let mut sender_sids: BTreeSet<String> = BTreeSet::new();
+            let (dev_names, handles) = if notify_senders {
+                (load_device_names(tx)?, load_session_handles_tx(tx)?)
+            } else {
+                (BTreeMap::new(), HashMap::new())
+            };
+
+            for chunk in chunk_params(&expired_ids, 0, 1) {
+                let ph = placeholders(1, chunk.len());
+                let params: Vec<SqlVal> = chunk.iter().cloned().map(SqlVal::Text).collect();
+                if notify_senders {
+                    let select_sql = format!(
+                        "SELECT id, from_json, to_json FROM relay_events WHERE status = 'queued' AND id IN ({ph})"
+                    );
+                    for r in tx.query(&select_sql, &params)? {
+                        let msg_id = r.get_str(0)?.to_owned();
+                        let from_val: Value =
+                            serde_json::from_str(r.get_str(1)?).unwrap_or(Value::Null);
+                        let mut to_val: Value =
+                            serde_json::from_str(r.get_str(2)?).unwrap_or(Value::Null);
+                        enrich_labels(&mut to_val, &dev_names, &handles);
+                        if let Some(s_sid) = val_str(&from_val, &["sessionId"]) {
+                            sender_sids.insert(s_sid.to_owned());
+                            pending_notices.push((s_sid.to_owned(), msg_id, to_val));
+                        }
+                    }
+                }
+                let update_sql = format!(
+                    "UPDATE relay_events SET status = 'expired' WHERE status = 'queued' AND id IN ({ph})"
                 );
-                for r in tx.query(&sql, &params)? {
-                    let sid = r.get_str(0)?.to_owned();
-                    let cid = r.get_str(1)?.to_owned();
-                    let entry = conns_by_sid.entry(sid).or_default();
-                    if entry.len() < 64 {
-                        entry.push(cid);
+                tx.execute(&update_sql, &params)?;
+            }
+
+            let mut conns_by_sid: HashMap<String, Vec<String>> = HashMap::new();
+            if notify_senders && !sender_sids.is_empty() {
+                let sids_vec: Vec<String> = sender_sids.into_iter().collect();
+                for chunk in chunk_params(&sids_vec, 0, 1) {
+                    let ph = placeholders(1, chunk.len());
+                    let params: Vec<SqlVal> = chunk.iter().cloned().map(SqlVal::Text).collect();
+                    let sql = format!(
+                        "SELECT session_id, conn_id FROM relay_presence \
+                         WHERE conn_id IS NOT NULL AND session_id IN ({ph})"
+                    );
+                    for r in tx.query(&sql, &params)? {
+                        let sid = r.get_str(0)?.to_owned();
+                        let cid = r.get_str(1)?.to_owned();
+                        let entry = conns_by_sid.entry(sid).or_default();
+                        if entry.len() < 64 {
+                            entry.push(cid);
+                        }
                     }
                 }
             }
-        }
 
-        let mut notices = Vec::new();
-        for (s_sid, msg_id, to_val) in pending_notices {
-            if let Some(sender_conns) = conns_by_sid.get(&s_sid)
-                && !sender_conns.is_empty()
-            {
-                notices.push((sender_conns.clone(), msg_id, to_val));
+            let mut notices = Vec::new();
+            for (s_sid, msg_id, to_val) in pending_notices {
+                if let Some(sender_conns) = conns_by_sid.get(&s_sid)
+                    && !sender_conns.is_empty()
+                {
+                    notices.push((sender_conns.clone(), s_sid, msg_id, to_val));
+                }
+            }
+            Ok((deleted, read_count, notices))
+        })?;
+        total_deleted += deleted;
+        if let Some(t) = transport {
+            for (sender_conns, s_sid, msg_id, to_val) in notices {
+                let frame = json!({
+                    "type": "status",
+                    "id": msg_id,
+                    "messageId": msg_id,
+                    "status": "expired",
+                    "sessionId": s_sid,
+                    "to": to_val,
+                    "at": now_ms,
+                })
+                .to_string();
+                for scid in sender_conns {
+                    t.send_text(&scid, &frame);
+                }
             }
         }
-        Ok((deleted, notices))
-    })?;
-    if let Some(t) = transport {
-        for (sender_conns, msg_id, to_val) in notices {
-            let frame = json!({
-                "type": "status",
-                "id": msg_id,
-                "messageId": msg_id,
-                "status": "expired",
-                "to": to_val,
-                "at": now_ms,
-            })
-            .to_string();
-            for scid in sender_conns {
-                t.send_text(&scid, &frame);
-            }
+        if read_count < 500 && deleted == read_count {
+            break;
         }
     }
-    Ok(deleted)
+    Ok(total_deleted)
 }
 
 pub(super) fn deliver_direct_message<M: Meta>(

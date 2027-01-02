@@ -28,8 +28,8 @@ use crate::ws_hub::{
     http_relay_room_detail, http_relay_room_member_apply, http_relay_room_members_list,
     http_relay_rooms_list_with_options, http_relay_sessions, http_workspace_assign_agent,
     http_workspace_create, http_workspace_delete, http_workspace_patch,
-    http_workspace_project_keys, http_workspaces_list, prepare_cloud_agent_dispatch,
-    resolve_drained_bot_pauses,
+    http_workspace_project_keys, http_workspaces_list, next_relay_mailbox_expiry_ms,
+    prepare_cloud_agent_dispatch, resolve_drained_bot_pauses,
 };
 
 use super::DispatchEnv;
@@ -495,13 +495,19 @@ where
                 env.id_gen,
                 body,
             );
-            if let Ok(ref val) = res
-                && val
+            if let Ok(ref val) = res {
+                if val
                     .get("wokenBots")
                     .and_then(Value::as_array)
                     .is_some_and(|a| !a.is_empty())
-            {
-                effects.push_alarm(env.clock.now_ms());
+                {
+                    effects.push_alarm(env.clock.now_ms());
+                }
+                if let Ok(Some(expiry)) =
+                    env.meta.read(|r| next_relay_mailbox_expiry_ms(r))
+                {
+                    effects.push_alarm(expiry);
+                }
             }
             Some(resp_hub(res))
         }

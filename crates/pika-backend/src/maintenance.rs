@@ -114,7 +114,6 @@ pub fn job_outcome_needs_followup_alarm(outcome: &JobRunOutcome) -> bool {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WsMaintenanceStats {
-    pub expired_mailbox: usize,
     pub expired_remembered: usize,
     pub expired_rate_limits: usize,
     #[serde(default)]
@@ -329,6 +328,11 @@ fn next_deadline(
             "SELECT MIN(created_at) FROM bot_webhook_outbox
              WHERE status IN ('settled', 'filtered', 'expired', 'dead_letter') AND created_at > ?1",
             BOT_DELIVERY_RETENTION_MS,
+        )?,
+        // Relay mailbox expiry: the oldest message's `sent_at` plus the 300 s TTL.
+        after(
+            "SELECT MIN(sent_at) FROM relay_mailbox WHERE sent_at > ?1",
+            ws_state::RELAY_TTL_MS,
         )?,
         // `attention_closed` tombstone age-expiry deadline (`RFC-017` Phase 2).
         catalog::next_attention_closed_prune_ms(r, catalog::ATTENTION_CLOSED_RETENTION_MS)?,
@@ -641,17 +645,6 @@ pub(crate) fn request_seals<'a, M: Meta>(
 }
 
 pub fn ws_maintenance_tick(tx: &mut dyn MetaTx, now_ms: i64) -> CoreResult<WsMaintenanceStats> {
-    let cutoff = now_ms.saturating_sub(ws_state::RELAY_TTL_MS);
-    tx.execute(
-        "UPDATE relay_events SET status = 'expired' \
-         WHERE status = 'queued' AND id IN (SELECT id FROM relay_mailbox WHERE sent_at <= ?1)",
-        sql_params!(cutoff),
-    )?;
-    let expired_mailbox = tx.execute(
-        "DELETE FROM relay_mailbox WHERE sent_at <= ?1",
-        sql_params!(cutoff),
-    )?;
-
     // Preserve `ws_state::remembered_owner` invariant: keep rows while queued mailbox items exist.
     let expired_remembered = catalog::prune_relay_remembered(tx, now_ms)?;
 
@@ -719,7 +712,6 @@ pub fn ws_maintenance_tick(tx: &mut dyn MetaTx, now_ms: i64) -> CoreResult<WsMai
     let active_ws_count = usize::try_from((relay_count + node_count).max(0)).unwrap_or(0);
 
     Ok(WsMaintenanceStats {
-        expired_mailbox,
         expired_remembered,
         expired_rate_limits,
         pruned_attention_closed,

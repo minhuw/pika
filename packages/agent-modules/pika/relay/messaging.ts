@@ -109,13 +109,14 @@ export function createMessaging(pi: ExtensionAPI, state: RelayState, deps: Messa
 	}
 
 	function status(frame: StatusFrame): void {
-		if (frame.status === "expired" && state.notified.has(frame.id)) return;
 		const record = state.sent.find((item) => item.id === frame.id);
-		if (record && frame.to) record.label = targetLabel(frame.to, record.to);
-		if (frame.status === "delivered") { if (record) record.status = "delivered"; return; }
+		if (!record) return;
+		if (frame.status === "expired" && state.notified.has(frame.id)) return;
+		if (frame.to) record.label = targetLabel(frame.to, record.to);
+		if (frame.status === "delivered") { record.status = "delivered"; return; }
 		if (frame.status !== "expired") return;
 		state.notified.add(frame.id);
-		if (record) record.status = "expired";
+		record.status = "expired";
 		// As in `receive`, pi would start a run for it. A later notice also waits for the ones still held.
 		if (state.heldNotices.length || isSummarizing()) { state.heldNotices.push(frame); settle(); return; }
 		notifyExpired(frame);

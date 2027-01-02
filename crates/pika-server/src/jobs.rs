@@ -10,7 +10,7 @@ use pika_backend::jobs::{JobMessage, JobRunOutcome, run_job};
 use pika_backend::maintenance::{
     StepFailure, job_outcome_needs_followup_alarm, run_alarm_tick,
 };
-use pika_backend::ws_hub::{broadcast_room_updated, on_alarm_ws_with_ttl};
+use pika_backend::ws_hub::{broadcast_room_updated, expire_relay_mailbox, on_alarm_ws_with_ttl};
 use pika_core::catalog::{self, SETTING_PRICE_GEN};
 use pika_core::seal::SealOutcome;
 use pika_core::traits::{Clock, Meta, SqlVal};
@@ -495,7 +495,16 @@ async fn run_maintenance_loop(inner: Arc<SchedulerInner>, mut shutdown_rx: watch
             let uid_c = uid.clone();
             let handle_c = rt_handle.clone();
             let user_c = Arc::clone(&user);
+            let relay_ttl_ms = i64::try_from(inner.config.relay.ttl.as_millis()).unwrap_or(300_000);
             let res = tokio::task::spawn_blocking(move || {
+                let now_ms = SystemClock.now_ms();
+                expire_relay_mailbox(
+                    user_c.meta.as_ref(),
+                    Some(user_c.ws.as_ref()),
+                    now_ms,
+                    relay_ttl_ms,
+                )
+                .map_err(pika_core::CoreError::Internal)?;
                 handle_c.block_on(run_alarm_tick(
                     &inner_c.engine_cfg,
                     user_c.meta.as_ref(),
