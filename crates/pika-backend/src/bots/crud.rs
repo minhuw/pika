@@ -808,14 +808,33 @@ fn resume_bot_inner<M: Meta>(
         })
         .map_err(BotError::internal)?;
 
+    let rearmed_question_ids = match &outcome {
+        ResumeBotOutcome::Resumed {
+            rearmed_question_ids,
+            ..
+        } => rearmed_question_ids.clone(),
+        _ => Vec::new(),
+    };
     if let Some(tr) = transport {
         for item in &resolved_items {
             broadcast_attention_item(tr, item);
         }
+        for id in &rearmed_question_ids {
+            if let Some(item) = meta
+                .read(|r| catalog::get_attention_item(r, id))
+                .map_err(BotError::internal)?
+            {
+                broadcast_attention_item(tr, &item);
+            }
+        }
     }
 
     match outcome {
-        ResumeBotOutcome::Resumed { bot_id, bot_epoch } => Ok(json!({
+        ResumeBotOutcome::Resumed {
+            bot_id,
+            bot_epoch,
+            ..
+        } => Ok(json!({
             "status": "resumed",
             "botId": bot_id,
             "botEpoch": bot_epoch,

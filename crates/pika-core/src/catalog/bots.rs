@@ -850,12 +850,18 @@ pub fn compute_bot_pause_drain_status(
     }))
 }
 
+/// `cloud_agent_inbox.node_id` of a Bot's owner-answer wake (the shared queue carries it).
+pub const OWNER_ANSWER_NODE: &str = "@owner";
+/// An owner-answer wake still undelivered after this long is given up as `dead_letter`.
+pub const OWNER_ANSWER_GIVE_UP_MS: i64 = 3_600_000;
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum ResumeBotOutcome {
     Resumed {
         bot_id: String,
         bot_epoch: i64,
+        rearmed_question_ids: Vec<String>,
     },
     AlreadyRunning {
         bot_id: String,
@@ -901,10 +907,63 @@ pub fn resume_bot_tx(tx: &mut dyn MetaTx, bot_id: &str, now_ms: i64) -> Result<R
         "UPDATE bots SET paused = 0, updated_at = ?2 WHERE bot_id = ?1",
         sql_params!(bot_id, now_ms),
     )?;
+    let rearmed_question_ids: Vec<String> = tx.query_col(
+        "SELECT session_id FROM cloud_agent_inbox \
+         WHERE node_id = ?1 AND bot_id = ?2 \
+           AND wake_status IN ('skipped', 'pending', 'wake_in_flight') \
+         ORDER BY session_id ASC",
+        sql_params!(OWNER_ANSWER_NODE, bot_id),
+    )?;
+    if !rearmed_question_ids.is_empty() {
+        tx.execute(
+            "UPDATE cloud_agent_inbox \
+             SET wake_status = 'pending', bot_epoch = ?3, created_at = ?4, updated_at = ?4, \
+                 last_attempt_at = NULL \
+             WHERE node_id = ?1 AND bot_id = ?2 \
+               AND wake_status IN ('skipped', 'pending', 'wake_in_flight')",
+            sql_params!(OWNER_ANSWER_NODE, bot_id, bot.bot_epoch, now_ms),
+        )?;
+    }
     Ok(ResumeBotOutcome::Resumed {
         bot_id: bot.bot_id,
         bot_epoch: bot.bot_epoch,
+        rearmed_question_ids,
     })
+}
+
+/// Inserts the durable owner-answer wake of a resolved `bot_question` into the shared
+/// `cloud_agent_inbox` queue (`node_id = "@owner"`). A paused Bot holds it as `skipped` until
+/// Resume re-arms it.
+pub fn insert_owner_answer_wake_tx(
+    tx: &mut dyn MetaTx,
+    item: &AttentionItemRow,
+    bot: &BotV2Row,
+    now_ms: i64,
+) -> Result<CloudAgentInboxRow> {
+    let row = CloudAgentInboxRow {
+        node_id: OWNER_ANSWER_NODE.to_owned(),
+        session_id: item.item_id.clone(),
+        controller_gen: 0,
+        event_seq: 1,
+        conversation_id: item.conv_id.clone(),
+        bot_id: Some(bot.bot_id.clone()),
+        bot_epoch: Some(bot.bot_epoch),
+        human_hinted: false,
+        handed_off: false,
+        summary: None,
+        payload_json: "{}".to_owned(),
+        catalog_status: "skipped".to_owned(),
+        wake_status: if bot.paused { "skipped" } else { "pending" }.to_owned(),
+        occurrence_id: Some(format!("attention_answer:{}", item.item_id)),
+        usage_recorded: false,
+        created_at: now_ms,
+        updated_at: now_ms,
+        last_attempt_at: None,
+        event_type: None,
+        agent_id: None,
+    };
+    row.insert(tx)?;
+    Ok(row)
 }
 
 // ============================================================================
@@ -3361,6 +3420,7 @@ fn find_open_incident_attention(
                 "SELECT {} FROM {} \
                  WHERE bot_id = ?1 AND state = 'open' AND kind = ?2 \
                    AND node_id IS ?3 AND conv_id IS ?4 \
+                   AND item_id NOT LIKE 'answer_failed:%' \
                  ORDER BY attention_seq DESC, item_id DESC LIMIT 1",
                 AttentionItemRow::COLS,
                 AttentionItemRow::TABLE,

@@ -872,6 +872,7 @@ fn bot_pause_fence_tla_invariants() {
         ResumeBotOutcome::Resumed {
             bot_id: "bot_1".into(),
             bot_epoch: 2,
+            rearmed_question_ids: vec![],
         }
     );
     let bot_after = meta.read(|r| catalog::get_bot_by_id(r, "bot_1")).unwrap().unwrap();
@@ -942,6 +943,7 @@ fn bot_activation_serialized_against_pause_resume_and_delete() {
         ResumeBotOutcome::Resumed {
             bot_id: "bot_race".into(),
             bot_epoch: 2,
+            rearmed_question_ids: vec![],
         }
     );
     let late_act = meta
@@ -2630,6 +2632,7 @@ fn wait_freezes_issuing_trigger_targets_and_epoch_across_pause_resume() {
             ResumeBotOutcome::Resumed {
                 bot_id: "bot_wait_ctx".into(),
                 bot_epoch: 2,
+                rearmed_question_ids: vec![],
             }
         );
 
@@ -3050,4 +3053,215 @@ async fn persistent_bot_logical_key_create_reuses_the_live_conversation() {
         create(&keyed("cc_home_5"), 50_001),
         CreateCloudConversationOutcome::Created(_)
     ));
+}
+
+// ============================================================================
+// Bot Board commit 1: owner-answer wakes in the shared queue
+// ============================================================================
+
+fn owner_question_row(item_id: &str, bot_id: &str, resolution: &str) -> AttentionItemRow {
+    AttentionItemRow {
+        item_id: item_id.to_owned(),
+        kind: "bot_question".to_owned(),
+        conv_id: Some("cc_owner_wake".to_owned()),
+        bot_id: Some(bot_id.to_owned()),
+        state: "resolved".to_owned(),
+        tool_name: None,
+        frozen_policy_target_json: None,
+        target_summary: None,
+        expires_at: None,
+        proj_rev: 2,
+        created_at: 1_000,
+        updated_at: 2_000,
+        source: "conv".to_owned(),
+        title: Some("Which branch?".to_owned()),
+        body: None,
+        metadata_json: Some(
+            r#"{"questions":[{"question":"Which branch?","options":[{"label":"main"},{"label":"feature"}]}]}"#
+                .to_owned(),
+        ),
+        resolution: Some(resolution.to_owned()),
+        resolved_at: Some(2_000),
+        node_id: None,
+        doc_id: None,
+        priority: "normal".to_owned(),
+        attention_seq: 0,
+    }
+}
+
+#[test]
+fn resume_rearms_held_owner_answers_only() {
+    let meta = RusqliteMeta::in_memory_initialized().unwrap();
+    let question_ids = ["ask_held", "ask_inflight", "ask_pending"];
+    meta.tx(|tx| {
+        let mut bot = make_bot("bot_owner_wake", "owner-wake", 1_000);
+        bot.paused = true;
+        bot.bot_epoch = 3;
+        catalog::insert_bot(tx, &bot)?;
+        catalog::insert_bot(tx, &make_bot("bot_other", "other-bot", 1_000))?;
+        let other_bot = catalog::get_bot_by_id(tx, "bot_other")?.unwrap();
+
+        let resolution = r#"{"answers":["main"],"from":"chat"}"#;
+        for id in question_ids {
+            let item = owner_question_row(id, "bot_owner_wake", resolution);
+            catalog::upsert_attention_item_monotone_tx(tx, &item)?;
+            let wake = catalog::insert_owner_answer_wake_tx(tx, &item, &bot, 2_000)?;
+            assert_eq!(wake.wake_status, "skipped");
+            assert_eq!(wake.node_id, "@owner");
+            assert_eq!(wake.session_id, id);
+            assert_eq!(wake.occurrence_id.as_deref(), Some(format!("attention_answer:{id}").as_str()));
+            assert_eq!(wake.catalog_status, "skipped");
+            assert_eq!(wake.bot_epoch, Some(3));
+        }
+        // One of each held state and the two terminal states that stay as they are.
+        tx.execute(
+            "UPDATE cloud_agent_inbox SET wake_status = 'pending', created_at = 1_500, updated_at = 1_500, last_attempt_at = 1_600 \
+             WHERE node_id = '@owner' AND session_id = 'ask_pending'",
+            &[],
+        )?;
+        tx.execute(
+            "UPDATE cloud_agent_inbox SET wake_status = 'wake_in_flight', created_at = 1_400, updated_at = 1_400, last_attempt_at = 1_700 \
+             WHERE node_id = '@owner' AND session_id = 'ask_inflight'",
+            &[],
+        )?;
+        for (id, status) in [("ask_delivered", "delivered"), ("ask_failed", "dead_letter")] {
+            let item = owner_question_row(id, "bot_owner_wake", resolution);
+            catalog::upsert_attention_item_monotone_tx(tx, &item)?;
+            catalog::insert_owner_answer_wake_tx(tx, &item, &bot, 2_000)?;
+            tx.execute(
+                "UPDATE cloud_agent_inbox SET wake_status = ?2, created_at = 1_200, updated_at = 1_200 \
+                 WHERE node_id = '@owner' AND session_id = ?1",
+                sql_params!(id, status),
+            )?;
+        }
+        // A node wake of the same Bot and an owner wake of another Bot must stay untouched.
+        let item = owner_question_row("ask_other_bot", "bot_other", resolution);
+        catalog::upsert_attention_item_monotone_tx(tx, &item)?;
+        catalog::insert_owner_answer_wake_tx(tx, &item, &other_bot, 2_000)?;
+        catalog::insert_owner_answer_wake_tx(
+            tx,
+            &owner_question_row("ask_node", "bot_owner_wake", resolution),
+            &bot,
+            2_000,
+        )?;
+        tx.execute(
+            "UPDATE cloud_agent_inbox \
+             SET node_id = 'node_1', session_id = 'sess_node', controller_gen = 1, \
+                 wake_status = 'pending', created_at = 1_300, updated_at = 1_300, \
+                 last_attempt_at = 1_350, occurrence_id = 'agent_ev:node_1:sess_node:1:1' \
+             WHERE node_id = '@owner' AND session_id = 'ask_node'",
+            &[],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+
+    let resumed = meta
+        .tx(|tx| catalog::resume_bot_tx(tx, "bot_owner_wake", 5_000))
+        .unwrap();
+    match resumed {
+        ResumeBotOutcome::Resumed {
+            bot_id,
+            bot_epoch,
+            rearmed_question_ids,
+        } => {
+            assert_eq!(bot_id, "bot_owner_wake");
+            assert_eq!(bot_epoch, 3);
+            assert_eq!(rearmed_question_ids, vec!["ask_held", "ask_inflight", "ask_pending"]);
+        }
+        other => panic!("expected Resumed, got {other:?}"),
+    }
+
+    meta.read(|r| {
+        for id in question_ids {
+            let wake = catalog::get_cloud_agent_inbox_row(r, "@owner", id, 0, 1)?.unwrap();
+            assert_eq!(wake.wake_status, "pending", "{id}");
+            assert_eq!(wake.bot_epoch, Some(3), "{id}");
+            assert_eq!(wake.created_at, 5_000, "{id}");
+            assert_eq!(wake.updated_at, 5_000, "{id}");
+            assert_eq!(wake.last_attempt_at, None, "{id}");
+        }
+        let delivered = catalog::get_cloud_agent_inbox_row(r, "@owner", "ask_delivered", 0, 1)?.unwrap();
+        assert_eq!(delivered.wake_status, "delivered");
+        assert_eq!(delivered.created_at, 1_200);
+        let failed = catalog::get_cloud_agent_inbox_row(r, "@owner", "ask_failed", 0, 1)?.unwrap();
+        assert_eq!(failed.wake_status, "dead_letter");
+        assert_eq!(failed.created_at, 1_200);
+        let other = catalog::get_cloud_agent_inbox_row(r, "@owner", "ask_other_bot", 0, 1)?.unwrap();
+        assert_eq!(other.wake_status, "pending");
+        assert_eq!(other.created_at, 2_000);
+        let node = catalog::get_cloud_agent_inbox_row(r, "node_1", "sess_node", 1, 1)?.unwrap();
+        assert_eq!(node.wake_status, "pending");
+        assert_eq!(node.created_at, 1_300);
+        assert_eq!(node.last_attempt_at, Some(1_350));
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
+fn another_failure_of_the_bot_keeps_the_answer_notice() {
+    let meta = RusqliteMeta::in_memory_initialized().unwrap();
+    meta.tx(|tx| {
+        catalog::insert_bot(tx, &make_bot("bot_notice", "notice-bot", 1_000))?;
+        let notice = AttentionItemRow {
+            item_id: "answer_failed:ask_notice".to_owned(),
+            kind: "bot_failure".to_owned(),
+            conv_id: None,
+            bot_id: Some("bot_notice".to_owned()),
+            state: "open".to_owned(),
+            tool_name: None,
+            frozen_policy_target_json: None,
+            target_summary: None,
+            expires_at: None,
+            proj_rev: 1,
+            created_at: 3_000,
+            updated_at: 3_000,
+            source: "pika".to_owned(),
+            title: Some("Answer not delivered".to_owned()),
+            body: Some("Answer to \"Which branch?\":\nmain\n\nThe chat refused it.".to_owned()),
+            metadata_json: Some(
+                r#"{"sourceKind":"answer","conversationId":"cc_owner_wake","questionId":"ask_notice"}"#
+                    .to_owned(),
+            ),
+            resolution: None,
+            resolved_at: None,
+            node_id: None,
+            doc_id: None,
+            priority: "high".to_owned(),
+            attention_seq: 0,
+        };
+        let inserted = catalog::upsert_attention_item_monotone_tx(tx, &notice)?;
+        assert_eq!(inserted.item.item_id, "answer_failed:ask_notice");
+
+        // A different failure of the same Bot must open its own incident row, not overwrite the notice.
+        let incident = catalog::open_or_coalesce_incident_attention_tx(
+            tx,
+            &catalog::IncidentAttentionParams {
+                kind: "bot_failure",
+                source: "pika",
+                bot_id: Some("bot_notice"),
+                node_id: None,
+                conv_id: None,
+                doc_id: None,
+                title: Some("Bot failed"),
+                body: Some("The chat refused a message."),
+                target_summary: None,
+                metadata_json: None,
+                priority: "normal",
+            },
+            3_100,
+        )?;
+        assert_ne!(incident.item.item_id, "answer_failed:ask_notice");
+        assert_eq!(incident.item.kind, "bot_failure");
+        assert_eq!(incident.item.bot_id.as_deref(), Some("bot_notice"));
+
+        let kept = catalog::get_attention_item(tx, "answer_failed:ask_notice")?.unwrap();
+        assert_eq!(kept.state, "open");
+        assert_eq!(kept.body.as_deref(), Some("Answer to \"Which branch?\":\nmain\n\nThe chat refused it."));
+        assert_eq!(kept.title.as_deref(), Some("Answer not delivered"));
+        assert_eq!(kept.proj_rev, 1);
+        Ok(())
+    })
+    .unwrap();
 }

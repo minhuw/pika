@@ -76,6 +76,9 @@ pub fn prepare_cloud_agent_wake_admit_body(
     row: &pika_core::catalog::CloudAgentInboxRow,
 ) -> anyhow::Result<CloudAgentWakePrep> {
     use pika_core::catalog;
+    if row.node_id == catalog::OWNER_ANSWER_NODE {
+        return prepare_owner_answer_admit_body(r, row);
+    }
     let Some(conv_id) = row
         .conversation_id
         .as_deref()
@@ -149,6 +152,201 @@ pub fn prepare_cloud_agent_wake_admit_body(
         conv_id: conv.id.clone(),
         body,
     })
+}
+
+/// Prepares the `ConversationDO POST /__internal/admit` body for a waking owner-answer row
+/// (`node_id = "@owner"`): `producer: "pika_attention"`, `kind: "user_chat"`, the answer words as
+/// content, and the chat's trust, project, bot epoch, tool policy and pinned memory.
+pub fn prepare_owner_answer_admit_body(
+    r: &dyn pika_core::traits::MetaRead,
+    row: &pika_core::catalog::CloudAgentInboxRow,
+) -> anyhow::Result<CloudAgentWakePrep> {
+    use pika_core::catalog;
+    let Some(question) = catalog::get_attention_item(r, &row.session_id)? else {
+        return Ok(CloudAgentWakePrep::DeadLetter);
+    };
+    if question.state != "resolved"
+        || pika_backend::questions::answered_of(&question).is_none()
+    {
+        return Ok(CloudAgentWakePrep::DeadLetter);
+    }
+    let Some(bot_id) = row.bot_id.as_deref().or(question.bot_id.as_deref()) else {
+        return Ok(CloudAgentWakePrep::DeadLetter);
+    };
+    let Some(bot) = catalog::get_bot_by_id(r, bot_id)? else {
+        return Ok(CloudAgentWakePrep::DeadLetter);
+    };
+    if !bot.enabled {
+        return Ok(CloudAgentWakePrep::DeadLetter);
+    }
+    let Some(conv_id) = row
+        .conversation_id
+        .as_deref()
+        .or(question.conv_id.as_deref())
+    else {
+        return Ok(CloudAgentWakePrep::DeadLetter);
+    };
+    let Some(conv) = catalog::get_cloud_conversation(r, conv_id)? else {
+        return Ok(CloudAgentWakePrep::DeadLetter);
+    };
+    if conv.lifecycle_state != catalog::CloudLifecycleState::Active {
+        return Ok(CloudAgentWakePrep::DeadLetter);
+    }
+    if bot.paused || row.bot_epoch.unwrap_or(0) < bot.bot_epoch {
+        return Ok(CloudAgentWakePrep::SkipStaleOrPaused);
+    }
+    let trigger_kind = match conv.trust_class {
+        catalog::CloudTrustClass::OwnerTrusted => pika_core::policy::TriggerKind::OwnerChat,
+        catalog::CloudTrustClass::UntrustedExternal => {
+            pika_core::policy::TriggerKind::ExternalWebhook
+        }
+    };
+    let turn_policy = pika_backend::split_rpc::resolve_bot_turn_policy_for_trigger(
+        r,
+        &conv,
+        trigger_kind,
+        None,
+        None,
+    )?;
+    let pinned = pika_backend::split_rpc::resolve_bot_pinned_memory_for_trigger(
+        r,
+        &conv,
+        trigger_kind,
+        None,
+        None,
+    )?;
+    let occurrence_id = row
+        .occurrence_id
+        .clone()
+        .unwrap_or_else(|| format!("attention_answer:{}", row.session_id));
+    let admission_id = format!(
+        "adm_att_{}",
+        &pika_core::util::sha256_hex(occurrence_id.as_bytes())[..16]
+    );
+    let mut body = serde_json::json!({
+        "producer": "pika_attention",
+        "occurrenceId": occurrence_id,
+        "recipient": conv.id,
+        "admissionId": admission_id,
+        "kind": "user_chat",
+        "triggerKind": trigger_kind.as_str(),
+        "trustClass": conv.trust_class.as_str(),
+        "content": pika_backend::questions::answer_message(&question),
+        "whenBusy": "followUp",
+    });
+    if let Some(ref pid) = conv.project_id {
+        body["projectId"] = serde_json::Value::String(pid.clone());
+    }
+    if let Some(epoch) = row.bot_epoch.filter(|&e| e >= 1) {
+        body["botEpoch"] = serde_json::Value::from(epoch);
+    }
+    if let Some((tool_effects, allowed_memory_scopes)) = turn_policy {
+        body["toolEffects"] = serde_json::json!(tool_effects);
+        body["allowedMemoryScopes"] = serde_json::json!(allowed_memory_scopes);
+    }
+    crate::cloud_edge::attach_pinned_memory(&mut body, pinned);
+    Ok(CloudAgentWakePrep::Ready {
+        conv_id: conv.id.clone(),
+        body,
+    })
+}
+
+fn owner_answer_delivery(wake_status: &str) -> &'static str {
+    match wake_status {
+        "delivered" => "delivered",
+        "skipped" => "held",
+        "dead_letter" => "failed",
+        _ => "pending",
+    }
+}
+
+/// Settles an owner-answer wake after a `ConversationDO POST /__internal/admit` attempt:
+/// `Delivered` -> `"delivered"`; `TransientRetry` before one hour after the answer -> `"pending"`;
+/// otherwise `"dead_letter"` and one `bot_failure` notice in the same transaction.
+pub fn settle_owner_answer_after_admit_tx<M: pika_core::traits::Meta>(
+    meta: &M,
+    ws_transport: Option<&dyn pika_backend::ws_hub::WsTransport>,
+    row: &pika_core::catalog::CloudAgentInboxRow,
+    outcome: crate::cloud_edge::InternalAdmitSendOutcome,
+    now_ms: i64,
+) -> anyhow::Result<bool> {
+    use pika_core::catalog;
+    let next_status = match outcome {
+        crate::cloud_edge::InternalAdmitSendOutcome::Delivered => "delivered",
+        crate::cloud_edge::InternalAdmitSendOutcome::PermanentReject => "dead_letter",
+        crate::cloud_edge::InternalAdmitSendOutcome::TransientRetry => {
+            if now_ms < row.created_at.saturating_add(catalog::OWNER_ANSWER_GIVE_UP_MS) {
+                "pending"
+            } else {
+                "dead_letter"
+            }
+        }
+    };
+    let (settled, question, notice) = meta.tx(|tx| {
+        let settled = catalog::settle_cloud_agent_wake_tx(
+            tx,
+            &row.node_id,
+            &row.session_id,
+            row.controller_gen,
+            row.event_seq,
+            next_status,
+            now_ms,
+        )?;
+        if !settled {
+            return Ok((false, None, None));
+        }
+        let Some(question) = catalog::get_attention_item(tx, &row.session_id)? else {
+            return Ok((true, None, None));
+        };
+        if next_status != "dead_letter" {
+            return Ok((true, Some(question), None));
+        }
+        let Some(conv_id) = question.conv_id.as_deref().or(row.conversation_id.as_deref()) else {
+            return Ok((true, Some(question), None));
+        };
+        let Some(conv) = catalog::get_cloud_conversation(tx, conv_id)? else {
+            return Ok((true, Some(question), None));
+        };
+        if conv.lifecycle_state == catalog::CloudLifecycleState::Deleting {
+            return Ok((true, Some(question), None));
+        }
+        let Some(bot_id) = question.bot_id.as_deref().or(row.bot_id.as_deref()) else {
+            return Ok((true, Some(question), None));
+        };
+        let Some(bot) = catalog::get_bot_by_id(tx, bot_id)? else {
+            return Ok((true, Some(question), None));
+        };
+        let reason = if matches!(
+            conv.lifecycle_state,
+            catalog::CloudLifecycleState::Sealed | catalog::CloudLifecycleState::Released
+        ) {
+            "The chat is closed."
+        } else if !bot.enabled {
+            "The Bot is disabled."
+        } else if matches!(
+            outcome,
+            crate::cloud_edge::InternalAdmitSendOutcome::PermanentReject
+        ) {
+            "The chat refused it."
+        } else {
+            "The chat did not take it within an hour."
+        };
+        let notice =
+            pika_backend::questions::project_answer_failure_tx(tx, &question, reason, now_ms)?;
+        Ok((true, Some(question), Some(notice)))
+    })?;
+    if let Some(tr) = ws_transport {
+        if settled
+            && owner_answer_delivery(&row.wake_status) != owner_answer_delivery(next_status)
+            && let Some(question) = question.as_ref()
+        {
+            pika_backend::ws_hub::broadcast_attention_item(tr, question);
+        }
+        if let Some(notice) = notice.as_ref() {
+            pika_backend::ws_hub::broadcast_attention_item(tr, notice);
+        }
+    }
+    Ok(settled)
 }
 
 /// Settles a `cloud_agent_inbox` wake after a `ConversationDO POST /__internal/admit` attempt:
@@ -1825,7 +2023,8 @@ mod wasm_do {
         request_search_busy_flush, resolve_room_logical_project_id,
         resolve_webhook_display_name, resolve_webhook_outbox_project_id,
         retry_lagging_bot_epoch_syncs,
-        settle_cloud_agent_wake_after_admit_tx, settle_room_delivery_after_admit_tx_with_ws,
+        settle_cloud_agent_wake_after_admit_tx, settle_owner_answer_after_admit_tx,
+        settle_room_delivery_after_admit_tx_with_ws,
         settle_schedule_after_admit_tx_with_ws, settle_wait_after_admit_tx,
         settle_webhook_outbox_after_admit_tx_with_ws, validate_js_date_ms,
     };
@@ -3769,11 +3968,16 @@ mod wasm_do {
             if resp.status == 200
                 && http_req.method == "POST"
                 && http_req.rel_path.starts_with("/api/v1/bots/")
-                && (http_req.rel_path.ends_with("/stop") || http_req.rel_path.ends_with("/pause"))
+                && (http_req.rel_path.ends_with("/stop")
+                    || http_req.rel_path.ends_with("/pause")
+                    || http_req.rel_path.ends_with("/resume"))
             {
-                let _ = self
-                    .schedule_alarm_at(clock.now_ms().saturating_add(CONTROL_PLANE_ALARM_RETRY_MS))
-                    .await;
+                let alarm_at = if http_req.rel_path.ends_with("/resume") {
+                    clock.now_ms()
+                } else {
+                    clock.now_ms().saturating_add(CONTROL_PLANE_ALARM_RETRY_MS)
+                };
+                let _ = self.schedule_alarm_at(alarm_at).await;
             }
 
             self.finish_do_event(start_ms, "control", Some(counters.as_ref()));
@@ -4360,19 +4564,38 @@ mod wasm_do {
                                     clock.now_ms(),
                                 )
                             });
+                            if wake_row.node_id == catalog::OWNER_ANSWER_NODE
+                                && let Ok(Some(question)) = counted_meta
+                                    .read(|r| catalog::get_attention_item(r, &wake_row.session_id))
+                            {
+                                pika_backend::ws_hub::broadcast_attention_item(
+                                    &ws_transport,
+                                    &question,
+                                );
+                            }
                         }
                         CloudAgentWakePrep::DeadLetter => {
-                            let _ = counted_meta.tx(|tx| {
-                                catalog::settle_cloud_agent_wake_tx(
-                                    tx,
-                                    &wake_row.node_id,
-                                    &wake_row.session_id,
-                                    wake_row.controller_gen,
-                                    wake_row.event_seq,
-                                    "dead_letter",
+                            if wake_row.node_id == catalog::OWNER_ANSWER_NODE {
+                                let _ = settle_owner_answer_after_admit_tx(
+                                    &counted_meta,
+                                    Some(&ws_transport),
+                                    &wake_row,
+                                    crate::cloud_edge::InternalAdmitSendOutcome::PermanentReject,
                                     clock.now_ms(),
-                                )
-                            });
+                                );
+                            } else {
+                                let _ = counted_meta.tx(|tx| {
+                                    catalog::settle_cloud_agent_wake_tx(
+                                        tx,
+                                        &wake_row.node_id,
+                                        &wake_row.session_id,
+                                        wake_row.controller_gen,
+                                        wake_row.event_seq,
+                                        "dead_letter",
+                                        clock.now_ms(),
+                                    )
+                                });
+                            }
                         }
                         CloudAgentWakePrep::Ready { conv_id, body } => {
                             let _ = counted_meta.tx(|tx| {
@@ -4394,12 +4617,22 @@ mod wasm_do {
                                 "alarm_agent_event",
                             )
                             .await;
-                            let _ = settle_cloud_agent_wake_after_admit_tx(
-                                &counted_meta,
-                                &wake_row,
-                                outcome,
-                                clock.now_ms(),
-                            );
+                            if wake_row.node_id == catalog::OWNER_ANSWER_NODE {
+                                let _ = settle_owner_answer_after_admit_tx(
+                                    &counted_meta,
+                                    Some(&ws_transport),
+                                    &wake_row,
+                                    outcome,
+                                    clock.now_ms(),
+                                );
+                            } else {
+                                let _ = settle_cloud_agent_wake_after_admit_tx(
+                                    &counted_meta,
+                                    &wake_row,
+                                    outcome,
+                                    clock.now_ms(),
+                                );
+                            }
                         }
                     }
                 }
