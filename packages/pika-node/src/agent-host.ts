@@ -3029,13 +3029,29 @@ async function runWorkerMain(): Promise<void> {
 				faux.appendResponses([respond]);
 				const messages = context?.messages ?? [];
 				const tools = declaredToolNames(messages);
+				const selectTurnUserText = (endExclusive: number): string => {
+					let fallback = "";
+					for (let i = endExclusive - 1; i >= 0; i--) {
+						const m = messages[i] as { role?: string; content?: unknown } | undefined;
+						if (m?.role === "system") continue;
+						if (m?.role !== "user") break;
+						const candidate = extractText(m.content).trim();
+						if (!fallback) fallback = candidate;
+						if (candidate.startsWith("__FAUX_")) return candidate;
+					}
+					return fallback;
+				};
 				const last = messages.at(-1) as { role?: string; content?: unknown; toolName?: string; isError?: boolean } | undefined;
 				if (last?.role === "toolResult") {
 					const text = extractText(last.content);
-					const lastUser = [...messages]
-						.reverse()
-						.find((m) => (m as { role?: string })?.role === "user") as { content?: unknown } | undefined;
-					const userText = extractText(lastUser?.content).trim();
+					let lastUserIdx = -1;
+					for (let i = messages.length - 2; i >= 0; i--) {
+						if ((messages[i] as { role?: string } | undefined)?.role === "user") {
+							lastUserIdx = i;
+							break;
+						}
+					}
+					const userText = lastUserIdx >= 0 ? selectTurnUserText(lastUserIdx + 1) : "";
 					const tailSleep = /\s+__FAUX_THEN_SLEEP__\s+(\d+)\s*$/.exec(userText);
 					if (tailSleep) {
 						const ms = Math.min(60_000, Math.max(10, Number(tailSleep[1] ?? 10_000)));
@@ -3051,7 +3067,7 @@ async function runWorkerMain(): Promise<void> {
 						}),
 					);
 				}
-				const text = last?.role === "user" ? extractText(last.content).trim() : "";
+				const text = selectTurnUserText(messages.length);
 				if (text.startsWith("__FAUX_ECHO_SYSTEM__")) {
 					const sysParts: string[] = [];
 					if (typeof context?.systemPrompt === "string" && context.systemPrompt) sysParts.push(context.systemPrompt);

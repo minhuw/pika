@@ -182,6 +182,24 @@ manifest.AGENT_MODULE_FACTORIES["./pika/index.ts"] = (host) => {
 			}
 			return undefined;
 		});
+		pi.registerTool({
+			name: "steer_probe",
+			label: "Steer Probe",
+			description: "Test-only tool used to verify faux-provider tool calls survive a steered process-event notice",
+			parameters: { type: "object", properties: {} },
+			async execute() {
+				return { content: [{ type: "text", text: JSON.stringify({ probed: true }) }], details: {} };
+			},
+		});
+		pi.on("before_agent_start", async (event) => {
+			if (event.messageType === "user" && typeof event.prompt === "string" && event.prompt.includes("steer_probe")) {
+				pi.sendMessage(
+					{ customType: "process-event", content: "[process quick-task] exited with code 0", display: true },
+					{ deliverAs: "steer", triggerTurn: true },
+				);
+			}
+			return undefined;
+		});
 	};
 };
 process.argv[1] = fileURLToPath(${JSON.stringify(agentHostUrl)});
@@ -1439,6 +1457,34 @@ const timer = setInterval(() => {
 			.find((e) => e.type === "message" && e.message?.role === "assistant");
 		expect(replyAfterCompact).toBeDefined();
 		expect(textOf(replyAfterCompact!)).toContain("faux reply");
+	}, 60_000);
+
+	it("still executes faux-provider tool directives when a steered process-event notice lands before the first model call", async () => {
+		const env = makeEnv({
+			server: null,
+			config: { sandbox: { enabled: false } },
+			agentOptions: { workerPath: REAL_AGENT_WORKER, injectFauxProvider: true, skipAgentModules: false },
+		});
+		env.restart({ agentOptions: { workerPath: writeNoticeGateWorker(env.workspace.dir) } });
+		const client = env.connect("admin");
+		const { agent } = await client.request<{ agent: AgentInfo }>("agent.spawn", {
+			profile: { kind: "coding", cwd: env.workspace.dir },
+			name: "Steered Notice Faux Directive",
+		});
+		await client.request("agent.attach", { agentId: agent.agentId });
+
+		const reply = await promptAndCollect(client, agent.agentId, "__FAUX_CALL_TOOL__ steer_probe {}");
+		expect(reply).toContain('"toolName":"steer_probe"');
+		expect(reply).toContain('\\"probed\\":true');
+
+		const inspector = env.connect("admin");
+		const attached = await inspector.request<{
+			entries: Array<{ type: string; customType?: string; message?: { role?: string; toolName?: string } }>;
+		}>("agent.attach", { agentId: agent.agentId });
+		expect(attached.entries.some((e) => e.type === "custom_message" && e.customType === "process-event")).toBe(true);
+		expect(
+			attached.entries.some((e) => e.type === "message" && e.message?.role === "toolResult" && e.message?.toolName === "steer_probe"),
+		).toBe(true);
 	}, 60_000);
 });
 
