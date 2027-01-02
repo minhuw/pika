@@ -3,13 +3,14 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-libra
 import { useState } from "react";
 import type { ReactNode } from "react";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-import { ApiError, type BotConversationSummary, type CloudBotRecord } from "../src/lib/api";
+import { ApiContext, ApiError, type BotConversationSummary, type CloudBotRecord, PikaApi } from "../src/lib/api";
 import type { CloudApiClient, CloudConversationDetail, CloudMessageEntry } from "../src/lib/cloud";
-import type { AgentImage, AgentInfo } from "../src/nodes/contract";
+import type { AgentImage, AgentInfo, AttentionItem, AttentionResolveRequest, AttentionUpdated } from "../src/nodes/contract";
 import { type DraftPlace, MessageDrafts, MessageDraftsContext } from "../src/nodes/message-drafts";
+import { type AttentionApiLike, useAttention } from "../src/nodes/useAttention";
 import { BotChatTab, type BotChatTabProps } from "../src/nodes/workspace/bots/BotChatTab";
 import { buildTranscript, type TranscriptItem, type WorkedItem } from "../src/nodes/workspace/bots/BotTranscript";
-import { type ControlledAgent, homeIdempotencyKey, homeLogicalKey } from "../src/nodes/workspace/bots/botActivity";
+import { type BotAttentionFeed, type ControlledAgent, homeIdempotencyKey, homeLogicalKey } from "../src/nodes/workspace/bots/botActivity";
 import type { SurfaceContextChip } from "../src/nodes/workspace/surfaceContext";
 import { nodeCrypto } from "./support/fakeNode";
 
@@ -1084,5 +1085,592 @@ describe("storage notice and continuing a persistent Bot chat", () => {
 		} finally {
 			stop();
 		}
+	});
+});
+
+function makeChatQuestion(over: Partial<AttentionItem> = {}): AttentionItem {
+	return {
+		id: "ask_chat_1",
+		itemId: "ask_chat_1",
+		kind: "bot_question",
+		source: "conv",
+		state: "open",
+		priority: "normal",
+		attentionSeq: 12,
+		projRev: 1,
+		botId: BOT_ID,
+		convId: "cc_1",
+		title: "Pin wrangler 4.60?",
+		createdAt: NOW,
+		updatedAt: NOW,
+		questions: [
+			{
+				question: "Pin wrangler 4.60?",
+				options: [
+					{ label: "Pin 4.60", detail: "Restores green tests right away." },
+					{ label: "Stay on 4.61", detail: "Widen the replay test margin." },
+				],
+			},
+		],
+		...over,
+	};
+}
+
+function makeFeed(items: readonly AttentionItem[], over: Partial<BotAttentionFeed> = {}): BotAttentionFeed {
+	return { items, loading: false, error: null, unsupported: false, refresh: vi.fn(), ...over };
+}
+
+describe("questions in the chat", () => {
+	it("shows a question after the Worked row", async () => {
+		const entries: CloudMessageEntry[] = [
+			user(1, "Check main", NOW),
+			assistant(2, [call("c1", "bot_ask")], NOW + 1_000),
+			{
+				id: 3,
+				type: "message",
+				timestamp: NOW + 2_000,
+				message: {
+					role: "toolResult",
+					toolCallId: "c1",
+					toolName: "bot_ask",
+					content: [{ type: "text", text: JSON.stringify({ ok: true, itemId: "ask_chat_1", state: "open" }) }],
+					isError: false,
+				},
+			},
+		];
+		const built = buildTranscript(entries);
+		expect(built.map((item) => item.kind)).toEqual(["user", "worked", "question"]);
+		expect((built[1] as WorkedItem).steps).toHaveLength(1);
+		expect(built[2]).toMatchObject({ kind: "question", itemId: "ask_chat_1" });
+
+		const onResolveAttention = vi.fn(async () => ({ ok: true }));
+		const client = makeClient([makeDetail()], entries);
+		render(
+			tab(client, {
+				selectedConversationId: "cc_1",
+				attention: makeFeed([makeChatQuestion()]),
+				onResolveAttention,
+			}),
+		);
+		await opened();
+
+		const worked = q("[data-bot-worked]")!;
+		const card = q("[data-bot-chat-question='ask_chat_1']")!;
+		expect(worked).not.toBeNull();
+		expect(card).not.toBeNull();
+		expect(worked.compareDocumentPosition(card) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+
+		fireEvent.click(screen.getByText("Pin 4.60"));
+		fireEvent.click(screen.getByRole("button", { name: "Send answer" }));
+		await waitFor(() =>
+			expect(onResolveAttention).toHaveBeenCalledWith("ask_chat_1", {
+				action: "answer",
+				answers: ["Pin 4.60"],
+				from: "chat",
+			}),
+		);
+	});
+
+	it("reads a closed question after a reload", async () => {
+		const closedQuestion = makeChatQuestion({
+			itemId: "ask_closed_1",
+			id: "ask_closed_1",
+			state: "resolved",
+			answers: ["Pin 4.60"],
+			answeredFrom: "bot_home",
+			delivery: "delivered",
+		});
+		const entries: CloudMessageEntry[] = [
+			assistant(1, [call("c1", "bot_ask"), call("c2", "bot_ask")], NOW),
+			{
+				id: 2,
+				type: "message",
+				timestamp: NOW + 1_000,
+				message: {
+					role: "toolResult",
+					toolCallId: "c1",
+					toolName: "bot_ask",
+					content: [{ type: "text", text: JSON.stringify({ ok: true, itemId: "ask_closed_1", state: "open" }) }],
+					isError: false,
+				},
+			},
+			{
+				id: 3,
+				type: "message",
+				timestamp: NOW + 2_000,
+				message: {
+					role: "toolResult",
+					toolCallId: "c2",
+					toolName: "bot_ask",
+					content: [{ type: "text", text: JSON.stringify({ ok: true, itemId: "ask_pruned_404", state: "open" }) }],
+					isError: false,
+				},
+			},
+		];
+		const getAttention = vi.fn(async (id: string) => {
+			if (id === "ask_closed_1") return { item: closedQuestion };
+			throw new ApiError(404, "not found", { error: "not_found" });
+		});
+		const api = new PikaApi("", async (input) => {
+			const id = decodeURIComponent(String(input).split("/api/v1/attention/")[1]!);
+			if (id === "ask_closed_1") return Response.json(await getAttention(id));
+			await getAttention(id).catch(() => {});
+			return Response.json({ error: "not_found" }, { status: 404 });
+		});
+
+		const client = makeClient([makeDetail()], entries);
+		render(
+			<ApiContext.Provider value={api}>
+				{tab(client, { selectedConversationId: "cc_1", attention: makeFeed([]) })}
+			</ApiContext.Provider>,
+		);
+		await waitFor(() => expect(q("[data-bot-chat-question='ask_closed_1']")?.textContent).toContain("Answered in Bot Home"));
+		expect(q("[data-bot-chat-question='ask_closed_1']")?.textContent).toContain("Pin 4.60");
+		expect(getAttention).toHaveBeenCalledWith("ask_closed_1");
+		expect(getAttention).toHaveBeenCalledWith("ask_pruned_404");
+		// On 404, only the step in the fold stays — no card is rendered.
+		await waitFor(() => expect(q("[data-bot-chat-question='ask_pruned_404']")).toBeNull());
+		expect(q("[data-bot-worked]")).not.toBeNull();
+	});
+
+	it("a typed message closes the open question of this chat only", async () => {
+		const thisChatQuestion = makeChatQuestion({ itemId: "ask_this", id: "ask_this", convId: "cc_1" });
+		const otherChatQuestion = makeChatQuestion({ itemId: "ask_other", id: "ask_other", convId: "cc_2" });
+		const thisChatApproval = makeChatQuestion({
+			itemId: "apr_this",
+			id: "apr_this",
+			kind: "host_approval",
+			convId: "cc_1",
+		});
+		const onResolveAttention = vi.fn(async (_id: string, _req: AttentionResolveRequest) => ({ ok: true }));
+		const client = makeClient([makeDetail()]);
+
+		render(
+			tab(client, {
+				selectedConversationId: "cc_1",
+				attention: makeFeed([thisChatQuestion, otherChatQuestion, thisChatApproval]),
+				onResolveAttention,
+			}),
+		);
+		await opened();
+
+		await send("Go ahead and pin 4.60");
+		await waitFor(() => expect(onResolveAttention).toHaveBeenCalledTimes(1));
+		expect(onResolveAttention).toHaveBeenCalledWith("ask_this", { action: "resolve" });
+
+		// If resolving the open question fails, the error is shown while the message stays sent.
+		cleanup();
+		const onResolveFail = vi.fn(async () => {
+			throw new Error("Could not close question");
+		});
+		const client2 = makeClient([makeDetail()]);
+		render(
+			tab(client2, {
+				selectedConversationId: "cc_1",
+				attention: makeFeed([thisChatQuestion]),
+				onResolveAttention: onResolveFail,
+			}),
+		);
+		await opened();
+		await send("Another message");
+		await waitFor(() => expect(document.body.textContent).toContain("Could not close question"));
+		expect(client2.sendMessage).toHaveBeenCalledTimes(1);
+		expect(textarea().value).toBe("");
+	});
+
+	it("Sending goes away without a reload", async () => {
+		const pendingItem = makeChatQuestion({
+			itemId: "ask_send_1",
+			id: "ask_send_1",
+			state: "resolved",
+			attentionSeq: 12,
+			answers: ["Pin 4.60"],
+			answeredFrom: "chat",
+			delivery: "pending",
+		});
+		const deliveredItem: AttentionItem = { ...pendingItem, delivery: "delivered" };
+		const entries: CloudMessageEntry[] = [
+			assistant(1, [call("c1", "bot_ask")], NOW),
+			{
+				id: 2,
+				type: "message",
+				timestamp: NOW + 1_000,
+				message: {
+					role: "toolResult",
+					toolCallId: "c1",
+					toolName: "bot_ask",
+					content: [{ type: "text", text: JSON.stringify({ ok: true, itemId: "ask_send_1", state: "open" }) }],
+					isError: false,
+				},
+			},
+		];
+		const listeners = new Set<(event: AttentionUpdated) => void>();
+		const onAttentionUpdated = (fn: (event: AttentionUpdated) => void) => {
+			listeners.add(fn);
+			return () => listeners.delete(fn);
+		};
+		const onGetAttention = vi.fn(async () => ({ item: deliveredItem }));
+		const client = makeClient([makeDetail()], entries);
+
+		render(
+			tab(client, {
+				selectedConversationId: "cc_1",
+				attention: makeFeed([pendingItem]),
+				onAttentionUpdated,
+				onGetAttention,
+			}),
+		);
+		await opened();
+		expect(q("[data-bot-chat-question='ask_send_1']")?.textContent).toContain("Sending");
+
+		// Server broadcasts attention_updated with the SAME attentionSeq (not higher) when delivery settles.
+		act(() => {
+			for (const listener of listeners) {
+				listener({
+					type: "attention_updated",
+					attentionSeq: 12,
+					updatedAt: NOW + 5_000,
+					itemId: "ask_send_1",
+					kind: "bot_question",
+					state: "resolved",
+				});
+			}
+		});
+
+		await waitFor(() => expect(onGetAttention).toHaveBeenCalledWith("ask_send_1"));
+		await waitFor(() => expect(q("[data-bot-chat-question='ask_send_1']")?.textContent).not.toContain("Sending"));
+		expect(q("[data-bot-chat-question='ask_send_1']")?.textContent).toContain("Answered in the chat");
+	});
+
+	it("a message that fails leaves it open", async () => {
+		const thisChatQuestion = makeChatQuestion({ itemId: "ask_fail_msg", id: "ask_fail_msg", convId: "cc_1" });
+		const onResolveAttention = vi.fn(async () => ({ ok: true }));
+		const client = makeClient([makeDetail()], [], {
+			sendMessage: vi.fn(async () => {
+				throw new ApiError(503, "Unavailable");
+			}),
+		});
+
+		render(
+			tab(client, {
+				selectedConversationId: "cc_1",
+				attention: makeFeed([thisChatQuestion]),
+				onResolveAttention,
+			}),
+		);
+		await opened();
+
+		await send("This will fail");
+		await waitFor(() => expect(document.body.textContent).toContain("Unavailable"));
+		expect(onResolveAttention).not.toHaveBeenCalled();
+	});
+
+	it("shows a question closed elsewhere as a lost card in the chat when unsent words exist, then turns into the closed card on Dismiss", async () => {
+		const device = createMemoryDevice();
+		const outbox = new Outbox(device);
+		const drafts = new MessageDrafts(outbox);
+		const stop = drafts.connect();
+		await drafts.ready();
+
+		drafts.answers.write("attention", "ask_chat_elsewhere", {
+			answers: { "0": { selected: [], otherActive: true, otherText: "Wait for tomorrow morning" } },
+			note: "",
+			noteOpen: false,
+		});
+
+		const closedItem = makeChatQuestion({
+			itemId: "ask_chat_elsewhere",
+			id: "ask_chat_elsewhere",
+			state: "resolved",
+			answers: ["Pin 4.60"],
+			answeredFrom: "phone",
+			delivery: "delivered",
+			resolvedAt: NOW,
+		});
+		const entries: CloudMessageEntry[] = [
+			assistant(1, [call("c1", "bot_ask")], NOW),
+			{
+				id: 2,
+				type: "message",
+				timestamp: NOW + 1_000,
+				message: {
+					role: "toolResult",
+					toolCallId: "c1",
+					toolName: "bot_ask",
+					content: [{ type: "text", text: JSON.stringify({ ok: true, itemId: "ask_chat_elsewhere", state: "open" }) }],
+					isError: false,
+				},
+			},
+		];
+		const onGetAttention = vi.fn(async () => ({ item: closedItem }));
+		const client = makeClient([makeDetail()], entries);
+
+		render(
+			<MessageDraftsContext.Provider value={drafts}>
+				{tab(client, {
+					selectedConversationId: "cc_1",
+					attention: makeFeed([]),
+					onGetAttention,
+				})}
+			</MessageDraftsContext.Provider>,
+		);
+
+		await waitFor(() => expect(q("[data-bot-chat-question='ask_chat_elsewhere']")?.textContent).toContain("Already answered"));
+		const card = q("[data-bot-chat-question='ask_chat_elsewhere']")!;
+		expect(card.textContent).toContain("Pin 4.60");
+		expect(card.textContent).toContain("Answered on the phone");
+		expect(card.textContent).toContain("Your answer was not sent");
+		expect(card.textContent).toContain("Wait for tomorrow morning");
+
+		const dismissBtn = card.querySelector<HTMLButtonElement>("[data-attention-action='dismiss']")!;
+		fireEvent.click(dismissBtn);
+		await waitFor(() => expect(card.textContent).not.toContain("Your answer was not sent"));
+		expect(card.textContent).toContain("Answered on the phone");
+		expect(card.textContent).toContain("Pin 4.60");
+		expect(drafts.answers.read("attention", "ask_chat_elsewhere")).toBeUndefined();
+
+		stop();
+		drafts.dispose();
+		outbox.dispose();
+	});
+
+	it("does not close a question that arrives while a typed message is sending", async () => {
+		let resolveSend!: (value: unknown) => void;
+		const sendPromise = new Promise((res) => {
+			resolveSend = res;
+		});
+		const onResolveAttention = vi.fn(async () => ({ ok: true }));
+		const client = makeClient([makeDetail()], [], {
+			sendMessage: vi.fn(() => sendPromise as never),
+		});
+
+		const { rerender } = render(
+			tab(client, {
+				selectedConversationId: "cc_1",
+				attention: makeFeed([]),
+				onResolveAttention,
+			}),
+		);
+		await opened();
+
+		fireEvent.change(textarea(), { target: { value: "Checking status" } });
+		fireEvent.click(q("[data-composer-send]")!);
+		await waitFor(() => expect(client.sendMessage).toHaveBeenCalledTimes(1));
+
+		// A new question arrives in this chat while sendMessage is still in flight.
+		const arrivedQuestion = makeChatQuestion({ itemId: "ask_arrived_mid_send", id: "ask_arrived_mid_send", convId: "cc_1" });
+		rerender(
+			tab(client, {
+				selectedConversationId: "cc_1",
+				attention: makeFeed([arrivedQuestion]),
+				onResolveAttention,
+			}),
+		);
+
+		await act(async () => {
+			resolveSend({ status: "running" });
+			await sendPromise;
+		});
+		await new Promise((r) => setTimeout(r, 20));
+		expect(onResolveAttention).not.toHaveBeenCalled();
+	});
+
+	it("keeps unsent question words as a lost card when a composer message closes the question through the real useAttention hook", async () => {
+		const device = createMemoryDevice();
+		const outbox = new Outbox(device);
+		const drafts = new MessageDrafts(outbox);
+		const stop = drafts.connect();
+		await drafts.ready();
+
+		const openQuestion = makeChatQuestion({
+			itemId: "ask_real_hook_msg",
+			id: "ask_real_hook_msg",
+			convId: "cc_1",
+		});
+		const resolvedByChat: AttentionItem = {
+			...openQuestion,
+			state: "resolved",
+			attentionSeq: 6,
+			resolvedAt: NOW + 2_000,
+		};
+		const entries: CloudMessageEntry[] = [
+			assistant(1, [call("c1", "bot_ask")], NOW),
+			{
+				id: 2,
+				type: "message",
+				timestamp: NOW + 1_000,
+				message: {
+					role: "toolResult",
+					toolCallId: "c1",
+					toolName: "bot_ask",
+					content: [{ type: "text", text: JSON.stringify({ ok: true, itemId: "ask_real_hook_msg", state: "open" }) }],
+					isError: false,
+				},
+			},
+		];
+		const api: AttentionApiLike = {
+			attention: vi.fn(async () => ({ attentionSeq: 5, items: [openQuestion] })),
+			resolveAttention: vi.fn(async () => ({ ok: true, attentionSeq: 6, item: resolvedByChat })),
+			ackAttention: vi.fn(async (seq) => ({ ok: true, ackedSeq: seq })),
+			getAttention: vi.fn(async () => ({ item: resolvedByChat })),
+		};
+		const client = makeClient([makeDetail()], entries);
+
+		const bot = makeBot();
+
+		function Harness() {
+			const att = useAttention({ api, enabled: true });
+			return (
+				<BotChatTab
+					bot={bot}
+					cloudClient={client as unknown as CloudApiClient}
+					selectedConversationId="cc_1"
+					attention={att}
+					onResolveAttention={att.resolve}
+					onGetAttention={api.getAttention}
+				/>
+			);
+		}
+
+		render(
+			<MessageDraftsContext.Provider value={drafts}>
+				<Harness />
+			</MessageDraftsContext.Provider>,
+		);
+		await opened();
+		await waitFor(() => expect(q("[data-bot-chat-question='ask_real_hook_msg'] [data-ask-user-other-input='0']")).not.toBeNull());
+
+		// Type unsent words in the question card, then send a message in the composer.
+		fireEvent.change(q("[data-bot-chat-question='ask_real_hook_msg'] [data-ask-user-other-input='0']")!, {
+			target: { value: "Hold off until Windows trace arrives" },
+		});
+		await send("Actually let us check staging first");
+
+		await waitFor(() => expect(api.resolveAttention).toHaveBeenCalledWith("ask_real_hook_msg", { action: "resolve" }));
+		await waitFor(() => expect(q("[data-bot-chat-question='ask_real_hook_msg']")?.textContent).toContain("Already answered"));
+		const card = q("[data-bot-chat-question='ask_real_hook_msg']")!;
+		expect(card.textContent).toContain("Answered in the chat");
+		expect(card.textContent).toContain("Your answer was not sent");
+		expect(card.textContent).toContain("Hold off until Windows trace arrives");
+
+		stop();
+		drafts.dispose();
+		outbox.dispose();
+	});
+
+	it("shows a load error with Retry and renders a cancelled question in the chat", async () => {
+		const cancelledItem = makeChatQuestion({
+			itemId: "ask_cancelled_chat",
+			id: "ask_cancelled_chat",
+			state: "cancelled",
+			resolvedAt: NOW + 2_000,
+		});
+		const entries: CloudMessageEntry[] = [
+			assistant(1, [call("c1", "bot_ask")], NOW),
+			{
+				id: 2,
+				type: "message",
+				timestamp: NOW + 1_000,
+				message: {
+					role: "toolResult",
+					toolCallId: "c1",
+					toolName: "bot_ask",
+					content: [{ type: "text", text: JSON.stringify({ ok: true, itemId: "ask_cancelled_chat", state: "open" }) }],
+					isError: false,
+				},
+			},
+		];
+		let calls = 0;
+		const onGetAttention = vi.fn(async () => {
+			calls += 1;
+			if (calls === 1) throw new ApiError(503, "Temporary outage");
+			return { item: cancelledItem };
+		});
+		const client = makeClient([makeDetail()], entries);
+
+		render(
+			tab(client, {
+				selectedConversationId: "cc_1",
+				attention: makeFeed([]),
+				onGetAttention,
+			}),
+		);
+		await opened();
+
+		await waitFor(() => expect(q("[data-bot-chat-question='ask_cancelled_chat']")?.textContent).toContain("Temporary outage"));
+		fireEvent.click(q("[data-bot-chat-question='ask_cancelled_chat'] [data-question-retry]")!);
+		await waitFor(() => expect(q("[data-bot-chat-question='ask_cancelled_chat']")?.textContent).toContain("Cancelled"));
+		expect(onGetAttention).toHaveBeenCalledTimes(2);
+	});
+
+	it("refreshes Sending on reconnect, ignores a late POST reply after delivered, and returns focus to the composer", async () => {
+		const openItem = makeChatQuestion({ itemId: "ask_focus_reconnect", id: "ask_focus_reconnect", convId: "cc_1" });
+		const pendingItem: AttentionItem = {
+			...openItem,
+			state: "resolved",
+			attentionSeq: 12,
+			answers: ["Pin 4.60"],
+			answeredFrom: "chat",
+			delivery: "pending",
+		};
+		const deliveredItem: AttentionItem = { ...pendingItem, delivery: "delivered" };
+		const entries: CloudMessageEntry[] = [
+			assistant(1, [call("c1", "bot_ask")], NOW),
+			{
+				id: 2,
+				type: "message",
+				timestamp: NOW + 1_000,
+				message: {
+					role: "toolResult",
+					toolCallId: "c1",
+					toolName: "bot_ask",
+					content: [{ type: "text", text: JSON.stringify({ ok: true, itemId: "ask_focus_reconnect", state: "open" }) }],
+					isError: false,
+				},
+			},
+		];
+		const reconnectListeners = new Set<() => void>();
+		const onAttentionReconnect = (fn: () => void) => {
+			reconnectListeners.add(fn);
+			return () => reconnectListeners.delete(fn);
+		};
+		let resolvePost!: (v: unknown) => void;
+		const postPromise = new Promise((res) => {
+			resolvePost = res;
+		});
+		const onResolveAttention = vi.fn(() => postPromise);
+		const onGetAttention = vi.fn(async () => ({ item: deliveredItem }));
+		const client = makeClient([makeDetail()], entries);
+
+		render(
+			tab(client, {
+				selectedConversationId: "cc_1",
+				attention: makeFeed([openItem]),
+				onAttentionReconnect,
+				onResolveAttention,
+				onGetAttention,
+			}),
+		);
+		await opened();
+		await waitFor(() => expect(q("[data-bot-chat-question='ask_focus_reconnect'] [data-ask-user-option='0']")).not.toBeNull());
+
+		// Start answering; before the POST reply returns, reconnect reads the already-delivered state.
+		fireEvent.click(q("[data-bot-chat-question='ask_focus_reconnect'] [data-ask-user-option='0']")!);
+		fireEvent.click(q("[data-bot-chat-question='ask_focus_reconnect'] [data-attention-action='answer']")!);
+		await waitFor(() => expect(onResolveAttention).toHaveBeenCalledTimes(1));
+
+		act(() => {
+			for (const listener of reconnectListeners) listener();
+		});
+		await waitFor(() => expect(onGetAttention).toHaveBeenCalledWith("ask_focus_reconnect"));
+
+		// Now the late POST reply arrives with stale `delivery: "pending"`; it must not overwrite `delivered`, and focus moves to the composer.
+		await act(async () => {
+			resolvePost({ ok: true, attentionSeq: 12, item: pendingItem });
+			await postPromise;
+		});
+		await waitFor(() => expect(document.activeElement).toBe(textarea()));
+		expect(q("[data-bot-chat-question='ask_focus_reconnect']")?.textContent).not.toContain("Sending");
+		expect(q("[data-bot-chat-question='ask_focus_reconnect']")?.textContent).toContain("Answered in the chat");
 	});
 });

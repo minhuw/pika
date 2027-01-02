@@ -1321,13 +1321,23 @@ export function DesignPlayground() {
 		() =>
 			new CloudApiClient(
 				new PikaApi("", async (input) => {
-					const [, id, messages] = /\/cloud\/conversations\/([^/?]+)(\/messages)?/.exec(String(input)) ?? [];
+					const url = String(input);
+					const attMatch = /\/api\/v1\/attention\/([^/?]+)$/.exec(url);
+					if (attMatch) {
+						const id = decodeURIComponent(attMatch[1]!);
+						const found =
+							botAttentionItems.find((entry) => entry.itemId === id) ??
+							initialBotsFixture.closedAttention?.find((entry) => entry.itemId === id);
+						if (!found) return Response.json({ error: "not_found" }, { status: 404 });
+						return Response.json({ item: found });
+					}
+					const [, id, messages] = /\/cloud\/conversations\/([^/?]+)(\/messages)?/.exec(url) ?? [];
 					const conv = initialBotsFixture.conversations.find((item) => item.id === id);
 					if (!conv) return Response.json({ error: "not_found" }, { status: 404 });
 					return Response.json(messages ? { items: initialBotsFixture.messages[conv.id] ?? [], hasMoreBefore: false } : conv);
 				}),
 			),
-		[initialBotsFixture],
+		[botAttentionItems, initialBotsFixture],
 	);
 	const showBotChat = useCallback((botId: string, convId?: string) => {
 		setBotBoardFor(undefined);
@@ -1627,28 +1637,34 @@ export function DesignPlayground() {
 				]);
 				throw new ApiError(409, message, { error: "destination_changed", message, state: "cancelled" });
 			}
-			const state = action === "dismiss" ? "dismissed" : action === "deny" ? "denied" : action === "approve" ? "approved" : "resolved";
+			const state: LostAttentionItem["item"]["state"] =
+				action === "dismiss" ? "dismissed" : action === "deny" ? "denied" : action === "approve" ? "approved" : "resolved";
 			const answers = payload && typeof payload === "object" ? [...payload.answers] : undefined;
 			const answeredFrom = payload && typeof payload === "object" ? payload.from : undefined;
 			const resolution = typeof payload === "string" ? payload : answers ? answers.join(" · ") : null;
 			const targetBot = existing?.botId ? botDetails[existing.botId]?.bot : undefined;
-			const delivery = existing?.kind === "bot_question" && action === "answer" ? (targetBot?.paused ? ("held" as const) : ("delivered" as const)) : undefined;
-			setBotAttentionItems((prev) =>
-				prev.map((item) =>
-					item.itemId === itemId
-						? {
-								...item,
-								state,
-								status: state,
-								resolution,
-								...(answers ? { answers } : {}),
-								...(answeredFrom ? { answeredFrom } : {}),
-								...(delivery ? { delivery } : {}),
-								resolvedAt: now,
-							}
-						: item,
-				),
-			);
+			const delivery =
+				existing?.kind === "bot_question" && action === "answer"
+					? initialParams.questionState === "sending"
+						? ("pending" as const)
+						: targetBot?.paused
+							? ("held" as const)
+							: ("delivered" as const)
+					: undefined;
+			const updated = existing
+				? {
+						...existing,
+						state,
+						status: state,
+						resolution,
+						...(answers ? { answers } : {}),
+						...(answeredFrom ? { answeredFrom } : {}),
+						...(delivery ? { delivery } : {}),
+						resolvedAt: now,
+					}
+				: undefined;
+			setBotAttentionItems((prev) => prev.map((item) => (item.itemId === itemId && updated ? updated : item)));
+			return updated ? { ok: true, item: updated } : undefined;
 		},
 		[botAttentionItems, botDetails, initialParams.questionState],
 	);
@@ -1964,6 +1980,23 @@ export function DesignPlayground() {
 									projects={BOT_PROJECTS}
 									cloudClient={botCloudClient}
 									attention={botAttention}
+									onResolveAttention={async (itemId, req) => {
+										const payload: NeedResolvePayload | undefined =
+											req.action === "answer" && req.answers && req.from
+												? { answers: req.answers, from: req.from }
+												: (req.reason ?? req.resolution);
+										return handleDemoResolveNeed(selectedBotId ?? "", itemId, req.action, payload);
+									}}
+									onGetAttention={async (itemId) => {
+										if (initialParams.questionState === "load-error" && itemId === "att-dev-earlier-question") {
+											throw new ApiError(503, "Could not load this question. Try again.");
+										}
+										const found =
+											botAttentionItems.find((entry) => entry.itemId === itemId) ??
+											initialBotsFixture.closedAttention?.find((entry) => entry.itemId === itemId);
+										if (!found) throw new ApiError(404, "not_found", { error: "not_found" });
+										return { item: found };
+									}}
 									items={activeBotItemsFeed}
 									onLoadItem={handleDemoLoadBotItem}
 									onCreateItem={handleDemoCreateBotItem}
@@ -1996,7 +2029,9 @@ export function DesignPlayground() {
 									onDeleteWebhook={handleDemoDeleteWebhook}
 									onRotateWebhook={handleDemoRotateWebhook}
 									onLoadDeliveries={handleDemoLoadDeliveries}
-									onResolveNeed={handleDemoResolveNeed}
+									onResolveNeed={async (...args) => {
+										await handleDemoResolveNeed(...args);
+									}}
 									onSpawnBotChat={asyncNoop}
 									onAttachAgent={noop}
 									onDetachAgent={noop}

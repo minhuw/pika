@@ -8,7 +8,15 @@ import { useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, us
 import { uiIcon } from "../../../components/icons";
 import { Button } from "../../../components/ui/button";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "../../../components/ui/select";
-import { ApiContext, apiErrorCode, type BotConversationSummary, type CloudBotRecord, type LogicalProject } from "../../../lib/api";
+import {
+	ApiContext,
+	ApiError,
+	type AttentionItemDetailResponse,
+	apiErrorCode,
+	type BotConversationSummary,
+	type CloudBotRecord,
+	type LogicalProject,
+} from "../../../lib/api";
 import {
 	CLOUD_NODE_ID,
 	CloudApiClient,
@@ -39,6 +47,9 @@ import {
 	type AgentStopTaskResult,
 	type AgentThinkingLevel,
 	type AgentUIResponse,
+	type AttentionItem,
+	type AttentionResolveRequest,
+	type AttentionUpdated,
 	type ClientRole,
 	type ServiceTier,
 	type StopTaskTarget,
@@ -47,6 +58,7 @@ import {
 import { cloudUsageTelemetry } from "../../../cloud/usage";
 import { type DraftPlace, useHasDraft, useMessageDrafts } from "../../message-drafts";
 import type { AgentMutationMeta } from "../../optimistic-ledger";
+import { AttentionQuestion } from "../AttentionQuestion";
 import { ComposerDock, type ComposerDockProps, type ComposerSubmitPayload } from "../ComposerDock";
 import {
 	type HarnessModelProvider,
@@ -61,6 +73,7 @@ import { type LiveAgentRef } from "../../../rich/LiveLinks";
 import { BotTranscript, ownerTextOf, PendingOwnerMessage } from "./BotTranscript";
 import {
 	agentsOfConversation,
+	type BotAttentionFeed,
 	type ControlledAgent,
 	homeIdempotencyKey,
 	homeLogicalKey,
@@ -115,6 +128,16 @@ export interface BotChatTabProps {
 	grantedProjectIds?: readonly string[];
 	/** Enables SSE streaming when server advertises SSE; otherwise polls while a turn is active. */
 	sseSupported?: boolean;
+	/** The live attention feed, for question cards in the chat and closing open questions on a typed reply. */
+	attention?: BotAttentionFeed | undefined;
+	/** Subscribes to `attention_updated` frames so delivery status (`Sending`) clears without a reload. */
+	onAttentionUpdated?: ((listener: (event: AttentionUpdated) => void) => () => void) | undefined;
+	/** Subscribes to WebSocket reconnects so missed `attention_updated` frames (e.g. `Sending`) refresh. */
+	onAttentionReconnect?: ((listener: () => void) => () => void) | undefined;
+	/** Resolves an attention item (e.g. `attentionCtrl.resolve`); falls back to `ApiContext` when omitted. */
+	onResolveAttention?: ((itemId: string, req: AttentionResolveRequest) => Promise<unknown>) | undefined;
+	/** Reads one attention item by id when absent from the live feed; falls back to `ApiContext` when omitted. */
+	onGetAttention?: ((itemId: string) => Promise<AttentionItemDetailResponse>) | undefined;
 	/** Optional legacy props retained for backward compatibility with existing callers/tests. */
 	hostNode?: NodeView | undefined;
 	chatAgent?: AgentInfo | undefined;
@@ -383,8 +406,201 @@ interface ConversationPaneProps {
 	agents: readonly ControlledAgent[];
 	liveAgents: ReadonlyMap<string, LiveAgentRef> | undefined;
 	onOpenAgent: ((nodeId: string, agentId: string) => void) | undefined;
+	attention: BotAttentionFeed | undefined;
+	onAttentionUpdated: ((listener: (event: AttentionUpdated) => void) => () => void) | undefined;
+	onAttentionReconnect: ((listener: () => void) => () => void) | undefined;
+	onResolveAttention: ((itemId: string, req: AttentionResolveRequest) => Promise<unknown>) | undefined;
+	onGetAttention: ((itemId: string) => Promise<AttentionItemDetailResponse>) | undefined;
 	onConversationUpdated: ((summary: BotConversationSummary) => void) | undefined;
 	onContinueInNewChat: (source: CloudConversationDetail, carryOver: string) => Promise<void>;
+}
+
+function ChatQuestionCard({
+	itemId,
+	attention,
+	onAttentionUpdated,
+	onAttentionReconnect,
+	onResolveAttention,
+	onGetAttention,
+	onFocusComposer,
+}: {
+	itemId: string;
+	attention: BotAttentionFeed | undefined;
+	onAttentionUpdated: ((listener: (event: AttentionUpdated) => void) => () => void) | undefined;
+	onAttentionReconnect: ((listener: () => void) => () => void) | undefined;
+	onResolveAttention: ((itemId: string, req: AttentionResolveRequest) => Promise<unknown>) | undefined;
+	onGetAttention: ((itemId: string) => Promise<AttentionItemDetailResponse>) | undefined;
+	onFocusComposer: (() => void) | undefined;
+}) {
+	const api = useContext(ApiContext);
+	const fetchItem = useMemo(
+		() => onGetAttention ?? (api ? (id: string) => api.getAttention(id) : undefined),
+		[api, onGetAttention],
+	);
+	const resolveItem = useMemo(
+		() => onResolveAttention ?? (api ? (id: string, req: AttentionResolveRequest) => api.resolveAttention(id, req) : undefined),
+		[api, onResolveAttention],
+	);
+
+	const liveItem = attention?.items.find((entry) => entry.itemId === itemId);
+	const lostEntry = attention?.lost?.find((entry) => entry.item.itemId === itemId);
+	const [fetched, setFetched] = useState<AttentionItem | null>(null);
+	const [loading, setLoading] = useState(false);
+	const [loadError, setLoadError] = useState<string | null>(null);
+	const [gone, setGone] = useState(false);
+
+	const mountedRef = useRef(true);
+	useEffect(() => {
+		mountedRef.current = true;
+		return () => {
+			mountedRef.current = false;
+		};
+	}, []);
+	const seqRef = useRef(0);
+	const fetchedOnceRef = useRef(false);
+	const wasLiveRef = useRef(Boolean(liveItem));
+
+	const load = useCallback(async () => {
+		if (!fetchItem) return;
+		seqRef.current += 1;
+		const seq = seqRef.current;
+		setLoading(true);
+		setLoadError(null);
+		try {
+			const res = await fetchItem(itemId);
+			if (!mountedRef.current || seq !== seqRef.current) return;
+			setFetched(res.item);
+			setGone(false);
+			setLoadError(null);
+		} catch (failure) {
+			if (!mountedRef.current || seq !== seqRef.current) return;
+			if (failure instanceof ApiError && failure.status === 404) {
+				setGone(true);
+				setFetched(null);
+				setLoadError(null);
+			} else {
+				setLoadError(errorText(failure));
+			}
+		} finally {
+			if (mountedRef.current && seq === seqRef.current) setLoading(false);
+		}
+	}, [fetchItem, itemId]);
+
+	// Read once when the question is not in the live feed (e.g. a closed question after reload),
+	// and once again if it leaves the live feed while we still hold an open snapshot.
+	useEffect(() => {
+		const hadLive = wasLiveRef.current;
+		wasLiveRef.current = Boolean(liveItem);
+		if (liveItem || lostEntry || gone || attention?.loading) return;
+		if (!fetchItem) return;
+		if (fetched === null && !fetchedOnceRef.current) {
+			fetchedOnceRef.current = true;
+			void load();
+		} else if (hadLive && fetched?.state === "open") {
+			void load();
+		}
+	}, [attention?.loading, fetchItem, fetched, gone, liveItem, load, lostEntry]);
+
+	// Refresh on every `attention_updated` for this question, even when `attentionSeq` did not rise (delivery settle).
+	useEffect(() => {
+		if (!onAttentionUpdated || !fetchItem) return;
+		return onAttentionUpdated((event) => {
+			if (event.itemId !== itemId) return;
+			fetchedOnceRef.current = true;
+			void load();
+		});
+	}, [fetchItem, itemId, load, onAttentionUpdated]);
+
+	let shownItem: AttentionItem | undefined;
+	if (lostEntry) {
+		shownItem = lostEntry.item;
+	} else if (liveItem && fetched) {
+		const liveNewer = liveItem.projRev > fetched.projRev || liveItem.attentionSeq > fetched.attentionSeq;
+		shownItem = liveNewer ? liveItem : fetched;
+	} else {
+		shownItem = liveItem ?? fetched ?? undefined;
+	}
+
+	const shownItemRef = useRef(shownItem);
+	shownItemRef.current = shownItem;
+
+	// Re-read on reconnect if this card is still open, Sending, or unloaded (recovers from a missed attention_updated frame).
+	useEffect(() => {
+		if (!onAttentionReconnect || !fetchItem) return;
+		return onAttentionReconnect(() => {
+			const cur = shownItemRef.current;
+			if (!cur || cur.state === "open" || cur.delivery === "pending") {
+				fetchedOnceRef.current = true;
+				void load();
+			}
+		});
+	}, [fetchItem, load, onAttentionReconnect]);
+
+	if (gone && !liveItem && !lostEntry) return null;
+
+	const placeholder: AttentionItem = {
+		id: itemId,
+		itemId,
+		kind: "bot_question",
+		source: "conv",
+		state: "open",
+		priority: "normal",
+		attentionSeq: 0,
+		projRev: 1,
+		createdAt: 0,
+		updatedAt: 0,
+	};
+
+	if (!shownItem) {
+		if (!loading && !loadError && !attention?.loading) return null;
+		return (
+			<div className="rounded-sm border border-line bg-soft px-4 py-3" data-bot-chat-question={itemId}>
+				<AttentionQuestion
+					item={placeholder}
+					from="chat"
+					loading={loading || Boolean(attention?.loading)}
+					loadError={loadError}
+					onRetry={() => void load()}
+				/>
+			</div>
+		);
+	}
+
+	const isOpenOrLost = Boolean(lostEntry) || shownItem.state === "open";
+	const handleResolve = resolveItem
+		? async (id: string, req: AttentionResolveRequest) => {
+				const res = await resolveItem(id, req);
+				if (mountedRef.current && res && typeof res === "object" && "item" in res && res.item) {
+					const nextItem = res.item as AttentionItem;
+					// Never let a late POST reply overwrite a newer closed read (e.g. delivered after attention_updated).
+					setFetched((prev) => (!prev || prev.state === "open" ? nextItem : prev));
+				}
+				return res;
+			}
+		: undefined;
+	const handleSettled = () => {
+		queueMicrotask(() => onFocusComposer?.());
+	};
+
+	return (
+		<div
+			className={
+				isOpenOrLost
+					? "rounded-sm border border-line bg-raised px-4 py-3.5 dark:border-line-strong dark:bg-float"
+					: "rounded-sm border border-line bg-soft px-4 py-3"
+			}
+			data-bot-chat-question={itemId}
+		>
+			<AttentionQuestion
+				item={shownItem}
+				from="chat"
+				lost={Boolean(lostEntry)}
+				onResolve={handleResolve}
+				onForget={attention?.forget}
+				onSettled={handleSettled}
+			/>
+		</div>
+	);
 }
 
 function ConversationPane({
@@ -403,9 +619,15 @@ function ConversationPane({
 	agents,
 	liveAgents,
 	onOpenAgent,
+	attention,
+	onAttentionUpdated,
+	onAttentionReconnect,
+	onResolveAttention,
+	onGetAttention,
 	onConversationUpdated,
 	onContinueInNewChat,
 }: ConversationPaneProps) {
+	const api = useContext(ApiContext);
 	const paneRef = useRef<HTMLDivElement>(null);
 	// biome-ignore lint/correctness/useExhaustiveDependencies: once, when this conversation is shown.
 	useLayoutEffect(() => {
@@ -442,6 +664,12 @@ function ConversationPane({
 	detailRef.current = detail;
 	const onUpdatedRef = useRef(onConversationUpdated);
 	onUpdatedRef.current = onConversationUpdated;
+	const attentionRef = useRef(attention);
+	attentionRef.current = attention;
+	const onResolveAttentionRef = useRef(onResolveAttention);
+	onResolveAttentionRef.current = onResolveAttention;
+	const apiRef = useRef(api);
+	apiRef.current = api;
 
 	// biome-ignore lint/correctness/useExhaustiveDependencies: once, when this conversation is shown.
 	useEffect(() => onOpenedTaken(), []);
@@ -628,6 +856,10 @@ function ConversationPane({
 
 	const handleSubmit = async (payload: ComposerSubmitPayload) => {
 		if (!cloudApi || !canWrite) throw new Error("This chat cannot take a message now.");
+		// Collect open questions before sending so a question arriving while the message is in flight is not closed unseen.
+		const openQuestions = (attentionRef.current?.items ?? []).filter(
+			(item) => item.kind === "bot_question" && item.state === "open" && item.convId === conversationId,
+		);
 		setSending(true);
 		try {
 			if (patches.length > 0 && !(await patchQueueRef.current)) {
@@ -642,8 +874,27 @@ function ConversationPane({
 				delivery: activeRef.current ? payload.delivery : "prompt",
 				...(images.length > 0 ? { images } : {}),
 			});
+			// A typed message in this chat closes its open bot questions (without touching other chats).
+			let resolveQuestionError: string | undefined;
+			if (openQuestions.length > 0) {
+				const resolveFn =
+					onResolveAttentionRef.current ??
+					(apiRef.current ? (id: string, req: AttentionResolveRequest) => apiRef.current!.resolveAttention(id, req) : undefined);
+				if (resolveFn) {
+					const outcomes = await Promise.allSettled(openQuestions.map((q) => resolveFn(q.itemId, { action: "resolve" })));
+					const rejected = outcomes.find((entry): entry is PromiseRejectedResult => {
+						if (entry.status !== "rejected") return false;
+						const code = apiErrorCode(entry.reason);
+						if (code === "already_answered" || code === "already_resolved" || code === "not_found") return false;
+						if (entry.reason instanceof ApiError && entry.reason.status === 404) return false;
+						return true;
+					});
+					if (rejected) resolveQuestionError = errorText(rejected.reason);
+				}
+			}
 			if (!mountedRef.current) return;
 			setStorageFullError(false);
+			if (resolveQuestionError) setError(resolveQuestionError);
 			const next = res.status;
 			if (next) setDetail((cur) => cur && { ...cur, status: next });
 			await refresh();
@@ -720,6 +971,10 @@ function ConversationPane({
 		}
 	};
 
+	const focusComposer = useCallback(() => {
+		paneRef.current?.querySelector<HTMLTextAreaElement>("[data-composer-textarea]")?.focus();
+	}, []);
+
 	return (
 		<div ref={paneRef} className="@container flex min-h-0 min-w-0 flex-1 flex-col" data-bot-chat-active={conversationId}>
 			<BotTranscript
@@ -734,6 +989,18 @@ function ConversationPane({
 				lastError={detail?.lastError}
 				{...(liveAgents ? { liveAgents } : {})}
 				{...(onOpenAgent ? { onOpenAgent } : {})}
+				renderQuestion={(itemId) => (
+					<ChatQuestionCard
+						key={itemId}
+						itemId={itemId}
+						attention={attention}
+						onAttentionUpdated={onAttentionUpdated}
+						onAttentionReconnect={onAttentionReconnect}
+						onResolveAttention={onResolveAttention}
+						onGetAttention={onGetAttention}
+						onFocusComposer={focusComposer}
+					/>
+				)}
 			>
 				{readError && (
 					<div role="alert" className="flex flex-wrap items-center gap-2 text-meta text-red" data-bot-chat-read-error="">
@@ -851,6 +1118,11 @@ export function BotChatTab({
 	agents = NO_AGENTS,
 	liveAgents,
 	onOpenAgent,
+	attention,
+	onAttentionUpdated,
+	onAttentionReconnect,
+	onResolveAttention,
+	onGetAttention,
 	homeConversationId,
 	draftIntent = "new",
 	projects,
@@ -1105,6 +1377,11 @@ export function BotChatTab({
 					agents={agents}
 					liveAgents={liveAgents}
 					onOpenAgent={onOpenAgent}
+					attention={attention}
+					onAttentionUpdated={onAttentionUpdated}
+					onAttentionReconnect={onAttentionReconnect}
+					onResolveAttention={onResolveAttention}
+					onGetAttention={onGetAttention}
 					onConversationUpdated={onConversationUpdated}
 					onContinueInNewChat={continueInNewChat}
 				/>

@@ -275,6 +275,10 @@ export interface AttentionResolveResponse {
 	alreadyResolved?: boolean;
 }
 
+export interface AttentionItemDetailResponse {
+	item: AttentionItem;
+}
+
 export interface AttentionAckResponse {
 	ok: boolean;
 	ackedSeq: number;
@@ -792,6 +796,11 @@ export class PikaApi {
 		params: { sinceSeq?: number; state?: string; kind?: string; botId?: string; limit?: number } = {},
 	): Promise<AttentionListResponse> {
 		return this.request("attention", params);
+	}
+
+	/** Reads one `AttentionItem` by id (`GET /api/v1/attention/:id`). */
+	getAttention(id: string): Promise<AttentionItemDetailResponse> {
+		return this.request(`attention/${encodeURIComponent(id)}`);
 	}
 
 	/** Resolves, approves, denies, answers, or dismisses an `AttentionItem` (`POST /api/v1/attention/:id/resolve`). */

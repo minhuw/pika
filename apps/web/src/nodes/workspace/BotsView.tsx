@@ -11,6 +11,7 @@ import { StatusDot, StatusLabel } from "../../components/ui/status";
 import {
 	ApiContext,
 	ApiError,
+	type AttentionItemDetailResponse,
 	type BotConversationSummary,
 	type BotItemDetail,
 	type BotPauseActionResult,
@@ -45,6 +46,8 @@ import {
 	type AgentStopTaskResult,
 	type AgentUIResponse,
 	type AttentionResolveAction,
+	type AttentionResolveRequest,
+	type AttentionUpdated,
 	type BotNeedRecord,
 	type BotRunTriggerKind,
 	type ClientRole,
@@ -290,6 +293,10 @@ export interface BotsCanvasProps {
 	sseSupported?: boolean;
 	/** The live feed of what waits for the owner. */
 	attention?: BotAttentionFeed;
+	onAttentionUpdated?: (listener: (event: AttentionUpdated) => void) => () => void;
+	onAttentionReconnect?: (listener: () => void) => () => void;
+	onResolveAttention?: (itemId: string, req: AttentionResolveRequest) => Promise<unknown>;
+	onGetAttention?: (itemId: string) => Promise<AttentionItemDetailResponse>;
 	/** The live list of this Bot's items. */
 	items?: BotItemsFeed;
 	onLoadItem?: (botId: string, no: number) => Promise<BotItemDetail>;
@@ -380,6 +387,10 @@ export function BotsCanvas({
 	cloudProviders,
 	sseSupported = false,
 	attention,
+	onAttentionUpdated,
+	onAttentionReconnect,
+	onResolveAttention,
+	onGetAttention,
 	items,
 	onLoadItem,
 	onCreateItem,
@@ -1020,6 +1031,11 @@ export function BotsCanvas({
 						agents={agents}
 						liveAgents={liveAgents}
 						{...(openAgent ? { onOpenAgent: openAgent } : {})}
+						{...(attention ? { attention } : {})}
+						{...(onAttentionUpdated ? { onAttentionUpdated } : {})}
+						{...(onAttentionReconnect ? { onAttentionReconnect } : {})}
+						{...(onResolveAttention ? { onResolveAttention } : {})}
+						{...(onGetAttention ? { onGetAttention } : {})}
 						{...(homeId ? { homeConversationId: homeId } : {})}
 						draftIntent={draftIntent}
 						{...(selectedConversationId ? { selectedConversationId } : {})}

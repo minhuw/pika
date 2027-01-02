@@ -9,7 +9,10 @@ import {
 	type AttentionResolveRequest,
 	type AttentionUpdated,
 	isAttentionItemState,
+	type Question,
+	sanitize,
 } from "./contract";
+import { type AnswerToQuestion, useMessageDrafts } from "./message-drafts";
 
 const TERMINAL_ATTENTION_STATES: ReadonlySet<AttentionItemState> = new Set([
 	"completed",
@@ -223,7 +226,8 @@ export function applyAttentionResolveResult(
 	return { items: sortAttentionItems([...map.values()]), attentionSeq: nextSeq, closedSeqs };
 }
 
-export type AttentionApiLike = Pick<PikaApi, "attention" | "resolveAttention" | "ackAttention">;
+export type AttentionApiLike = Pick<PikaApi, "attention" | "resolveAttention" | "ackAttention"> &
+	Partial<Pick<PikaApi, "getAttention">>;
 export type AttentionClientLike = Pick<NodesClient, "attentionSeq" | "onAttentionUpdated"> & {
 	getSnapshot: () => { readonly status: string };
 	subscribe?: NodesClient["subscribe"];
@@ -246,7 +250,60 @@ export interface LostAttentionItem {
 }
 
 const LOST_APPROVAL_STATES: ReadonlySet<string> = new Set(["cancelled", "denied", "expired"]);
+const QUESTION_KINDS: ReadonlySet<string> = new Set(["bot_question", "agent_question"]);
 const LOST_KINDS: ReadonlySet<string> = new Set(["bot_question", "agent_question", "host_approval"]);
+const ATTENTION_DRAFT_SCOPE = "attention";
+
+function hasUnsentQuestionWords(answers: Readonly<Record<string, AnswerToQuestion>> | undefined): boolean {
+	if (!answers) return false;
+	return Object.values(answers).some((entry) => entry.otherText.trim().length > 0);
+}
+
+/** Normalized answer string sent for one question from a draft entry (trimmed, matching server comparison). */
+export function normalizedAnswerForQuestion(question: Question, draft: AnswerToQuestion | undefined): string {
+	if (!draft) return "";
+	if (question.options.length === 0) return draft.otherText.trim();
+	if (draft.otherActive) return draft.otherText.trim();
+	if (draft.selected.length > 0) {
+		const idx = Number(draft.selected[0]);
+		const opt = Number.isInteger(idx) ? question.options[idx] : undefined;
+		return opt ? sanitize(opt.label).trim() : "";
+	}
+	return "";
+}
+
+/** True when a closed question's recorded `answers` equal the owner's draft in normalized form (trimmed, in question order). */
+export function draftMatchesRecordedAnswers(
+	item: {
+		readonly state: string;
+		readonly questions?: readonly Question[] | undefined;
+		readonly body?: string | null | undefined;
+		readonly title?: string | null | undefined;
+		readonly answers?: readonly string[] | undefined;
+	},
+	draftAnswers: Readonly<Record<string, AnswerToQuestion>> | undefined,
+): boolean {
+	if (!draftAnswers || !item.answers || item.answers.length === 0) return false;
+	if (item.state !== "resolved" && item.state !== "answered") return false;
+	const questions: readonly Question[] =
+		item.questions && item.questions.length > 0
+			? item.questions
+			: [{ question: sanitize(item.body).trim() || sanitize(item.title).trim(), options: [] }];
+	if (questions.length !== item.answers.length) return false;
+	return questions.every((q, idx) => normalizedAnswerForQuestion(q, draftAnswers[String(idx)]) === sanitize(item.answers![idx]).trim());
+}
+
+function parseAttentionDraftItemId(key: string): string | null {
+	try {
+		const parsed: unknown = JSON.parse(key);
+		if (Array.isArray(parsed) && parsed.length === 2 && parsed[0] === ATTENTION_DRAFT_SCOPE && typeof parsed[1] === "string" && parsed[1]) {
+			return parsed[1];
+		}
+	} catch {
+		// Ignore malformed keys.
+	}
+	return null;
+}
 
 export function isLostApprovalState(state: string | undefined): boolean {
 	return Boolean(state && LOST_APPROVAL_STATES.has(state));
@@ -368,16 +425,22 @@ function formatError(error: unknown): string {
  *   serialized `GET /api/v1/attention?sinceSeq=<cursor>` delta syncs whenever the server cursor advances.
  */
 export function useAttention({ api, client = null, enabled = true, botId, kind }: UseAttentionOptions): UseAttentionResult {
+	const drafts = useMessageDrafts();
 	const [state, setState] = useState<AttentionStoreState>(emptyAttentionState);
 	const [lost, setLost] = useState<readonly LostAttentionItem[]>([]);
 	const [ackedSeq, setAckedSeq] = useState(0);
 	const [loading, setLoading] = useState(true);
+	const [initialized, setInitialized] = useState(false);
 	const [unsupported, setUnsupported] = useState(false);
 	const [error, setError] = useState<string | null>(null);
 
 	const mountedRef = useRef(true);
 	const stateRef = useRef(state);
 	stateRef.current = state;
+	const lostRef = useRef(lost);
+	lostRef.current = lost;
+	const draftsRef = useRef(drafts);
+	draftsRef.current = drafts;
 	const generationRef = useRef(0);
 	const initializedRef = useRef(false);
 	const unsupportedRef = useRef(false);
@@ -385,6 +448,11 @@ export function useAttention({ api, client = null, enabled = true, botId, kind }
 	const targetSeqRef = useRef(0);
 	const initialInFlightRef = useRef<number | null>(null);
 	const deltaInFlightRef = useRef(false);
+	const lastOpenQuestionsRef = useRef(new Map<string, AttentionItem>());
+	const closedStatesRef = useRef(new Map<string, AttentionItemState>());
+	const resolvingOwnRef = useRef(new Set<string>());
+	const resolvedHereRef = useRef(new Set<string>());
+	const checkedClosedDraftsRef = useRef(new Set<string>());
 
 	const apiRef = useRef(api);
 	apiRef.current = api;
@@ -421,6 +489,11 @@ export function useAttention({ api, client = null, enabled = true, botId, kind }
 				syncedCursorRef.current = nextCursor;
 				if (nextCursor > targetSeqRef.current) targetSeqRef.current = nextCursor;
 
+				for (const closed of resp.closed ?? []) {
+					if (isAttentionItemState(closed.closedState)) {
+						closedStatesRef.current.set(closed.itemId, closed.closedState);
+					}
+				}
 				setState((prev) => mergeAttentionDelta(prev, resp));
 				setError(null);
 
@@ -506,6 +579,7 @@ export function useAttention({ api, client = null, enabled = true, botId, kind }
 				setUnsupported(false);
 
 				setState(nextState);
+				setInitialized(true);
 				setLoading(false);
 
 				if (targetSeqRef.current > initialCursor) {
@@ -532,10 +606,12 @@ export function useAttention({ api, client = null, enabled = true, botId, kind }
 	useEffect(() => {
 		const gen = ++generationRef.current;
 		initializedRef.current = false;
+		setInitialized(false);
 		unsupportedRef.current = false;
 		syncedCursorRef.current = null;
 		initialInFlightRef.current = null;
 		deltaInFlightRef.current = false;
+		checkedClosedDraftsRef.current.clear();
 		setUnsupported(false);
 
 		if (!enabled || !api) {
@@ -615,7 +691,92 @@ export function useAttention({ api, client = null, enabled = true, botId, kind }
 		await runDeltaSync(generationRef.current);
 	}, [enabled, loadInitial, runDeltaSync]);
 
+	const adoptClosedDraftQuestion = useCallback(async (itemId: string, gen: number) => {
+		const matchesFilter = (candidate: AttentionItem): boolean => {
+			const { botId: curBotId, kind: curKind } = filterRef.current;
+			if (curBotId && candidate.botId !== curBotId) return false;
+			if (curKind && candidate.kind !== curKind) return false;
+			return true;
+		};
+		const commitLost = (candidate: AttentionItem) => {
+			if (!mountedRef.current || gen !== generationRef.current) return;
+			if (resolvingOwnRef.current.has(itemId) || resolvedHereRef.current.has(itemId)) return;
+			if (!QUESTION_KINDS.has(candidate.kind) || isOpenAttentionItem(candidate) || !matchesFilter(candidate)) return;
+			const currentDraft = draftsRef.current?.answers.read(ATTENTION_DRAFT_SCOPE, itemId);
+			if (!hasUnsentQuestionWords(currentDraft?.answers)) return;
+			if (draftMatchesRecordedAnswers(candidate, currentDraft?.answers)) {
+				draftsRef.current?.answers.remove(ATTENTION_DRAFT_SCOPE, itemId);
+				return;
+			}
+			setLost((prev) =>
+				prev.some((existing) => existing.item.itemId === itemId) ? prev : [...prev, { item: candidate }],
+			);
+		};
+
+		const currentApi = apiRef.current;
+		const snapshot = lastOpenQuestionsRef.current.get(itemId);
+		const closedState = closedStatesRef.current.get(itemId);
+		if (currentApi?.getAttention) {
+			try {
+				const res = await currentApi.getAttention(itemId);
+				if (res?.item) {
+					commitLost(res.item);
+					return;
+				}
+			} catch (err) {
+				if (err instanceof ApiError && err.status === 404 && !snapshot) return;
+			}
+		}
+		if (snapshot) {
+			commitLost({
+				...snapshot,
+				state: closedState ?? "resolved",
+				updatedAt: Date.now(),
+				resolvedAt: snapshot.resolvedAt ?? Date.now(),
+			});
+		}
+	}, []);
+
+	// Track open questions seen in this session, and promote any question closed elsewhere while unsent words exist into `lost`.
+	useEffect(() => {
+		for (const item of state.items) {
+			if (isOpenAttentionItem(item)) {
+				if (QUESTION_KINDS.has(item.kind)) {
+					lastOpenQuestionsRef.current.set(item.itemId, item);
+				}
+				checkedClosedDraftsRef.current.delete(item.itemId);
+				resolvedHereRef.current.delete(item.itemId);
+			}
+		}
+		if (!initialized || !drafts) return;
+
+		const scanDrafts = () => {
+			const gen = generationRef.current;
+			const currentOpenIds = new Set(stateRef.current.items.filter(isOpenAttentionItem).map((item) => item.itemId));
+			const currentLostIds = new Set(lostRef.current.map((entry) => entry.item.itemId));
+			for (const entry of drafts.answers.all.get()) {
+				const itemId = parseAttentionDraftItemId(entry.id);
+				if (!itemId || !hasUnsentQuestionWords(entry.answers)) continue;
+				if (
+					currentOpenIds.has(itemId) ||
+					currentLostIds.has(itemId) ||
+					resolvingOwnRef.current.has(itemId) ||
+					resolvedHereRef.current.has(itemId) ||
+					checkedClosedDraftsRef.current.has(itemId)
+				) {
+					continue;
+				}
+				checkedClosedDraftsRef.current.add(itemId);
+				void adoptClosedDraftQuestion(itemId, gen);
+			}
+		};
+
+		scanDrafts();
+		return drafts.answers.all.subscribe(scanDrafts);
+	}, [adoptClosedDraftQuestion, drafts, initialized, state.items]);
+
 	const forget = useCallback((itemId: string) => {
+		checkedClosedDraftsRef.current.add(itemId);
 		setLost((prev) => (prev.some((entry) => entry.item.itemId === itemId) ? prev.filter((entry) => entry.item.itemId !== itemId) : prev));
 	}, []);
 
@@ -623,11 +784,29 @@ export function useAttention({ api, client = null, enabled = true, botId, kind }
 		const currentApi = apiRef.current;
 		if (!currentApi) throw new Error("Attention API is unavailable");
 		const before = stateRef.current.items.find((item) => item.itemId === itemId);
+		const ownDecision = req.action === "answer" || req.action === "dismiss";
+		if (ownDecision) resolvingOwnRef.current.add(itemId);
 		try {
 			const res = await currentApi.resolveAttention(itemId, req);
 			if (mountedRef.current) {
+				if (ownDecision) resolvedHereRef.current.add(itemId);
 				setState((prev) => applyAttentionResolveResult(prev, itemId, req, res));
-				setLost((prev) => (prev.some((entry) => entry.item.itemId === itemId) ? prev.filter((entry) => entry.item.itemId !== itemId) : prev));
+				const draftForResolve =
+					req.action === "resolve" && res?.item && QUESTION_KINDS.has(res.item.kind) && !isOpenAttentionItem(res.item)
+						? draftsRef.current?.answers.read(ATTENTION_DRAFT_SCOPE, itemId)
+						: undefined;
+				if (res?.item && draftForResolve && draftMatchesRecordedAnswers(res.item, draftForResolve.answers)) {
+					draftsRef.current?.answers.remove(ATTENTION_DRAFT_SCOPE, itemId);
+				}
+				const keepDraftAsLost =
+					Boolean(res?.item && draftForResolve && hasUnsentQuestionWords(draftForResolve.answers)) &&
+					!(res?.item && draftMatchesRecordedAnswers(res.item, draftForResolve?.answers));
+				if (keepDraftAsLost && res.item) {
+					checkedClosedDraftsRef.current.add(itemId);
+					setLost((prev) => [...prev.filter((existing) => existing.item.itemId !== itemId), { item: res.item! }]);
+				} else {
+					setLost((prev) => (prev.some((entry) => entry.item.itemId === itemId) ? prev.filter((entry) => entry.item.itemId !== itemId) : prev));
+				}
 				if (res && typeof res === "object" && typeof res.attentionSeq === "number" && syncedCursorRef.current !== null) {
 					if (res.attentionSeq === syncedCursorRef.current + 1) {
 						syncedCursorRef.current = res.attentionSeq;
@@ -645,7 +824,17 @@ export function useAttention({ api, client = null, enabled = true, botId, kind }
 					setState((prev) =>
 						applyAttentionResolveResult(prev, itemId, req, { ok: true, attentionSeq: entry.item.attentionSeq, item: entry.item }),
 					);
-					setLost((prev) => [...prev.filter((existing) => existing.item.itemId !== entry.item.itemId), entry]);
+					const currentDraft = draftsRef.current?.answers.read(ATTENTION_DRAFT_SCOPE, itemId);
+					const sameAsRecorded = draftMatchesRecordedAnswers(entry.item, currentDraft?.answers);
+					if (sameAsRecorded) {
+						draftsRef.current?.answers.remove(ATTENTION_DRAFT_SCOPE, itemId);
+					}
+					const allowLost =
+						!sameAsRecorded && (req.action !== "resolve" || hasUnsentQuestionWords(currentDraft?.answers));
+					if (allowLost) {
+						checkedClosedDraftsRef.current.add(itemId);
+						setLost((prev) => [...prev.filter((existing) => existing.item.itemId !== entry.item.itemId), entry]);
+					}
 				} else {
 					const closed = conflictItemFromError(err);
 					if (closed) {
@@ -656,6 +845,8 @@ export function useAttention({ api, client = null, enabled = true, botId, kind }
 				}
 			}
 			throw err;
+		} finally {
+			if (ownDecision) resolvingOwnRef.current.delete(itemId);
 		}
 	}, []);
 

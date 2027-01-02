@@ -34,6 +34,8 @@ export interface DesignBotsFixture {
 	botThreads: ReadonlyMap<string, AgentThreadState>;
 	/** The open items of all Bots, as the live feed sends them. Each Bot's needs and count come from here. */
 	attention: readonly AttentionItem[];
+	/** Closed questions still reachable through `GET /api/v1/attention/:id` (e.g. earlier questions in a chat). */
+	closedAttention?: readonly AttentionItem[];
 	conversations: readonly CloudConversationDetail[];
 	messages: Readonly<Record<string, CloudMessageEntry[]>>;
 	/** Bot items keyed by Bot id (`bot_release_train` intentionally has none, so it shows `Recent`). */
@@ -258,6 +260,13 @@ function homeMessages(now: number): CloudMessageEntry[] {
 				args: { query: "desktop QA sign-off rc2" },
 				result: "No sign-off found for v0.12.0-rc2.",
 			},
+			{
+				from: 42,
+				to: 44,
+				name: "bot_ask",
+				args: { questions: [{ question: "Should we hold rc2 until desktop QA signs off?", options: [{ label: "Hold rc2" }, { label: "Tag anyway" }] }] },
+				result: JSON.stringify({ ok: true, itemId: "att-dev-earlier-question", state: "open" }),
+			},
 		],
 		[
 			"Three things, in this order:",
@@ -338,6 +347,19 @@ function homeMessages(now: number): CloudMessageEntry[] {
 				name: "agent_status",
 				args: { agentIds: ["ag-replay-window", "ag-limiter-check"] },
 				result: "2 running",
+			},
+			{
+				from: 86,
+				to: 88,
+				name: "bot_ask",
+				args: {
+					questions: [
+						{ question: "wrangler 4.61 导致异步测试时钟前进，先怎么处理？" },
+						{ question: "Should the replay-window fix ship in rc2 or wait for 0.12.1?" },
+						{ question: "已知问题文档发给桌面端 QA 之前，需要附带 Windows 首屏剖析日志吗？" },
+					],
+				},
+				result: JSON.stringify({ ok: true, itemId: "att-dev-release-questions", state: "open" }),
 			},
 		],
 		[
@@ -1221,6 +1243,37 @@ export function buildDesignBotsFixture(home: string, now = Date.now()): DesignBo
 		offlineBotAgents: offlineControlledAgents(home, now),
 		botThreads: new Map(),
 		attention,
+		closedAttention: [
+			{
+				id: "att-dev-earlier-question",
+				itemId: "att-dev-earlier-question",
+				kind: "bot_question",
+				source: "conv",
+				state: "resolved",
+				status: "resolved",
+				priority: "normal",
+				attentionSeq: 4,
+				projRev: 2,
+				botId: PIKA_DEV,
+				convId: HOME_CHAT,
+				title: "Should we hold rc2 until desktop QA signs off?",
+				questions: [
+					{
+						question: "Should we hold rc2 until desktop QA signs off?",
+						options: [
+							{ label: "Hold rc2", detail: "Wait for macOS and Windows first-paint verification." },
+							{ label: "Tag anyway", detail: "Cut 0.12.0 now and ship desktop fixes in 0.12.1." },
+						],
+					},
+				],
+				answers: ["Hold rc2"],
+				answeredFrom: "bot_home",
+				delivery: "delivered",
+				createdAt: now - 23 * MINUTE,
+				updatedAt: now - 20 * MINUTE,
+				resolvedAt: now - 20 * MINUTE,
+			},
+		],
 		conversations,
 		messages: { [HOME_CHAT]: homeMessages(now) },
 		itemsByBot: designBotItems(now),

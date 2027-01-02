@@ -202,8 +202,12 @@ export class AnswerDrafts {
 		this.#getHolder = getHolder;
 		this.#notify = notify;
 		this.all = {
-			get: () => this.#allSnapshot,
+			get: () => {
+				this.#getHolder();
+				return this.#allSnapshot;
+			},
 			subscribe: (listener) => {
+				this.#getHolder();
 				this.#listeners.add(listener);
 				return () => void this.#listeners.delete(listener);
 			},

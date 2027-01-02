@@ -31,6 +31,14 @@ export interface WorkspaceRuntime {
 const WorkspaceRuntimeContext = createContext<WorkspaceRuntime | null>(null);
 
 export function WorkspaceRuntimeProvider({ children }: { children: ReactNode }) {
+	return (
+		<MessageDraftsProvider>
+			<WorkspaceRuntimeProviderInner>{children}</WorkspaceRuntimeProviderInner>
+		</MessageDraftsProvider>
+	);
+}
+
+function WorkspaceRuntimeProviderInner({ children }: { children: ReactNode }) {
 	const api = useApi();
 	const desktop = useDesktop();
 	const factory = useContext(NodesClientFactory);
@@ -118,11 +126,7 @@ export function WorkspaceRuntimeProvider({ children }: { children: ReactNode }) 
 	const attention = useAttention({ api, client, enabled: !!client });
 	useDesktopNotifications(desktop.bridge, client, attention);
 	const value: WorkspaceRuntime = { client, attention, ensureClient, hub, recentTerminals, editors };
-	return (
-		<WorkspaceRuntimeContext.Provider value={value}>
-			<MessageDraftsProvider>{children}</MessageDraftsProvider>
-		</WorkspaceRuntimeContext.Provider>
-	);
+	return <WorkspaceRuntimeContext.Provider value={value}>{children}</WorkspaceRuntimeContext.Provider>;
 }
 
 export function EnsureWorkspaceRuntime({ children }: { children: ReactNode }) {

@@ -208,7 +208,7 @@ Web pages keep one row down to 800. They first leave out who is here, then cut t
 ## Conversations and the composer
 
 - In the large conversation, thinking and tool calls fold into one closed row that says what runs. The docked one shows the last few calls. Errors stay visible in red.
-- A request of an agent is a card in the thread, never a dialog.
+- A request of an agent is a card in the thread, never a dialog. A Bot question (`bot_ask`) stands as the same question card directly after its `Worked` row in the chat, refreshes delivery status on `attention_updated`, and closes automatically when the owner sends a typed message in that chat.
 - A new agent starts as a draft in a tab, never in a dialog.
 - While a turn runs, a draft goes out as `Steer` or `Follow up`. Without a draft the button is `Stop`. `Stop` is the running state of the `Send` slot, not a second primary action.
 - After a crash the owner presses `Continue`. Open tool calls are never repeated by themselves.

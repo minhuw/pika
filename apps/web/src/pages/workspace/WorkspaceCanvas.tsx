@@ -20,7 +20,15 @@ import { SidebarColumn, type SidebarColumnState, SidebarFrameProvider } from "..
 import { tip, WorkspaceTooltips } from "../../nodes/chrome/Tooltips";
 import { WORKSPACE_ROOT } from "../../nodes/chrome/tokens";
 import { type AgentThreadState, agentLabel, type NodesClient, type NodesSnapshot, type NodeView } from "../../nodes/client";
-import { type AgentInfo, type AgentModelProviderCatalog, type Checkout, sanitize, type TerminalInfo } from "../../nodes/contract";
+import {
+	type AgentInfo,
+	type AgentModelProviderCatalog,
+	type AttentionResolveRequest,
+	type AttentionUpdated,
+	type Checkout,
+	sanitize,
+	type TerminalInfo,
+} from "../../nodes/contract";
 import type { EditorSnapshot, EditorStore } from "../../nodes/editor";
 import { BrowserTab } from "../../nodes/panes/BrowserTab";
 import { DesktopTab } from "../../nodes/panes/DesktopTab";
@@ -269,8 +277,9 @@ export interface WorkspaceMainCanvasProps {
 	selectMajorMode: (mode: MajorMode, target?: SelectMajorModeTarget) => void;
 	agentCtrl: ReturnType<typeof useAgentWorkspaceActions>;
 	botsCtrl: BotsWorkspaceController;
-	/** The live feed of what waits for the owner, for Bot Home. */
+	/** The live feed of what waits for the owner, for Bot Home and Bot chat. */
 	attention?: BotAttentionFeed;
+	onResolveAttention?: (itemId: string, req: AttentionResolveRequest) => Promise<unknown>;
 	/** Opens a document in Documents; missing where the server has none. */
 	onOpenDocument?: (docId: string) => void;
 	cloudCtrl: CloudConversationsController;
@@ -656,6 +665,7 @@ function MainCanvas(props: WorkspaceMainCanvasProps) {
 		agentCtrl,
 		botsCtrl,
 		attention,
+		onResolveAttention,
 		onOpenDocument,
 		cloudCtrl,
 		chatroomsCtrl,
@@ -691,6 +701,22 @@ function MainCanvas(props: WorkspaceMainCanvasProps) {
 			openLiveAgent(liveAgents, selectMajorMode, agentId);
 		},
 		[liveAgents, selectMajorMode],
+	);
+	const subscribeAttentionUpdated = useCallback(
+		(listener: (event: AttentionUpdated) => void) => (client ? client.onAttentionUpdated(listener) : () => {}),
+		[client],
+	);
+	const subscribeAttentionReconnect = useCallback(
+		(listener: () => void) => {
+			if (!client) return () => {};
+			let connected = client.getSnapshot().status === "open";
+			return client.subscribe(() => {
+				const next = client.getSnapshot().status === "open";
+				if (next && !connected) listener();
+				connected = next;
+			});
+		},
+		[client],
 	);
 
 	const fleetNodes: readonly FleetNodeItem[] = useMemo(
@@ -747,6 +773,8 @@ function MainCanvas(props: WorkspaceMainCanvasProps) {
 					cloudProviders={cloudCtrl.models?.providers ?? EMPTY_MODEL_PROVIDERS}
 					sseSupported={cloudCtrl.capabilities.has("sse")}
 					{...(attention ? { attention } : {})}
+					{...(client ? { onAttentionUpdated: subscribeAttentionUpdated, onAttentionReconnect: subscribeAttentionReconnect } : {})}
+					{...(onResolveAttention ? { onResolveAttention } : {})}
 					items={botsCtrl.botItems}
 					onLoadItem={botsCtrl.handleLoadBotItem}
 					onCreateItem={botsCtrl.handleCreateBotItem}

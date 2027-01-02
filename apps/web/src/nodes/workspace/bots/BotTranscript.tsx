@@ -35,6 +35,7 @@ export interface WorkedItem {
 export type TranscriptItem =
 	| { kind: "user"; key: string; entryId: number; text: string }
 	| { kind: "text"; key: string; entryId: number; text: string }
+	| { kind: "question"; key: string; entryId: number; itemId: string }
 	| { kind: "error"; key: string; entryId: number; text: string }
 	| { kind: "tool_error"; key: string; entryId: number; name: string; input?: string; text: string }
 	| { kind: "compaction"; key: string }
@@ -103,6 +104,17 @@ export function ownerTextOf(raw: CloudMessageEntry): string | undefined {
 	return entryRole(entry) === "user" ? textOf(entryBlocks(entry), "\n") : undefined;
 }
 
+function botAskItemId(output: string): string | undefined {
+	try {
+		const parsed: unknown = JSON.parse(output);
+		if (!parsed || typeof parsed !== "object") return undefined;
+		const id = (parsed as { itemId?: unknown }).itemId;
+		return typeof id === "string" && id.trim() ? id.trim() : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
 interface OpenFold {
 	item: WorkedItem;
 	start: number | undefined;
@@ -163,11 +175,15 @@ export function buildTranscript(entries: readonly CloudMessageEntry[]): Transcri
 				if (call) call.fold.item.steps = call.fold.item.steps.filter((step) => step !== call.step);
 				const input = call?.step.input;
 				show({ kind: "tool_error", key, entryId: entry.id, name, text: output, ...(input ? { input } : {}) });
-			} else if (call) {
-				if (output) call.step.output = output;
-				if (at !== undefined) call.fold.end = Math.max(call.fold.end ?? at, at);
 			} else {
-				foldFor(entry.id, at).item.steps.push({ kind: "tool", key, name, ...(output ? { output } : {}) });
+				if (call) {
+					if (output) call.step.output = output;
+					if (at !== undefined) call.fold.end = Math.max(call.fold.end ?? at, at);
+				} else {
+					foldFor(entry.id, at).item.steps.push({ kind: "tool", key, name, ...(output ? { output } : {}) });
+				}
+				const questionId = name === "bot_ask" ? botAskItemId(output) : undefined;
+				if (questionId) show({ kind: "question", key: `${key}-question`, entryId: entry.id, itemId: questionId });
 			}
 			workSince = at;
 			continue;
@@ -270,7 +286,13 @@ function WorkedRow({ item }: { item: WorkedItem }) {
 	);
 }
 
-function TranscriptRow({ item }: { item: TranscriptItem }): ReactNode {
+function TranscriptRow({
+	item,
+	renderQuestion,
+}: {
+	item: TranscriptItem;
+	renderQuestion?: ((itemId: string) => ReactNode) | undefined;
+}): ReactNode {
 	switch (item.kind) {
 		case "user":
 			return <OwnerBubble text={item.text} data-bot-chat-entry-id={item.entryId} />;
@@ -280,6 +302,8 @@ function TranscriptRow({ item }: { item: TranscriptItem }): ReactNode {
 					<Markdown text={item.text} />
 				</div>
 			);
+		case "question":
+			return renderQuestion ? renderQuestion(item.itemId) : null;
 		case "worked":
 			return <WorkedRow item={item} />;
 		case "tool_error":
@@ -330,6 +354,8 @@ export interface BotTranscriptProps {
 	/** The Agents this client knows, by agent id, for live links in an answer. */
 	liveAgents?: ReadonlyMap<string, LiveAgentRef>;
 	onOpenAgent?: (nodeId: string, agentId: string) => void;
+	/** Renders a `bot_ask` question card inline in the transcript by its `AttentionItem` id. */
+	renderQuestion?: (itemId: string) => ReactNode;
 	children?: ReactNode;
 }
 
@@ -345,6 +371,7 @@ export function BotTranscript({
 	lastError,
 	liveAgents,
 	onOpenAgent,
+	renderQuestion,
 	children,
 }: BotTranscriptProps) {
 	const items = useMemo(() => buildTranscript(entries), [entries]);
@@ -402,7 +429,7 @@ export function BotTranscript({
 						</p>
 					)}
 					{items.map((item) => (
-						<TranscriptRow key={item.key} item={item} />
+						<TranscriptRow key={item.key} item={item} renderQuestion={renderQuestion} />
 					))}
 					{pendingText && <OwnerBubble text={pendingText} data-bot-chat-optimistic="" />}
 					{streamingText && (

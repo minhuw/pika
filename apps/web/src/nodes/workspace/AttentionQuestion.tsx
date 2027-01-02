@@ -17,7 +17,8 @@ import {
 	type QuestionUnused,
 	sanitize,
 } from "../contract";
-import { type AnswerToQuestion, isWriting, type TypedAnswers, useMessageDrafts } from "../message-drafts";
+import { isWriting, type TypedAnswers, useMessageDrafts } from "../message-drafts";
+import { draftMatchesRecordedAnswers, normalizedAnswerForQuestion } from "../useAttention";
 import { EMPTY_QUESTION_DRAFT, QuestionCard } from "./QuestionCard";
 
 const ATTENTION_DRAFT_SCOPE = "attention";
@@ -62,6 +63,8 @@ export interface AttentionQuestionProps {
 	shownTitle?: string | undefined;
 	/** Fires when the owner has or clears unsent typed words (for drawer discard guards). */
 	onDirtyChange?: ((dirty: boolean) => void) | undefined;
+	/** Called after Send answer, Dismiss, or dismissing a lost card completes (e.g. to focus the chat composer). */
+	onSettled?: (() => void) | undefined;
 	className?: string;
 }
 
@@ -89,18 +92,6 @@ function toAskUserQuestion(question: Question, index: number): AskUserQuestion {
 			...(optIdx === 0 ? { recommended: true } : {}),
 		})),
 	};
-}
-
-function answerForQuestion(question: Question, draft: AnswerToQuestion | undefined): string {
-	if (!draft) return "";
-	if (question.options.length === 0) return draft.otherText.trim();
-	if (draft.otherActive) return draft.otherText.trim();
-	if (draft.selected.length > 0) {
-		const idx = Number(draft.selected[0]);
-		const opt = Number.isInteger(idx) ? question.options[idx] : undefined;
-		return opt ? sanitize(opt.label).trim() : "";
-	}
-	return "";
 }
 
 export function answeredFromLabel(from: string | null | undefined): string {
@@ -207,6 +198,7 @@ export function AttentionQuestion({
 	onRetry,
 	shownTitle,
 	onDirtyChange,
+	onSettled,
 	className,
 }: AttentionQuestionProps) {
 	const kept = useMessageDrafts()?.answers;
@@ -276,15 +268,31 @@ export function AttentionQuestion({
 	useEffect(() => () => clearTimeout(copiedTimerRef.current), []);
 
 	const shownItem = localLostItem ?? item;
-	const isLost = lost || localLostItem !== null;
+	const hasTypedWords = useMemo(
+		() => Object.values(typed.answers).some((entry) => entry.otherText.trim().length > 0),
+		[typed.answers],
+	);
+	const matchesRecordedAnswers = useMemo(
+		() => shownItem.state !== "open" && draftMatchesRecordedAnswers(shownItem, typed.answers),
+		[shownItem, typed.answers],
+	);
+	useEffect(() => {
+		if (!matchesRecordedAnswers || Object.keys(typed.answers).length === 0) return;
+		clearTimeout(composingWriteRef.current);
+		composingWriteRef.current = undefined;
+		typedRef.current = NO_ANSWERS;
+		setTyped(NO_ANSWERS);
+		kept?.remove(ATTENTION_DRAFT_SCOPE, item.itemId);
+	}, [item.itemId, kept, matchesRecordedAnswers, typed.answers]);
+	const isLost = lost || localLostItem !== null || (shownItem.state !== "open" && hasTypedWords && !matchesRecordedAnswers);
 	const wasLostRef = useRef(isLost);
 	useEffect(() => {
 		const wasLost = wasLostRef.current;
 		wasLostRef.current = isLost;
-		if (!wasLost && isLost && typeof cardRef.current?.scrollIntoView === "function") {
+		if (!wasLost && isLost && from !== "chat" && typeof cardRef.current?.scrollIntoView === "function") {
 			cardRef.current.scrollIntoView({ block: "nearest" });
 		}
-	}, [isLost]);
+	}, [from, isLost]);
 	const questions = useMemo(() => questionsOfItem(shownItem), [shownItem]);
 	const askQuestions = useMemo(() => questions.map(toAskUserQuestion), [questions]);
 	const hideFirstPrompt = useMemo(
@@ -293,12 +301,8 @@ export function AttentionQuestion({
 	);
 
 	const currentAnswers = useMemo(
-		() => questions.map((q, idx) => answerForQuestion(q, typed.answers[String(idx)])),
+		() => questions.map((q, idx) => normalizedAnswerForQuestion(q, typed.answers[String(idx)])),
 		[questions, typed.answers],
-	);
-	const hasTypedWords = useMemo(
-		() => Object.values(typed.answers).some((entry) => entry.otherText.trim().length > 0),
-		[typed.answers],
 	);
 	const isOpen = !isLost && shownItem.state === "open";
 	const dirty = isOpen && hasTypedWords;
@@ -332,7 +336,7 @@ export function AttentionQuestion({
 			>
 				<span className="min-w-0 [overflow-wrap:anywhere]">{loadError}</span>
 				{onRetry && (
-					<Button type="button" variant="ghost" size="xs" onClick={onRetry} data-question-retry="">
+					<Button type="button" variant="ghost" size="xs" className="max-sm:h-11 max-sm:px-3" onClick={onRetry} data-question-retry="">
 						Retry
 					</Button>
 				)}
@@ -354,7 +358,7 @@ export function AttentionQuestion({
 
 	const submitAnswer = async () => {
 		if (!onResolve || busy) return;
-		const answers = questions.map((q, idx) => answerForQuestion(q, typedRef.current.answers[String(idx)]));
+		const answers = questions.map((q, idx) => normalizedAnswerForQuestion(q, typedRef.current.answers[String(idx)]));
 		if (answers.length !== questions.length || answers.some((a) => !a)) return;
 		setBusyAction("answer");
 		setActionError(null);
@@ -364,11 +368,19 @@ export function AttentionQuestion({
 			await onResolve(item.itemId, { action: "answer", answers, from });
 			clearDraft();
 			setSubmittedOwnAnswers(null);
+			onSettled?.();
 		} catch (error) {
 			const winner = extractConflictItem(error);
 			if (winner) {
-				setLocalLostItem(winner);
-				setActionError(null);
+				if (draftMatchesRecordedAnswers(winner, typedRef.current.answers)) {
+					clearDraft();
+					setSubmittedOwnAnswers(null);
+					setActionError(null);
+					onSettled?.();
+				} else {
+					setLocalLostItem(winner);
+					setActionError(null);
+				}
 			} else {
 				setActionError(formatResolveError(error));
 			}
@@ -387,6 +399,7 @@ export function AttentionQuestion({
 			await onResolve(item.itemId, { action: "dismiss" });
 			clearDraft();
 			setSubmittedOwnAnswers(null);
+			onSettled?.();
 		} catch (error) {
 			const winner = extractConflictItem(error);
 			if (winner) {
@@ -415,6 +428,7 @@ export function AttentionQuestion({
 		setSubmittedOwnAnswers(null);
 		setActionError(null);
 		onForget?.(item.itemId);
+		onSettled?.();
 	};
 
 	const handleKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
@@ -437,10 +451,14 @@ export function AttentionQuestion({
 		}
 	};
 
-	// Lost 409 state: show winner + place + own unsent words with Copy, and Dismiss (forgets locally).
+	// Lost 409 state (or closed elsewhere while unsent words exist): show winner + place + own unsent words with Copy, and Dismiss.
 	// Static lost snapshots never refresh delivery, so omit transient "Sending" (`pending`).
 	if (isLost) {
-		const ownList = currentAnswers.some((a) => a.length > 0) ? currentAnswers : (submittedOwnAnswers ?? []);
+		const ownList = currentAnswers.some((a) => a.length > 0)
+			? currentAnswers
+			: submittedOwnAnswers && submittedOwnAnswers.length > 0
+				? submittedOwnAnswers
+				: questions.map((_, idx) => typed.answers[String(idx)]?.otherText.trim() ?? "");
 		const ownCopyText = formatOwnAnswersForCopy(questions, ownList);
 		const delivery = shownItem.delivery === "pending" ? null : deliveryMeta(shownItem.delivery);
 		const resolved = shownItem.state === "resolved";
@@ -488,7 +506,14 @@ export function AttentionQuestion({
 					<div className="space-y-1 border-t border-line pt-2" data-question-own-unsent="">
 						<div className="flex items-center justify-between gap-2">
 							<span className="text-meta font-medium text-muted">Your answer was not sent</span>
-							<Button type="button" variant="secondary" size="xs" onClick={() => void copyOwnWords(ownCopyText)} data-question-copy="">
+							<Button
+								type="button"
+								variant="secondary"
+								size="xs"
+								className="max-sm:h-11 max-sm:px-3"
+								onClick={() => void copyOwnWords(ownCopyText)}
+								data-question-copy=""
+							>
 								{copied ? "Copied" : "Copy"}
 							</Button>
 						</div>
@@ -499,7 +524,14 @@ export function AttentionQuestion({
 				)}
 
 				<div>
-					<Button type="button" variant="ghost" size={btnSize} onClick={handleForget} data-attention-action="dismiss">
+					<Button
+						type="button"
+						variant="ghost"
+						size={btnSize}
+						className="max-sm:h-11 max-sm:px-3"
+						onClick={handleForget}
+						data-attention-action="dismiss"
+					>
 						Dismiss
 					</Button>
 				</div>
@@ -580,7 +612,7 @@ export function AttentionQuestion({
 						type="button"
 						variant="default"
 						size={btnSize}
-						className={compact ? "max-sm:h-11 max-sm:px-3" : undefined}
+						className="max-sm:h-11 max-sm:px-3"
 						disabled={!canSubmit}
 						aria-busy={busyAction === "answer"}
 						onClick={() => void submitAnswer()}
@@ -592,7 +624,7 @@ export function AttentionQuestion({
 						type="button"
 						variant="ghost"
 						size={btnSize}
-						className={compact ? "max-sm:h-11 max-sm:px-3" : undefined}
+						className="max-sm:h-11 max-sm:px-3"
 						disabled={busy}
 						aria-busy={busyAction === "dismiss"}
 						onClick={requestDismiss}
@@ -615,6 +647,7 @@ export function AttentionQuestion({
 							type="button"
 							variant="ghost"
 							size="xs"
+							className="max-sm:h-11 max-sm:px-3"
 							disabled={busy}
 							onClick={() => void (lastAction === "dismiss" ? performDismiss() : submitAnswer())}
 							data-question-retry=""

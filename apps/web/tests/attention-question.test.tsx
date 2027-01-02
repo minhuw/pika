@@ -946,4 +946,318 @@ describe("AttentionQuestion", () => {
 		expect(container.querySelector('[data-bot-need-resolved-delivery="held"]')?.textContent).toBe("Bot is paused");
 		expect(container.textContent).toContain("Rotate");
 	});
+
+	it("shows a question answered elsewhere as a lost card when unsent words exist, and drops it without unsent words", async () => {
+		const device = createMemoryDevice();
+		const outbox = new Outbox(device);
+		const drafts = new MessageDrafts(outbox);
+		const stop = drafts.connect();
+		await drafts.ready();
+
+		const qWithWords = makeQuestionItem({
+			itemId: "ask_closed_with_words",
+			id: "ask_closed_with_words",
+			title: "Pin 4.60 or upgrade?",
+			questions: [{ question: "Pin 4.60 or upgrade?", options: [{ label: "Pin 4.60" }, { label: "Upgrade" }] }],
+		});
+		const qWithoutWords = makeQuestionItem({
+			itemId: "ask_closed_no_words",
+			id: "ask_closed_no_words",
+			title: "Run nightly sweep?",
+			questions: [{ question: "Run nightly sweep?", options: [{ label: "Yes" }, { label: "No" }] }],
+		});
+		const winner: AttentionItem = {
+			...qWithWords,
+			state: "resolved",
+			attentionSeq: 12,
+			answers: ["Pin 4.60"],
+			answeredFrom: "phone",
+			delivery: "delivered",
+			resolvedAt: NOW,
+		};
+
+		// Owner has typed unsent words on qWithWords, and only tapped a radio option (no words) on qWithoutWords.
+		drafts.answers.write("attention", "ask_closed_with_words", {
+			answers: { "0": { selected: [], otherActive: true, otherText: "Hold off until Windows trace lands" } },
+			note: "",
+			noteOpen: false,
+		});
+		drafts.answers.write("attention", "ask_closed_no_words", {
+			answers: { "0": { selected: ["0"], otherActive: false, otherText: "" } },
+			note: "",
+			noteOpen: false,
+		});
+
+		const listeners = new Set<(event: AttentionUpdated) => void>();
+		const client: AttentionClientLike = {
+			attentionSeq: 5,
+			getSnapshot: () => ({ status: "open" }),
+			onAttentionUpdated: (fn) => {
+				listeners.add(fn);
+				return () => listeners.delete(fn);
+			},
+		};
+		let callCount = 0;
+		const getAttention = vi.fn(async (id: string) => ({ item: id === "ask_closed_with_words" ? winner : qWithoutWords }));
+		const api: AttentionApiLike = {
+			attention: vi.fn(async (params): Promise<AttentionListResponse> => {
+				callCount += 1;
+				if (callCount === 1) return { attentionSeq: 5, items: [qWithWords, qWithoutWords] };
+				if (params?.sinceSeq === 5) {
+					return {
+						attentionSeq: 12,
+						items: [],
+						closed: [
+							{
+								itemId: "ask_closed_with_words",
+								kind: "bot_question",
+								convId: "cc_1",
+								botId: "bot_1",
+								closedState: "resolved",
+								attentionSeq: 11,
+								closedAt: NOW,
+							},
+							{
+								itemId: "ask_closed_no_words",
+								kind: "bot_question",
+								convId: "cc_1",
+								botId: "bot_1",
+								closedState: "resolved",
+								attentionSeq: 12,
+								closedAt: NOW,
+							},
+						],
+					};
+				}
+				return { attentionSeq: 12, items: [] };
+			}),
+			resolveAttention: vi.fn(async () => ({ ok: true, attentionSeq: 13, item: winner })),
+			ackAttention: vi.fn(async (seq) => ({ ok: true, ackedSeq: seq })),
+			getAttention,
+		};
+
+		const wrapper = ({ children }: { children: React.ReactNode }) => (
+			<MessageDraftsContext.Provider value={drafts}>{children}</MessageDraftsContext.Provider>
+		);
+		const { result } = renderHook(() => useAttention({ api, client, enabled: true }), { wrapper });
+		await waitFor(() => expect(result.current.openItems).toHaveLength(2));
+
+		// Another device answers both questions; attention_updated triggers delta sync.
+		act(() => {
+			for (const listener of listeners) {
+				listener({
+					type: "attention_updated",
+					attentionSeq: 12,
+					updatedAt: NOW,
+					itemId: "ask_closed_no_words",
+					kind: "bot_question",
+					state: "resolved",
+				});
+			}
+		});
+
+		await waitFor(() => expect(result.current.openItems).toEqual([]));
+		await waitFor(() => expect(result.current.lost).toHaveLength(1));
+		expect(result.current.openCount).toBe(0);
+		expect(result.current.lost[0]?.item.itemId).toBe("ask_closed_with_words");
+		expect(result.current.lost[0]?.item.answers).toEqual(["Pin 4.60"]);
+		expect(getAttention).toHaveBeenCalledTimes(1);
+		expect(getAttention).toHaveBeenCalledWith("ask_closed_with_words");
+
+		// Renders as a lost card in Bot Home with the winner, place, own words, Copy, and Dismiss.
+		const forgetSpy = vi.fn((id: string) => result.current.forget(id));
+		const botNeeds = selectBotNeeds(
+			{
+				items: result.current.items,
+				lost: result.current.lost,
+				loading: false,
+				error: null,
+				unsupported: false,
+				refresh: vi.fn(),
+				forget: forgetSpy,
+			},
+			{ id: "bot_1", openNeedsCount: 0 },
+		);
+		const view = render(
+			<MessageDraftsContext.Provider value={drafts}>
+				<BotNeedList
+					items={botNeeds.items}
+					automations={[]}
+					canRun
+					now={NOW}
+					onResolveNeed={vi.fn(async () => {})}
+					onForgetNeed={forgetSpy}
+					onOpenConversation={vi.fn()}
+				/>
+			</MessageDraftsContext.Provider>,
+		);
+
+		await waitFor(() => expect(view.getByRole("status").textContent).toContain("Already answered"));
+		expect(view.getByText("Pin 4.60")).toBeTruthy();
+		expect(view.getByText("Answered on the phone")).toBeTruthy();
+		expect(view.getByText("Your answer was not sent")).toBeTruthy();
+		expect(view.getByText("Hold off until Windows trace lands")).toBeTruthy();
+
+		fireEvent.click(view.getByRole("button", { name: "Dismiss" }));
+		expect(forgetSpy).toHaveBeenCalledWith("ask_closed_with_words");
+		expect(drafts.answers.read("attention", "ask_closed_with_words")).toBeUndefined();
+
+		view.unmount();
+		stop();
+		drafts.dispose();
+		outbox.dispose();
+	});
+
+	it("restores a closed question with unsent words as a lost card after a reload with a fresh MessageDrafts", async () => {
+		const device = createMemoryDevice();
+		const outbox1 = new Outbox(device);
+		const drafts1 = new MessageDrafts(outbox1);
+		const stop1 = drafts1.connect();
+		await drafts1.ready();
+
+		drafts1.answers.write("attention", "ask_reload_lost", {
+			answers: { "0": { selected: [], otherActive: true, otherText: "Keep 4.60 until Monday" } },
+			note: "",
+			noteOpen: false,
+		});
+		await new Promise((resolve) => setTimeout(resolve, 25));
+		stop1();
+		drafts1.dispose();
+		outbox1.dispose();
+
+		// Fresh MessageDrafts over the same storage (simulates reload; nobody called answers.read yet).
+		const outbox2 = new Outbox(device);
+		const drafts2 = new MessageDrafts(outbox2);
+		const stop2 = drafts2.connect();
+		await drafts2.ready();
+
+		const winner = makeQuestionItem({
+			itemId: "ask_reload_lost",
+			id: "ask_reload_lost",
+			state: "resolved",
+			attentionSeq: 14,
+			questions: [{ question: "Pin 4.60?", options: [{ label: "Yes" }, { label: "No" }] }],
+			answers: ["Yes"],
+			answeredFrom: "phone",
+			delivery: "delivered",
+			resolvedAt: NOW,
+		});
+		const getAttention = vi.fn(async () => ({ item: winner }));
+		const api: AttentionApiLike = {
+			attention: vi.fn(async (): Promise<AttentionListResponse> => ({ attentionSeq: 14, items: [] })),
+			resolveAttention: vi.fn(async () => ({ ok: true, attentionSeq: 15, item: winner })),
+			ackAttention: vi.fn(async (seq) => ({ ok: true, ackedSeq: seq })),
+			getAttention,
+		};
+
+		const wrapper = ({ children }: { children: React.ReactNode }) => (
+			<MessageDraftsContext.Provider value={drafts2}>{children}</MessageDraftsContext.Provider>
+		);
+		const { result, unmount } = renderHook(() => useAttention({ api, enabled: true }), { wrapper });
+
+		await waitFor(() => expect(getAttention).toHaveBeenCalledWith("ask_reload_lost"));
+		await waitFor(() => expect(result.current.lost).toHaveLength(1));
+		expect(result.current.lost[0]?.item.itemId).toBe("ask_reload_lost");
+
+		unmount();
+		stop2();
+		drafts2.dispose();
+		outbox2.dispose();
+	});
+
+	it("clears the draft and shows the normal closed card when the recorded answer equals the owner's own draft", async () => {
+		const device = createMemoryDevice();
+		const outbox = new Outbox(device);
+		const drafts = new MessageDrafts(outbox);
+		const stop = drafts.connect();
+		await drafts.ready();
+
+		const closedSame = makeQuestionItem({
+			itemId: "ask_same_sent",
+			id: "ask_same_sent",
+			state: "resolved",
+			attentionSeq: 15,
+			questions: [
+				{ question: "Which version?", options: [{ label: "Pin 4.60" }, { label: "Stay on 4.61" }] },
+				{ question: "Any extra note?", options: [{ label: "None" }, { label: "Later" }] },
+			],
+			answers: ["Pin 4.60", "Wait for Windows trace"],
+			answeredFrom: "chat",
+			delivery: "delivered",
+			resolvedAt: NOW,
+		});
+		// Same normal-form answers with surrounding whitespace (e.g. reply was lost or page reloaded while sending).
+		drafts.answers.write("attention", "ask_same_sent", {
+			answers: {
+				"0": { selected: ["0"], otherActive: false, otherText: "" },
+				"1": { selected: [], otherActive: true, otherText: "  Wait for Windows trace  " },
+			},
+			note: "",
+			noteOpen: false,
+		});
+
+		const api: AttentionApiLike = {
+			attention: vi.fn(async (): Promise<AttentionListResponse> => ({ attentionSeq: 15, items: [] })),
+			resolveAttention: vi.fn(async () => ({ ok: true, attentionSeq: 16, item: closedSame })),
+			ackAttention: vi.fn(async (seq) => ({ ok: true, ackedSeq: seq })),
+			getAttention: vi.fn(async () => ({ item: closedSame })),
+		};
+		const wrapper = ({ children }: { children: React.ReactNode }) => (
+			<MessageDraftsContext.Provider value={drafts}>{children}</MessageDraftsContext.Provider>
+		);
+		const { result, unmount } = renderHook(() => useAttention({ api, enabled: true }), { wrapper });
+		await waitFor(() => expect(api.getAttention).toHaveBeenCalledWith("ask_same_sent"));
+		await waitFor(() => expect(drafts.answers.read("attention", "ask_same_sent")).toBeUndefined());
+		expect(result.current.lost).toEqual([]);
+		unmount();
+
+		// Also verify AttentionQuestion directly (e.g. closed card opened in chat while matching draft still exists).
+		drafts.answers.write("attention", "ask_same_sent", {
+			answers: {
+				"0": { selected: ["0"], otherActive: false, otherText: "" },
+				"1": { selected: [], otherActive: true, otherText: "  Wait for Windows trace  " },
+			},
+			note: "",
+			noteOpen: false,
+		});
+		const view = render(
+			<MessageDraftsContext.Provider value={drafts}>
+				<AttentionQuestion item={closedSame} from="chat" />
+			</MessageDraftsContext.Provider>,
+		);
+		await waitFor(() => expect(drafts.answers.read("attention", "ask_same_sent")).toBeUndefined());
+		expect(view.queryByText("Already answered")).toBeNull();
+		expect(view.queryByText("Your answer was not sent")).toBeNull();
+		expect(view.getByText("Answered in the chat")).toBeTruthy();
+
+		view.unmount();
+		stop();
+		drafts.dispose();
+		outbox.dispose();
+	});
+
+	it("does not call scrollIntoView when a chat question card becomes lost", async () => {
+		const scrollSpy = vi.fn();
+		Object.defineProperty(HTMLElement.prototype, "scrollIntoView", { configurable: true, value: scrollSpy });
+		const item = makeQuestionItem({
+			itemId: "ask_no_scroll_chat",
+			questions: [{ question: "Pin 4.60?", options: [{ label: "Yes" }, { label: "No" }] }],
+		});
+		const winner: AttentionItem = {
+			...item,
+			state: "resolved",
+			answers: ["Yes"],
+			answeredFrom: "phone",
+			delivery: "delivered",
+			resolvedAt: NOW,
+		};
+		const onResolve = vi.fn(async () => {
+			throw new ApiError(409, "already closed", { error: "already_answered", details: { item: winner } });
+		});
+		render(<AttentionQuestion item={item} from="chat" onResolve={onResolve} />);
+		fireEvent.click(screen.getByText("No"));
+		fireEvent.click(screen.getByRole("button", { name: "Send answer" }));
+		await waitFor(() => expect(screen.getByText("Already answered")).toBeTruthy());
+		expect(scrollSpy).not.toHaveBeenCalled();
+	});
 });

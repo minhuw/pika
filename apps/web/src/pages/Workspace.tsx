@@ -1825,6 +1825,7 @@ function NodesWorkspaceContent({ routeView, documentsEnabled }: { routeView: Wor
 							agentCtrl={agentCtrl}
 							botsCtrl={botsCtrl}
 							{...(botAttention ? { attention: botAttention } : {})}
+							onResolveAttention={attentionCtrl.resolve}
 							{...(documentsEnabled ? { onOpenDocument: (docId: string) => navigate(documentWorkspaceUrl(docId)) } : {})}
 							cloudCtrl={cloudCtrl}
 							chatroomsCtrl={chatroomsCtrl}
