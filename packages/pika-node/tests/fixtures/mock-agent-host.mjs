@@ -160,6 +160,35 @@ function handlePrompt(text, reqId) {
 		if (reqId) send({ type: "command_reply", reqId, ok: true, data: { waiting: uiId } });
 		return;
 	}
+	if (text.startsWith("TRIGGER_ASK_USER")) {
+		const uiId = text.slice("TRIGGER_ASK_USER".length).trim() || "ask-1";
+		const req = {
+			id: uiId,
+			method: "ask_user",
+			title: "Which branch?",
+			createdAt: Date.now(),
+			payload: {
+				questions: [
+					{
+						id: "q1",
+						prompt: "Which branch?",
+						kind: "single",
+						options: [
+							{ id: "opt1", label: "main" },
+							{ id: "opt2", label: "feature" },
+						],
+						allowOther: true,
+					},
+				],
+			},
+		};
+		pendingUi = { id: uiId, method: "ask_user", reqId, fromInitialPrompt: !reqId };
+		send({ type: "status", runState: "waiting_input", leafId });
+		send({ type: "ui_request", request: req });
+		send({ type: "event", event: { type: "extension_ui_request", agentId: init.agentId, request: req }, leafId });
+		if (reqId) send({ type: "command_reply", reqId, ok: true, data: { waiting: uiId } });
+		return;
+	}
 	if (text.startsWith("HANG_WITH_TOOL_CALL ")) {
 		const toolCallId = text.slice("HANG_WITH_TOOL_CALL ".length).trim() || "tc-1";
 		appendEntry({ type: "message", message: { role: "user", content: text } });
@@ -702,8 +731,10 @@ process.on("message", (msg) => {
 	if (msg.type === "ui_response") {
 		if (pendingUi && pendingUi.id === msg.requestId) {
 			const fromInitial = Boolean(pendingUi.fromInitialPrompt);
+			const isAskUser = pendingUi.method === "ask_user";
 			if (pendingUi.inTurn) send({ type: "status", runState: "running", leafId, activeDescendants });
 			pendingUi = null;
+			if (isAskUser) send({ type: "ui_request_closed", requestId: msg.requestId });
 			send({ type: "event", event: { type: "turn_end", agentId: init.agentId, response: msg.response }, leafId });
 			send({ type: "status", runState: "idle", leafId, activeDescendants });
 			if (fromInitial) send({ type: "initial_prompt_done" });

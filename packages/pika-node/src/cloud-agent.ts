@@ -670,6 +670,11 @@ export interface CloudAgentEventFrame {
 	opId?: string;
 	/** Structured turn usage parsed by `parse_cloud_agent_event_usage` (`ws_hub/lifecycle.rs`). */
 	usage?: CloudAgentEventUsage;
+	/** Agent question events (`question_asked`/`question_closed`). */
+	requestId?: string;
+	questions?: unknown;
+	answers?: string[];
+	from?: string;
 }
 
 /**
@@ -909,6 +914,13 @@ export function buildCloudAgentEventFrameFromTransition(
 		typeof payload.admissionId === "string" && payload.admissionId.length > 0 ? payload.admissionId : undefined;
 	const opId = typeof payload.opId === "string" && payload.opId.length > 0 ? payload.opId : undefined;
 	const usage = parseCloudAgentEventUsage(payload.usage);
+	const requestId =
+		typeof payload.requestId === "string" && payload.requestId.length > 0 ? payload.requestId : undefined;
+	const questions = Array.isArray(payload.questions) ? payload.questions : undefined;
+	const answers = Array.isArray(payload.answers)
+		? payload.answers.filter((value): value is string => typeof value === "string")
+		: undefined;
+	const from = typeof payload.from === "string" && payload.from.length > 0 ? payload.from : undefined;
 
 	return {
 		type: "cloud_agent.event",
@@ -927,6 +939,10 @@ export function buildCloudAgentEventFrameFromTransition(
 		...(admissionId ? { admissionId } : {}),
 		...(opId ? { opId } : {}),
 		...(usage ? { usage } : {}),
+		...(requestId ? { requestId } : {}),
+		...(questions ? { questions } : {}),
+		...(answers ? { answers } : {}),
+		...(from ? { from } : {}),
 	};
 }
 

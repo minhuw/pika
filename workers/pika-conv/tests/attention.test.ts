@@ -1082,6 +1082,125 @@ describe("Commit 2: Unified AttentionItem projections & Bot need/memory proposal
 		});
 	});
 
+	it("bot_ask names its limits in the schema and in an invalid-args error", async () => {
+		let edgeCalls = 0;
+		const host: CloudToolHost = {
+			env: {
+				...typedEnv,
+				PIKA_EDGE: {
+					fetch: async () => {
+						edgeCalls++;
+						return new Response(JSON.stringify({ ok: true, itemId: "ask_limit", state: "open" }), {
+							status: 200,
+							headers: { "content-type": "application/json" },
+						});
+					},
+				} as unknown as Env,
+			} as unknown as Env,
+			uid: "alice",
+			conversationId: "cc_unit_att_limits",
+			now: () => 1_750_000_000_000,
+			getDataAccessMode: () => "unrestricted",
+			setDataAccessMode: async () => {},
+			getToolsConfig: () => ({ memory: true, web: false, mcp: false, browser: false }),
+			getPinnedLanguage: () => null,
+			getServiceBindingBudget: () => new ServiceBindingBudget(),
+			getProjectedContextBytes: async () => 0,
+			resolveMagpieCloud: async () => null,
+			resolveRemoteMcpServers: async () => [],
+			getOwnerKind: () => "bot_persistent",
+			getBotId: () => "bot_unit_1",
+			getToolEffect: () => "allow",
+		};
+		const botAsk = createBotAskTool(host);
+		expect(botAsk.description).toContain("1000 characters");
+		expect(botAsk.description).toContain("80 characters");
+		expect(botAsk.description).toContain("160 characters");
+		const params = botAsk.parameters as {
+			properties?: {
+				questions?: {
+					minItems?: number;
+					maxItems?: number;
+					items?: {
+						properties?: {
+							question?: { maxLength?: number };
+							options?: {
+								minItems?: number;
+								maxItems?: number;
+								items?: { properties?: Record<string, { maxLength?: number }> };
+							};
+						};
+					};
+				};
+			};
+		};
+		const questions = params.properties?.questions;
+		expect(questions?.minItems).toBe(1);
+		expect(questions?.maxItems).toBe(3);
+		expect(questions?.items?.properties?.question?.maxLength).toBe(1_000);
+		expect(questions?.items?.properties?.options?.minItems).toBe(2);
+		expect(questions?.items?.properties?.options?.maxItems).toBe(4);
+		expect(questions?.items?.properties?.options?.items?.properties?.label?.maxLength).toBe(80);
+		expect(questions?.items?.properties?.options?.items?.properties?.detail?.maxLength).toBe(160);
+
+		const invalid: Array<[Record<string, unknown>, string]> = [
+			[
+				{ questions: [{ question: "q".repeat(1_001), options: [{ label: "a" }, { label: "b" }] }] },
+				"questions[0].question is 1001 characters; the limit is 1000.",
+			],
+			[
+				{ questions: [{ question: "Which?", options: [{ label: "l".repeat(81) }, { label: "b" }] }] },
+				"questions[0].options[0].label is 81 characters; the limit is 80.",
+			],
+			[
+				{
+					questions: [
+						{ question: "Which?", options: [{ label: "a" }, { label: "b" }, { label: "c", detail: "d".repeat(212) }] },
+					],
+				},
+				"questions[0].options[2].detail is 212 characters; the limit is 160.",
+			],
+			[
+				{ questions: [{ question: "Which?", options: [{ label: "main" }, { label: "main" }] }] },
+				"questions[0].options[1].label is the same as questions[0].options[0].label; labels must differ.",
+			],
+			[
+				{
+					questions: Array.from({ length: 4 }, () => ({
+						question: "Which?",
+						options: [{ label: "a" }, { label: "b" }],
+					})),
+				},
+				"questions is 4 entries; the limit is 3.",
+			],
+			[{ questions: [] }, "questions is 0 entries; the minimum is 1."],
+			[
+				{ questions: [{ question: "Which?", options: [{ label: "a" }] }] },
+				"questions[0].options is 1 entries; the minimum is 2.",
+			],
+			[
+				{
+					questions: [
+						{
+							question: "Which?",
+							options: [{ label: "a" }, { label: "b" }, { label: "c" }, { label: "d" }, { label: "e" }],
+						},
+					],
+				},
+				"questions[0].options is 5 entries; the limit is 4.",
+			],
+		];
+		for (const [args, message] of invalid) {
+			const res = (await botAsk.execute(args as never, { taskId: 11 } as never, {} as never)) as {
+				isError?: boolean;
+				output: Array<{ text: string }>;
+			};
+			expect(res.isError).toBe(true);
+			expect(res.output[0]?.text).toBe(`Invalid bot_ask parameters: ${message}`);
+		}
+		expect(edgeCalls).toBe(0);
+	});
+
 	it("bot_item sends only its named fields", async () => {
 		expect(getToolReplaySafety("bot_item")).toBe("safe");
 		const calls: Array<{ url: string; body: Record<string, unknown> }> = [];

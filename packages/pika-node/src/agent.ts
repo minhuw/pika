@@ -54,6 +54,8 @@ import {
 	type AgentSlashCommand,
 	type AgentTelemetrySnapshot,
 	type AgentUIResponse,
+	type AskUserAnswer,
+	type AskUserQuestion,
 	type Checkout,
 	type FailedTurn,
 	type InterruptedByRestart,
@@ -659,6 +661,39 @@ function parseTelemetrySummary(raw: string | null | undefined): PersistedTelemet
 	}
 }
 
+export interface AgentQuestion {
+	question: string;
+	options: Array<{ label: string; detail?: string }>;
+}
+
+export interface AgentQuestionClose {
+	answers?: string[];
+	from?: string;
+}
+
+interface AskedQuestionState {
+	requestId: string;
+	questions: AgentQuestion[];
+	payloadQuestions: AskUserQuestion[];
+	answerSent?: { answers?: string[]; from: string };
+}
+
+/** Maps an `ask_user` UI response to one plain answer per payload question, in order. */
+function askUserAnswerTexts(
+	payloadQuestions: readonly AskUserQuestion[],
+	answers: readonly AskUserAnswer[],
+): string[] {
+	const byId = new Map(answers.map((answer) => [answer.questionId, answer]));
+	return payloadQuestions.map((question, index) => {
+		const answer = byId.get(question.id) ?? answers[index];
+		const other = answer?.otherText?.trim();
+		if (other) return other;
+		return (answer?.selected ?? [])
+			.map((optionId) => question.options?.find((option) => option.id === optionId)?.label ?? optionId)
+			.join(", ");
+	});
+}
+
 interface ManagedSession {
 	record: CatalogAgentRecord;
 	/** RFC-013 sandbox switch cache (display + hibernated fast-path). */
@@ -667,6 +702,8 @@ interface ManagedSession {
 	sandboxStatus?: import("@pika/protocol/protocol").AgentSandboxState;
 	placed: Placement | undefined;
 	pendingRequests: Map<string, PendingAgentUIRequest>;
+	/** Bot-controlled Agents' `ask_user` requests, kept until the worker confirms the close. */
+	askedQuestions: Map<string, AskedQuestionState>;
 	attachments: Set<AgentPeer>;
 	eventSeq: number;
 	/** Latest live snapshots cached for late-attach replay; cleared on worker exit/hibernation/rotation/disposal. */
@@ -954,6 +991,7 @@ export class AgentManager {
 			record,
 			placed,
 			pendingRequests: new Map(),
+			askedQuestions: new Map(),
 			attachments: new Set(),
 			eventSeq: 0,
 			servicePids: new Set(),
@@ -1691,6 +1729,7 @@ export class AgentManager {
 		const doing = this.#describeCutOff(session, runState, waiting);
 		session.interruptedByRestart = { at, ...(doing ? { doing } : {}) };
 		session.pendingRequests.clear();
+		this.#closeAskedQuestions(session);
 		session.record.runState = "hibernated";
 		session.record.updatedAt = at;
 	}
@@ -3162,6 +3201,7 @@ export class AgentManager {
 		this.#clearCachedSnapshots(session);
 		session.telemetry = stripLiveRecent(session.telemetry);
 		session.pendingRequests.clear();
+		this.#closeAskedQuestions(session);
 		if (session.sessionModes && session.sessionModes.length > 0) session.sessionModes = [];
 		session.exited = { code: opts.code, signal: opts.signal };
 		session.record.runState = "interrupted";
@@ -3649,12 +3689,38 @@ export class AgentManager {
 			}
 			case "ui_request": {
 				session.pendingRequests.set(msg.request.id, msg.request);
+				if (msg.request.method === "ask_user" && this.#isBotControlled(session)) {
+					const payloadQuestions = msg.request.payload.questions;
+					const questions: AgentQuestion[] = payloadQuestions.map((question) => ({
+						question: question.prompt,
+						options: (question.options ?? []).map((option) => ({
+							label: option.label,
+							...(option.description ? { detail: option.description } : {}),
+						})),
+					}));
+					session.askedQuestions.set(msg.request.id, {
+						requestId: msg.request.id,
+						questions,
+						payloadQuestions,
+					});
+					this.#onAgentQuestionAsked?.(session.record.agentId, msg.request.id, questions);
+				}
 				this.#persistSessionNow(session);
 				this.#broadcastStatus(session);
 				return;
 			}
 			case "ui_request_closed": {
-				if (!session.pendingRequests.delete(msg.requestId)) return;
+				const hadPending = session.pendingRequests.delete(msg.requestId);
+				const asked = session.askedQuestions.get(msg.requestId);
+				if (!hadPending && !asked) return;
+				if (asked) {
+					session.askedQuestions.delete(msg.requestId);
+					this.#onAgentQuestionClosed?.(
+						session.record.agentId,
+						msg.requestId,
+						asked.answerSent ? { ...asked.answerSent } : {},
+					);
+				}
 				this.#persistSessionNow(session);
 				this.#broadcastStatus(session);
 				return;
@@ -3983,6 +4049,7 @@ export class AgentManager {
 			session.record.runState = "hibernated";
 			session.record.updatedAt = Date.now();
 			session.pendingRequests.clear();
+			this.#closeAskedQuestions(session);
 			if (isPrewarmExit) session.exited = undefined;
 			if (session.sessionModes && session.sessionModes.length > 0) {
 				// Preserve persistent branch modes (`swarm`) on clean hibernation; drop volatile runtime-only modes.
@@ -4460,6 +4527,12 @@ export class AgentManager {
 	#onOwnerHint:
 		| ((agentId: string, command: AgentCommand) => Promise<{ response: AgentCommandResponse; agent?: AgentInfo }>)
 		| undefined;
+	#onAgentQuestionAsked:
+		| ((agentId: string, requestId: string, questions: AgentQuestion[]) => void)
+		| undefined;
+	#onAgentQuestionClosed:
+		| ((agentId: string, requestId: string, close: AgentQuestionClose) => void)
+		| undefined;
 
 	setOnSessionIdle(callback: ((agentId: string) => void) | undefined): void {
 		this.#onSessionIdle = callback;
@@ -4467,6 +4540,18 @@ export class AgentManager {
 
 	setOnCloudTurnFailed(callback: ((agentId: string, opId?: string, reason?: string) => void) | undefined): void {
 		this.#onCloudTurnFailed = callback;
+	}
+
+	setOnAgentQuestionAsked(
+		callback: ((agentId: string, requestId: string, questions: AgentQuestion[]) => void) | undefined,
+	): void {
+		this.#onAgentQuestionAsked = callback;
+	}
+
+	setOnAgentQuestionClosed(
+		callback: ((agentId: string, requestId: string, close: AgentQuestionClose) => void) | undefined,
+	): void {
+		this.#onAgentQuestionClosed = callback;
 	}
 
 	setOnOwnerHint(
@@ -5599,16 +5684,50 @@ export class AgentManager {
 		);
 	}
 
-	respond(agentId: string, requestId: string, response: AgentUIResponse): AgentInfo {
+	respond(agentId: string, requestId: string, response: AgentUIResponse, place?: string): AgentInfo {
 		const session = this.#requireAgent(agentId);
 		if (!session.pendingRequests.has(requestId)) {
+			if (session.askedQuestions.has(requestId)) {
+				throw new NodeError("already_answered", `request ${requestId} for agent ${agentId} was already answered`);
+			}
 			throw new NodeError("not_found", `no pending request ${requestId} for agent ${agentId}`);
+		}
+		const asked = session.askedQuestions.get(requestId);
+		if (asked) {
+			const answers =
+				"answers" in response ? askUserAnswerTexts(asked.payloadQuestions, response.answers) : undefined;
+			asked.answerSent = {
+				...(answers !== undefined ? { answers } : {}),
+				from: place?.trim() || "agent",
+			};
 		}
 		session.pendingRequests.delete(requestId);
 		this.#sendToWorker(session.worker, { type: "ui_response", requestId, response });
 		const info = this.#info(session);
 		this.#options.broadcast({ type: "agent.status", agent: info });
 		return info;
+	}
+
+	/** Reads a waiting UI request (used by the daemon to map `agent_question_answer` frames). */
+	getPendingRequest(agentId: string, requestId: string): PendingAgentUIRequest | undefined {
+		return this.#sessions.get(agentId)?.pendingRequests.get(requestId);
+	}
+
+	/** Reads the answer sent for a Bot-controlled `ask_user` request until its worker confirms the close. */
+	getAskedQuestionAnswer(agentId: string, requestId: string): { answers?: string[]; from: string } | undefined {
+		const sent = this.#sessions.get(agentId)?.askedQuestions.get(requestId)?.answerSent;
+		if (!sent) return undefined;
+		return { ...sent, ...(sent.answers ? { answers: [...sent.answers] } : {}) };
+	}
+
+	/** Clears open Bot-controlled questions and reports each as cancelled to the daemon. */
+	#closeAskedQuestions(session: ManagedSession): void {
+		if (session.askedQuestions.size === 0) return;
+		const asked = [...session.askedQuestions.values()];
+		session.askedQuestions.clear();
+		for (const question of asked) {
+			this.#onAgentQuestionClosed?.(session.record.agentId, question.requestId, {});
+		}
 	}
 
 	/** The owner has seen the interruption and wants nothing done: the agent then sleeps like a finished one. */

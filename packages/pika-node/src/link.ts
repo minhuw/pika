@@ -650,6 +650,14 @@ export class Link {
 			this.#daemon.handleCloudAgentEventAck(raw as Record<string, unknown>);
 			return;
 		}
+		if (rawType === "agent_question_answer") {
+			if (text.length > CLOUD_AGENT_MAX_FRAME_BYTES) {
+				this.#log("server link: dropped oversized agent_question_answer frame");
+				return;
+			}
+			this.#daemon.handleAgentQuestionAnswer(raw as Record<string, unknown>);
+			return;
+		}
 		if (rawType === "bot_epoch_sync") {
 			this.#daemon.handleBotEpochSync(raw as Record<string, unknown>);
 			return;

@@ -565,4 +565,153 @@ describe("ask_user interactive UI tool", () => {
         expect(fallback.content[0]?.text).toContain("unavailable");
         expect(fallback.details?.status).toBe("unavailable");
     });
+
+    it("gives a Bot-controlled Agent the bot_ask-shaped schema and limits, maps to single questions, and refuses old human-shaped args", async () => {
+        const calls: Array<{ kind: string; payload: unknown }> = [];
+        let registered:
+            | {
+                  description?: string;
+                  parameters?: { properties?: Record<string, unknown>; required?: string[] };
+                  execute: (id: string, params: unknown, signal?: AbortSignal) => Promise<{ content: Array<{ text: string }>; details?: Record<string, unknown>; isError?: boolean }>;
+              }
+            | undefined;
+        const fakePi = { registerTool: (def: typeof registered) => { registered = def; } };
+        const fakeHost = {
+            structuredUi: {
+                request: async (kind: string, payload: unknown) => {
+                    calls.push({ kind, payload });
+                    return { answers: [{ questionId: "q1", selected: ["opt1"] }] };
+                },
+            },
+        };
+        createAskUserExtension(fakeHost as never, { botControlled: true })(fakePi as never);
+        expect(registered?.description).toContain(
+            "The call waits for the answer, from the Bot or the owner. Ask only if you cannot go on.",
+        );
+        expect(registered?.parameters?.required).toEqual(["questions"]);
+        const questionSchema = (registered?.parameters?.properties?.questions ?? {}) as {
+            minItems?: number;
+            maxItems?: number;
+            items?: { properties?: Record<string, unknown>; required?: string[] };
+        };
+        expect(questionSchema.minItems).toBe(1);
+        expect(questionSchema.maxItems).toBe(3);
+        expect(questionSchema.items?.required).toEqual(["question", "options"]);
+        expect(questionSchema.items?.properties).toHaveProperty("question");
+        expect(questionSchema.items?.properties).not.toHaveProperty("prompt");
+        const questionProps = questionSchema.items?.properties as {
+            question?: { maxLength?: number; description?: string };
+            options?: {
+                minItems?: number;
+                maxItems?: number;
+                items?: {
+                    properties?: Record<string, { maxLength?: number; description?: string }>;
+                };
+            };
+        };
+        expect(questionProps.question?.maxLength).toBe(1_000);
+        expect(questionProps.options?.minItems).toBe(2);
+        expect(questionProps.options?.maxItems).toBe(4);
+        expect(questionProps.options?.items?.properties?.label?.maxLength).toBe(80);
+        expect(questionProps.options?.items?.properties?.detail?.maxLength).toBe(160);
+        expect(registered?.description).toContain("1000 characters");
+        expect(registered?.description).toContain("80 characters");
+        expect(registered?.description).toContain("160 characters");
+
+        const valid = await registered!.execute("tc-bot-1", {
+            questions: [
+                {
+                    question: "Which branch?",
+                    options: [{ label: "main", detail: "only main" }, { label: "feature" }],
+                },
+            ],
+        });
+        expect(valid.isError).not.toBe(true);
+        expect(calls).toHaveLength(1);
+        expect(calls[0]?.kind).toBe("ask_user");
+        expect(calls[0]?.payload).toEqual({
+            questions: [
+                {
+                    id: "q1",
+                    prompt: "Which branch?",
+                    kind: "single",
+                    allowOther: true,
+                    required: true,
+                    options: [
+                        { id: "opt1", label: "main", description: "only main" },
+                        { id: "opt2", label: "feature" },
+                    ],
+                },
+            ],
+        });
+
+        const invalidPayloads: Array<[unknown, string]> = [
+            // Old human-shaped args: `prompt` instead of `question`.
+            [
+                { questions: [{ prompt: "Which branch?", options: [{ label: "main" }, { label: "feature" }] }] },
+                "questions[0].question is required.",
+            ],
+            // Over the bot_ask limits.
+            [
+                { questions: [{ question: "q".repeat(1_001), options: [{ label: "a" }, { label: "b" }] }] },
+                "questions[0].question is 1001 characters; the limit is 1000.",
+            ],
+            [
+                { questions: [{ question: "Which?", options: [{ label: "l".repeat(81) }, { label: "b" }] }] },
+                "questions[0].options[0].label is 81 characters; the limit is 80.",
+            ],
+            [
+                { questions: [{ question: "Which?", options: [{ label: "a", detail: "d".repeat(161) }, { label: "b" }] }] },
+                "questions[0].options[0].detail is 161 characters; the limit is 160.",
+            ],
+            [
+                {
+                    questions: [
+                        {
+                            question: "Which?",
+                            options: [{ label: "a" }, { label: "b" }, { label: "c", detail: "d".repeat(212) }],
+                        },
+                    ],
+                },
+                "questions[0].options[2].detail is 212 characters; the limit is 160.",
+            ],
+            // Duplicate label within one question.
+            [
+                { questions: [{ question: "Which?", options: [{ label: "main" }, { label: "main" }] }] },
+                "questions[0].options[1].label is the same as questions[0].options[0].label; labels must differ.",
+            ],
+            // Wrong number of questions or options.
+            [
+                {
+                    questions: Array.from({ length: 4 }, () => ({
+                        question: "Which?",
+                        options: [{ label: "a" }, { label: "b" }],
+                    })),
+                },
+                "questions is 4 entries; the limit is 3.",
+            ],
+            [{ questions: [] }, "questions is 0 entries; the minimum is 1."],
+            [
+                { questions: [{ question: "Which?", options: [{ label: "a" }] }] },
+                "questions[0].options is 1 entries; the minimum is 2.",
+            ],
+            [
+                {
+                    questions: [
+                        {
+                            question: "Which?",
+                            options: [{ label: "a" }, { label: "b" }, { label: "c" }, { label: "d" }, { label: "e" }],
+                        },
+                    ],
+                },
+                "questions[0].options is 5 entries; the limit is 4.",
+            ],
+        ];
+        for (const [payload, message] of invalidPayloads) {
+            const res = await registered!.execute("tc-bot-bad", payload);
+            expect(res.isError).toBe(true);
+            expect(res.content[0]?.text).toBe(`Invalid ask_user parameters: ${message}`);
+        }
+        expect(calls).toHaveLength(1);
+    });
 });

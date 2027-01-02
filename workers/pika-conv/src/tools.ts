@@ -2493,31 +2493,165 @@ async function emitBotAttentionProjection(opts: {
 	};
 }
 
+/** Limits shared with `packages/protocol/src/protocol.ts` `BOT_ASK_LIMITS`. */
+export const BOT_ASK_LIMITS = {
+	minQuestions: 1,
+	maxQuestions: 3,
+	minOptions: 2,
+	maxOptions: 4,
+	questionChars: 1_000,
+	labelChars: 80,
+	detailChars: 160,
+} as const;
+
+type BotAskArgsResult =
+	| { ok: true; args: Record<string, unknown> }
+	| { ok: false; error: string };
+
+function botAskInvalid(message: string): BotAskArgsResult {
+	return { ok: false, error: `Invalid bot_ask parameters: ${message}` };
+}
+
+/** Validates `bot_ask` arguments and keeps only its named fields; errors name the place and limit. */
+function normalizeBotAskArgs(args: JsonObject): BotAskArgsResult {
+	const { minQuestions, maxQuestions, minOptions, maxOptions, questionChars, labelChars, detailChars } =
+		BOT_ASK_LIMITS;
+	const rawQuestions = args.questions;
+	if (!Array.isArray(rawQuestions)) {
+		return botAskInvalid(`questions must be an array of ${minQuestions} to ${maxQuestions} questions.`);
+	}
+	if (rawQuestions.length < minQuestions) {
+		return botAskInvalid(`questions is ${rawQuestions.length} entries; the minimum is ${minQuestions}.`);
+	}
+	if (rawQuestions.length > maxQuestions) {
+		return botAskInvalid(`questions is ${rawQuestions.length} entries; the limit is ${maxQuestions}.`);
+	}
+	const questions: Array<Record<string, unknown>> = [];
+	for (let qi = 0; qi < rawQuestions.length; qi++) {
+		const entry = rawQuestions[qi];
+		if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+			return botAskInvalid(`questions[${qi}] must be an object.`);
+		}
+		const q = entry as Record<string, unknown>;
+		if (q.question === undefined || q.question === null) {
+			return botAskInvalid(`questions[${qi}].question is required.`);
+		}
+		if (typeof q.question !== "string") {
+			return botAskInvalid(`questions[${qi}].question must be a string.`);
+		}
+		const prompt = sanitizeWellFormed(q.question).trim();
+		if (!prompt) return botAskInvalid(`questions[${qi}].question is required.`);
+		if (prompt.length > questionChars) {
+			return botAskInvalid(
+				`questions[${qi}].question is ${prompt.length} characters; the limit is ${questionChars}.`,
+			);
+		}
+		const rawOptions = q.options;
+		if (!Array.isArray(rawOptions)) {
+			return botAskInvalid(
+				`questions[${qi}].options must be an array of ${minOptions} to ${maxOptions} options.`,
+			);
+		}
+		if (rawOptions.length < minOptions) {
+			return botAskInvalid(
+				`questions[${qi}].options is ${rawOptions.length} entries; the minimum is ${minOptions}.`,
+			);
+		}
+		if (rawOptions.length > maxOptions) {
+			return botAskInvalid(
+				`questions[${qi}].options is ${rawOptions.length} entries; the limit is ${maxOptions}.`,
+			);
+		}
+		const options: Array<Record<string, unknown>> = [];
+		const labels = new Map<string, number>();
+		for (let oi = 0; oi < rawOptions.length; oi++) {
+			const option = rawOptions[oi];
+			if (!option || typeof option !== "object" || Array.isArray(option)) {
+				return botAskInvalid(`questions[${qi}].options[${oi}] must be an object.`);
+			}
+			const o = option as Record<string, unknown>;
+			if (o.label === undefined || o.label === null) {
+				return botAskInvalid(`questions[${qi}].options[${oi}].label is required.`);
+			}
+			if (typeof o.label !== "string") {
+				return botAskInvalid(`questions[${qi}].options[${oi}].label must be a string.`);
+			}
+			const label = sanitizeWellFormed(o.label).trim();
+			if (!label) {
+				return botAskInvalid(`questions[${qi}].options[${oi}].label is required.`);
+			}
+			if (label.length > labelChars) {
+				return botAskInvalid(
+					`questions[${qi}].options[${oi}].label is ${label.length} characters; the limit is ${labelChars}.`,
+				);
+			}
+			const previous = labels.get(label);
+			if (previous !== undefined) {
+				return botAskInvalid(
+					`questions[${qi}].options[${oi}].label is the same as questions[${qi}].options[${previous}].label; labels must differ.`,
+				);
+			}
+			labels.set(label, oi);
+			let detail: string | undefined;
+			if (o.detail !== undefined && o.detail !== null) {
+				if (typeof o.detail !== "string") {
+					return botAskInvalid(`questions[${qi}].options[${oi}].detail must be a string.`);
+				}
+				const cleanDetail = sanitizeWellFormed(o.detail).trim();
+				if (cleanDetail.length > detailChars) {
+					return botAskInvalid(
+						`questions[${qi}].options[${oi}].detail is ${cleanDetail.length} characters; the limit is ${detailChars}.`,
+					);
+				}
+				if (cleanDetail) detail = cleanDetail;
+			}
+			options.push({ label, ...(detail !== undefined ? { detail } : {}) });
+		}
+		questions.push({ question: prompt, options });
+	}
+	const item = typeof args.item === "number" && Number.isSafeInteger(args.item) ? args.item : undefined;
+	return {
+		ok: true,
+		args: { questions, ...(item !== undefined ? { item } : {}) },
+	};
+}
+
 export function createBotAskTool(host: CloudToolHost): ToolRegistration<any, any, any> {
 	return defineTool({
 		name: "bot_ask",
-		description:
-			"Ask the owner up to three questions and go on or end the turn; the answer arrives later as a message in this conversation. This is the only way to ask. Put the option you recommend first. The owner can always answer in their own words.",
+		description: `Ask the owner ${BOT_ASK_LIMITS.minQuestions} to ${BOT_ASK_LIMITS.maxQuestions} questions and go on or end the turn; the answer arrives later as a message in this conversation. Each question is at most ${BOT_ASK_LIMITS.questionChars} characters, with ${BOT_ASK_LIMITS.minOptions} to ${BOT_ASK_LIMITS.maxOptions} options whose labels are at most ${BOT_ASK_LIMITS.labelChars} characters and details at most ${BOT_ASK_LIMITS.detailChars} characters; labels in one question must differ. This is the only way to ask. Put the option you recommend first. The owner can always answer in their own words.`,
 		parameters: {
 			type: "object",
 			properties: {
 				questions: {
 					type: "array",
-					minItems: 1,
-					maxItems: 3,
+					minItems: BOT_ASK_LIMITS.minQuestions,
+					maxItems: BOT_ASK_LIMITS.maxQuestions,
 					items: {
 						type: "object",
 						properties: {
-							question: { type: "string" },
+							question: {
+								type: "string",
+								maxLength: BOT_ASK_LIMITS.questionChars,
+								description: `At most ${BOT_ASK_LIMITS.questionChars} characters.`,
+							},
 							options: {
 								type: "array",
-								minItems: 2,
-								maxItems: 4,
+								minItems: BOT_ASK_LIMITS.minOptions,
+								maxItems: BOT_ASK_LIMITS.maxOptions,
 								items: {
 									type: "object",
 									properties: {
-										label: { type: "string" },
-										detail: { type: "string" },
+										label: {
+											type: "string",
+											maxLength: BOT_ASK_LIMITS.labelChars,
+											description: `At most ${BOT_ASK_LIMITS.labelChars} characters; must differ within one question.`,
+										},
+										detail: {
+											type: "string",
+											maxLength: BOT_ASK_LIMITS.detailChars,
+											description: `At most ${BOT_ASK_LIMITS.detailChars} characters.`,
+										},
 									},
 									required: ["label"],
 									additionalProperties: false,
@@ -2544,27 +2678,12 @@ export function createBotAskTool(host: CloudToolHost): ToolRegistration<any, any
 					output: [{ type: "text", text: 'policy_denied: "bot_ask" is only available in Bot conversations.' }],
 				};
 			}
-			const rawQuestions = Array.isArray(args.questions) ? args.questions : [];
-			const questions = rawQuestions.map((entry) => {
-				const q = entry && typeof entry === "object" && !Array.isArray(entry) ? (entry as Record<string, unknown>) : {};
-				const rawOptions = Array.isArray(q.options) ? q.options : [];
-				const options = rawOptions.map((option) => {
-					const o = option && typeof option === "object" && !Array.isArray(option) ? (option as Record<string, unknown>) : {};
-					const label = typeof o.label === "string" ? sanitizeWellFormed(o.label) : "";
-					const detail = typeof o.detail === "string" ? sanitizeWellFormed(o.detail) : undefined;
-					return { label, ...(detail !== undefined ? { detail } : {}) };
-				});
-				return {
-					question: typeof q.question === "string" ? sanitizeWellFormed(q.question) : "",
-					options,
-				};
-			});
-			const item = typeof args.item === "number" && Number.isSafeInteger(args.item) ? args.item : undefined;
-			const normalizedArgs: Record<string, unknown> = {
-				questions,
-				...(item !== undefined ? { item } : {}),
-			};
-			const firstQuestion = questions[0]?.question.trim() ?? "";
+			const normalized = normalizeBotAskArgs(args);
+			if (!normalized.ok) {
+				return { isError: true, output: [{ type: "text", text: normalized.error }] };
+			}
+			const normalizedArgs = normalized.args;
+			const firstQuestion = ((normalizedArgs.questions as Array<{ question: string }>)[0]?.question ?? "").trim();
 			const botGate = await resolveBotToolPolicy({
 				host,
 				toolName: "bot_ask",

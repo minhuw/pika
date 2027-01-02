@@ -2484,8 +2484,8 @@ pub struct ConcreteNodeBounds {
 }
 
 /// Computes `ConcreteNodeBounds` strictly under `allow | deny` (`Ask -> Deny` via
-/// `PolicyEffect::for_local_node()`), excluding `ask_user` unconditionally and excluding `council`
-/// unless explicitly requested in `opt_in_tools`.
+/// `PolicyEffect::for_local_node()`), inserting `ask_user` for Bot-controlled Agents and excluding
+/// `council` unless explicitly requested in `opt_in_tools`.
 pub fn resolve_concrete_node_bounds(
     ctx: &PolicyContext,
     node_ceiling: NodeCloudControlMode,
@@ -2508,7 +2508,7 @@ pub fn resolve_concrete_node_bounds(
 /// Variant of `resolve_concrete_node_bounds` used after an explicit owner single-shot approval in
 /// `ConversationDO` (`approved_floor` promotes `Ask` — NEVER `Deny` — up to the approved floor,
 /// still strictly bounded by `node_ceiling`, `Deny` cells, untrusted memory isolation, and
-/// `ask_user` exclusion).
+/// `ask_user` only for Bot-controlled Agents).
 pub fn resolve_concrete_node_bounds_after_approval(
     ctx: &PolicyContext,
     node_ceiling: NodeCloudControlMode,
@@ -2629,12 +2629,12 @@ fn resolve_concrete_node_bounds_inner(
             .is_allowed()
     };
 
-    // Opt-in tools (`council` only when opted in; `ask_user` unconditionally excluded on Bot runs;
-    // `agent_browser`/`agent_desktop` still strictly bounded by policy + node ceiling).
+    // Opt-in tools (`council` only when opted in; `ask_user` is inserted for Bot-controlled Agents
+    // below; `agent_browser`/`agent_desktop` still strictly bounded by policy + node ceiling).
     for &opt in opt_in_tools {
         match opt {
             "ask_user" => {
-                // Unconditionally excluded on Bot-controlled Agents even if passed in `opt_in_tools`.
+                // Availability is decided below (`ask_user` for Bot-controlled Agents only).
             }
             "council" => {
                 allowed.insert("council".to_owned());
@@ -2714,9 +2714,10 @@ fn resolve_concrete_node_bounds_inner(
         allowed.insert("relay_room".to_owned());
     }
 
-    // Never allow `ask_user` on Bot-controlled Agents under any circumstance.
+    // `ask_user` is available to a Bot-controlled Agent (the daemon routes the question to the Bot
+    // first); `tool_to_capability` still denies it to the Bot itself.
     if ctx.actor.is_bot() {
-        allowed.remove("ask_user");
+        allowed.insert("ask_user".to_owned());
     }
 
     let allowed_memory_scopes = match &ctx.actor {

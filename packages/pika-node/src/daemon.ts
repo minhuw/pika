@@ -30,6 +30,8 @@ import {
 	type AgentCommandResponse,
 	type AgentImage,
 	type AgentInfo,
+	type AgentUIResponse,
+	type AskUserAnswer,
 	type ChannelCloseCode,
 	type Checkout,
 	type ClientKey,
@@ -641,6 +643,17 @@ export class Daemon {
 		this.agents.setOnSessionIdle((agentId) => void this.#cloudOnTurnSettled(agentId));
 		this.agents.setOnCloudTurnFailed((agentId, opId, reason) => void this.#cloudOnTurnFailed(agentId, opId, reason));
 		this.agents.setOnOwnerHint((agentId, command) => this.#handleOwnerHint(agentId, command));
+		this.agents.setOnAgentQuestionAsked((agentId, requestId, questions) => {
+			this.#appendAgentQuestionEvent(agentId, { type: "question_asked", requestId, questions });
+		});
+		this.agents.setOnAgentQuestionClosed((agentId, requestId, close) => {
+			this.#appendAgentQuestionEvent(agentId, {
+				type: "question_closed",
+				requestId,
+				...(close.answers ? { answers: close.answers } : {}),
+				...(close.from ? { from: close.from } : {}),
+			});
+		});
 		this.#cloudModeTimer = setInterval(() => this.#checkCloudModeTightening(), 1_000);
 		this.#cloudModeTimer.unref?.();
 		this.checkouts.poke();
@@ -2276,7 +2289,6 @@ export class Daemon {
 			const ops = database
 				.prepare("SELECT * FROM cloud_agent_ops WHERE status = 'dispatched' ORDER BY created_at ASC, rowid ASC")
 				.all() as unknown as CloudAgentOpRow[];
-			if (ops.length === 0) return;
 			const now = Date.now();
 			const pairingGen = this.#currentCloudPairingGen();
 			runInTransaction(database, () => {
@@ -2295,6 +2307,61 @@ export class Daemon {
 						...(op.bot_epoch !== null && op.bot_epoch !== undefined ? { botEpoch: op.bot_epoch } : {}),
 						opId: op.op_id,
 					});
+				}
+
+				// Every `question_asked` without a `question_closed` is cancelled by the restart.
+				const transitionRows = database
+					.prepare(
+						`SELECT session_id, controller_generation, event_seq, pairing_gen, payload_json, acked, created_at
+						 FROM source_transitions WHERE pairing_gen = ?
+						 ORDER BY created_at ASC, controller_generation ASC, event_seq ASC`,
+					)
+					.all(pairingGen) as unknown as SourceTransitionRow[];
+				const openAsked = new Map<string, { sessionId: string; agentId: string; requestId: string; generation: number }>();
+				const closedAsked = new Set<string>();
+				for (const row of transitionRows) {
+					let payload: Record<string, unknown>;
+					try {
+						const parsed = JSON.parse(row.payload_json) as unknown;
+						if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) continue;
+						payload = parsed as Record<string, unknown>;
+					} catch {
+						continue;
+					}
+					const agentId = typeof payload.agentId === "string" ? payload.agentId : "";
+					const requestId = typeof payload.requestId === "string" ? payload.requestId : "";
+					if (!agentId || !requestId) continue;
+					const key = `${row.session_id}\0${requestId}`;
+					if (payload.type === "question_asked") {
+						if (!openAsked.has(key)) {
+							openAsked.set(key, {
+								sessionId: row.session_id,
+								agentId,
+								requestId,
+								generation: row.controller_generation,
+							});
+						}
+					} else if (payload.type === "question_closed") {
+						closedAsked.add(key);
+					}
+				}
+				for (const [key, asked] of openAsked) {
+					if (closedAsked.has(key)) continue;
+					const controller =
+						readAgentController(database, asked.sessionId, asked.agentId) ??
+						readAgentControllerByAgentId(database, asked.agentId);
+					const generation = controller?.controller_generation ?? asked.generation;
+					appendSourceTransition(
+						database,
+						controller?.session_id ?? asked.sessionId,
+						generation,
+						pairingGen,
+						{
+							type: "question_closed",
+							agentId: controller?.agent_id ?? asked.agentId,
+							requestId: asked.requestId,
+						},
+					);
 				}
 			});
 		} catch (error) {
@@ -2516,6 +2583,119 @@ export class Daemon {
 			this.#clearCloudTransitionRetryTimer();
 		}
 		return acked;
+	}
+
+	/**
+	 * Answers or dismisses an Agent's `ask_user` request (`agent_question_answer`). The first answer wins;
+	 * a repeated answer resends the receipt, and an unknown/stale request is closed without an answer.
+	 */
+	handleAgentQuestionAnswer(raw: Record<string, unknown>): boolean {
+		const sessionId = typeof raw.sessionId === "string" ? raw.sessionId.trim() : "";
+		const controllerGen =
+			typeof raw.controllerGen === "number" && Number.isSafeInteger(raw.controllerGen) && raw.controllerGen >= 0
+				? raw.controllerGen
+				: undefined;
+		const requestId = typeof raw.requestId === "string" ? raw.requestId.trim() : "";
+		if (!sessionId || controllerGen === undefined || !requestId) return false;
+		let answers: string[] | undefined;
+		if (raw.answers !== undefined) {
+			if (!Array.isArray(raw.answers) || !raw.answers.every((value) => typeof value === "string")) return false;
+			answers = raw.answers as string[];
+		}
+		const from = typeof raw.from === "string" && raw.from.trim().length > 0 ? raw.from.trim() : "agent";
+
+		let controller: AgentControllerRow | undefined;
+		const db = openNodeDb(this.paths.db);
+		try {
+			controller = readAgentController(db, sessionId);
+		} finally {
+			db.close();
+		}
+		const agentId = controller?.agent_id ?? this.agents.findBySessionId(sessionId)?.agentId;
+		if (!agentId) return false;
+
+		const pending = this.agents.getPendingRequest(agentId, requestId);
+		if (controller && controller.controller_generation === controllerGen && pending?.method === "ask_user") {
+			const payloadQuestions = pending.payload.questions;
+			let response: AgentUIResponse;
+			if (answers === undefined) {
+				response = { cancelled: true };
+			} else {
+				const mapped: AskUserAnswer[] = [];
+				for (let i = 0; i < payloadQuestions.length; i++) {
+					const question = payloadQuestions[i]!;
+					const text = answers[i];
+					if (typeof text !== "string") continue;
+					const option = (question.options ?? []).find((candidate) => candidate.label === text);
+					if (option) mapped.push({ questionId: question.id, selected: [option.id] });
+					else mapped.push({ questionId: question.id, otherText: text });
+				}
+				response = { answers: mapped };
+			}
+			try {
+				this.agents.respond(agentId, requestId, response, from);
+				return true;
+			} catch (error) {
+				if (error instanceof NodeError && error.code === "already_answered") {
+					const sent = this.agents.getAskedQuestionAnswer(agentId, requestId);
+					this.#appendAgentQuestionEvent(agentId, {
+						type: "question_closed",
+						requestId,
+						...(sent?.answers ? { answers: sent.answers } : {}),
+						...(sent?.from ? { from: sent.from } : {}),
+					});
+					return true;
+				}
+			}
+		}
+		const sent = this.agents.getAskedQuestionAnswer(agentId, requestId);
+		return this.#appendAgentQuestionEvent(agentId, {
+			type: "question_closed",
+			requestId,
+			...(sent?.answers ? { answers: sent.answers } : {}),
+			...(sent?.from ? { from: sent.from } : {}),
+		});
+	}
+
+	/** Appends a `question_asked`/`question_closed` transition under the controller's CURRENT generation. */
+	#appendAgentQuestionEvent(agentId: string, payload: Record<string, unknown>): boolean {
+		let db: DatabaseSync | undefined;
+		let transitionRow: SourceTransitionRow | undefined;
+		try {
+			db = openNodeDb(this.paths.db);
+			const database = db;
+			const pairingGen = this.#currentCloudPairingGen();
+			runInTransaction(database, () => {
+				const controller = readAgentControllerByAgentId(database, agentId);
+				if (!controller) return;
+				const eventSeq = appendSourceTransition(
+					database,
+					controller.session_id,
+					controller.controller_generation,
+					pairingGen,
+					{
+						...payload,
+						agentId,
+						...(controller.bot_epoch != null ? { botEpoch: controller.bot_epoch } : {}),
+					},
+				);
+				transitionRow = readSourceTransition(
+					database,
+					controller.session_id,
+					controller.controller_generation,
+					eventSeq,
+				);
+			});
+		} catch (error) {
+			const msg = error instanceof Error ? error.message : String(error);
+			this.#log(`failed to append agent question event for ${agentId}: ${msg}`);
+			return false;
+		} finally {
+			db?.close();
+		}
+		if (!transitionRow) return false;
+		this.#emitCloudTransition(transitionRow);
+		return true;
 	}
 
 	/** Owner-authenticated E2E Take over (`RFC-015` §6.1): atomic detach keeping monotone row, cancel queued ops, restart worker, emit `handed_off`. */

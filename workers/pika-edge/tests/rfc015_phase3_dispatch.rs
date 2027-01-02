@@ -263,7 +263,7 @@ async fn prepare_cloud_agent_dispatch_covers_all_seven_ops_bounds_and_turn_bindi
     let wt_prep = prepare_cloud_agent_dispatch(&h.meta, &h.ws, &h.clock, &h.id_gen, &wt_req).unwrap();
     assert_eq!(wt_prep.timeout_ms, 30_000);
     assert_eq!(wt_prep.bounds.exec_floor, AgentExecFloor::ProposeOnly);
-    assert!(!wt_prep.bounds.allowed_tools.iter().any(|t| t == "ask_user"));
+    assert!(wt_prep.bounds.allowed_tools.iter().any(|t| t == "ask_user"));
     let wt_frame: Value = serde_json::from_str(&wt_prep.frame_json).unwrap();
     assert_eq!(wt_frame["type"], "cloud_agent.req");
     assert_eq!(wt_frame["op"], "worktree.create");

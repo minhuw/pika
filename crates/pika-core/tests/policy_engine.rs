@@ -1905,7 +1905,7 @@ fn resolve_conversation_tool_effects_matches_policy_and_isolates_node_ceiling() 
 }
 
 #[test]
-fn resolve_concrete_node_bounds_enforces_4_bounds_strict_allow_deny_and_ask_user_exclusion() {
+fn resolve_concrete_node_bounds_enforces_4_bounds_strict_allow_deny_and_bot_ask_user() {
     // 1. NodeCloudControlMode::Off fails cleanly with NodeCloudControlOff.
     let op_chat = bot_ctx(
         BotPreset::Operator,
@@ -1918,7 +1918,7 @@ fn resolve_concrete_node_bounds_enforces_4_bounds_strict_allow_deny_and_ask_user
         Err(PolicyError::NodeCloudControlOff)
     );
 
-    // 2. Reader + OwnerChat + Full -> ReadOnly floor, no propose/mutating tools, no ask_user, no council.
+    // 2. Reader + OwnerChat + Full -> ReadOnly floor, no propose/mutating tools, ask_user for the Bot, no council.
     let reader_chat = bot_ctx(
         BotPreset::Reader,
         TriggerKind::OwnerChat,
@@ -1949,7 +1949,7 @@ fn resolve_concrete_node_bounds_enforces_4_bounds_strict_allow_deny_and_ask_user
     assert!(!reader_bounds.allowed_tools.contains(&"bash".to_owned()));
     assert!(!reader_bounds.allowed_tools.contains(&"document_create".to_owned()));
     assert!(!reader_bounds.allowed_tools.contains(&"document_edit".to_owned()));
-    assert!(!reader_bounds.allowed_tools.contains(&"ask_user".to_owned()));
+    assert!(reader_bounds.allowed_tools.contains(&"ask_user".to_owned()));
     assert!(!reader_bounds.allowed_tools.contains(&"council".to_owned()));
     assert_eq!(
         reader_bounds.allowed_memory_scopes,
@@ -1970,10 +1970,10 @@ fn resolve_concrete_node_bounds_enforces_4_bounds_strict_allow_deny_and_ask_user
     assert!(op_prop.allowed_tools.contains(&"write".to_owned()));
     assert!(op_prop.allowed_tools.contains(&"bash".to_owned()));
     assert!(!op_prop.allowed_tools.contains(&"council".to_owned()));
-    assert!(!op_prop.allowed_tools.contains(&"ask_user".to_owned()));
+    assert!(op_prop.allowed_tools.contains(&"ask_user".to_owned()));
 
     // Opt-in `council` + attempted `ask_user` + `agent_browser` + `agent_desktop`:
-    // ONLY `council` is admitted; `ask_user`, `agent_browser`, `agent_desktop` remain excluded!
+    // `council` and `ask_user` (Bot-controlled Agent) are admitted; `agent_browser` and `agent_desktop` remain excluded!
     let op_full = resolve_concrete_node_bounds(
         &op_chat,
         NodeCloudControlMode::Full,
@@ -1985,7 +1985,7 @@ fn resolve_concrete_node_bounds_enforces_4_bounds_strict_allow_deny_and_ask_user
     .unwrap();
     assert_eq!(op_full.exec_floor, AgentExecFloor::Full);
     assert!(op_full.allowed_tools.contains(&"council".to_owned()));
-    assert!(!op_full.allowed_tools.contains(&"ask_user".to_owned()));
+    assert!(op_full.allowed_tools.contains(&"ask_user".to_owned()));
     assert!(!op_full.allowed_tools.contains(&"agent_browser".to_owned()));
     assert!(!op_full.allowed_tools.contains(&"agent_desktop".to_owned()));
 
@@ -2034,7 +2034,7 @@ fn resolve_concrete_node_bounds_enforces_4_bounds_strict_allow_deny_and_ask_user
 
     // After explicit single-shot owner approval on ExternalWebhook (even requesting Full):
     // `AgentExecFull` stays `Deny` (never promoted!), caps at `ProposeOnly`, memory strictly `["bot:..."]`,
-    // and `magpie_quota`, `recall_*`, `memory_save`, `ask_user` stay excluded!
+    // and `magpie_quota`, `recall_*`, `memory_save` stay excluded while `ask_user` is admitted for the Bot!
     let approved_webhook = resolve_concrete_node_bounds_after_approval(
         &webhook,
         NodeCloudControlMode::Full,
@@ -2054,7 +2054,7 @@ fn resolve_concrete_node_bounds_enforces_4_bounds_strict_allow_deny_and_ask_user
     assert!(!approved_webhook.allowed_tools.contains(&"recall_search".to_owned()));
     assert!(!approved_webhook.allowed_tools.contains(&"memory_save".to_owned()));
     assert!(!approved_webhook.allowed_tools.contains(&"document_create".to_owned()));
-    assert!(!approved_webhook.allowed_tools.contains(&"ask_user".to_owned()));
+    assert!(approved_webhook.allowed_tools.contains(&"ask_user".to_owned()));
     assert!(approved_webhook.allowed_tools.contains(&"memory_read".to_owned()));
     assert!(approved_webhook.allowed_tools.contains(&"document_reply".to_owned()));
 }

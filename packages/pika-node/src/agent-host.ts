@@ -68,6 +68,7 @@ import {
 import { activeOrchestrationChildSessionIds } from "@pika/agent-modules/orchestration-contract";
 import type { LaunchGate } from "@pika/agent-modules/sandbox-contract";
 import {
+	BOT_ASK_LIMITS,
 	isAgentProcessInfo,
 	isServiceTier,
 	LIMITS,
@@ -987,50 +988,267 @@ const ASK_USER_TOOL_PARAMETERS = {
 	},
 } as const;
 
+const ASK_USER_TOOL_DESCRIPTION =
+	"Ask the user 1–8 structured clarifying questions or present architectural/UX choices in an interactive Graphite UI card (single-select, multi-select, or free-text, with built-in custom 'Other' support and recommended option badges). Use this instead of numbered plain-text lists whenever real user input or trade-off decisions are needed; skip it for trivial yes/no checks or facts you can verify by reading the codebase.";
+
+const BOT_ASK_USER_TOOL_DESCRIPTION =
+	`Ask the owner ${BOT_ASK_LIMITS.minQuestions} to ${BOT_ASK_LIMITS.maxQuestions} questions with ${BOT_ASK_LIMITS.minOptions} to ${BOT_ASK_LIMITS.maxOptions} options each. Each question is at most ${BOT_ASK_LIMITS.questionChars} characters, each label at most ${BOT_ASK_LIMITS.labelChars} characters and each detail at most ${BOT_ASK_LIMITS.detailChars} characters; labels in one question must differ. The call waits for the answer, from the Bot or the owner. Ask only if you cannot go on. Put the option you recommend first. The owner can always answer in their own words.`;
+
+/** `bot_ask` schema without `item`: what a Bot-controlled Agent may ask through the Bot first. */
+const BOT_ASK_USER_TOOL_PARAMETERS = {
+	type: "object",
+	additionalProperties: false,
+	required: ["questions"],
+	properties: {
+		questions: {
+			type: "array",
+			minItems: BOT_ASK_LIMITS.minQuestions,
+			maxItems: BOT_ASK_LIMITS.maxQuestions,
+			items: {
+				type: "object",
+				additionalProperties: false,
+				required: ["question", "options"],
+				properties: {
+					question: {
+						type: "string",
+						maxLength: BOT_ASK_LIMITS.questionChars,
+						description: `At most ${BOT_ASK_LIMITS.questionChars} characters.`,
+					},
+					options: {
+						type: "array",
+						minItems: BOT_ASK_LIMITS.minOptions,
+						maxItems: BOT_ASK_LIMITS.maxOptions,
+						items: {
+							type: "object",
+							additionalProperties: false,
+							required: ["label"],
+							properties: {
+								label: {
+									type: "string",
+									maxLength: BOT_ASK_LIMITS.labelChars,
+									description: `At most ${BOT_ASK_LIMITS.labelChars} characters; must differ within one question.`,
+								},
+								detail: {
+									type: "string",
+									maxLength: BOT_ASK_LIMITS.detailChars,
+									description: `At most ${BOT_ASK_LIMITS.detailChars} characters.`,
+								},
+							},
+						},
+					},
+				},
+			},
+		},
+	},
+} as const;
+
+type AskUserNormalizeResult =
+	| { ok: true; payload: AskUserPayload }
+	| { ok: false; error: string };
+
+function botAskInvalid(message: string): AskUserNormalizeResult {
+	return { ok: false, error: `Invalid ask_user parameters: ${message}` };
+}
+
+/** Sanitizes one Bot `ask_user` text field without truncating; over-limit or non-string fails. */
+function cleanBotAskText(
+	raw: unknown,
+	place: string,
+	maxLen: number,
+	required: boolean,
+): { ok: true; value: string | undefined } | { ok: false; error: string } {
+	if (raw === undefined || raw === null) {
+		return required ? { ok: false, error: `${place} is required.` } : { ok: true, value: undefined };
+	}
+	if (typeof raw !== "string") return { ok: false, error: `${place} must be a string.` };
+	const clean = sanitize(raw).trim();
+	if (!clean) {
+		return required ? { ok: false, error: `${place} is required.` } : { ok: true, value: undefined };
+	}
+	if (clean.length > maxLen) {
+		return { ok: false, error: `${place} is ${clean.length} characters; the limit is ${maxLen}.` };
+	}
+	return { ok: true, value: clean };
+}
+
+/** Maps the Bot `ask_user` schema to single-select questions with an own answer. */
+function normalizeBotAskUserPayload(raw: unknown): AskUserNormalizeResult {
+	if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+		return botAskInvalid("questions is required.");
+	}
+	const rec = raw as Record<string, unknown>;
+	const { minQuestions, maxQuestions, minOptions, maxOptions, questionChars, labelChars, detailChars } =
+		BOT_ASK_LIMITS;
+	if (!Array.isArray(rec.questions)) {
+		return botAskInvalid(`questions must be an array of ${minQuestions} to ${maxQuestions} questions.`);
+	}
+	if (rec.questions.length < minQuestions) {
+		return botAskInvalid(`questions is ${rec.questions.length} entries; the minimum is ${minQuestions}.`);
+	}
+	if (rec.questions.length > maxQuestions) {
+		return botAskInvalid(`questions is ${rec.questions.length} entries; the limit is ${maxQuestions}.`);
+	}
+	const questions: AskUserQuestion[] = [];
+	for (let qi = 0; qi < rec.questions.length; qi++) {
+		const item = rec.questions[qi];
+		if (!item || typeof item !== "object" || Array.isArray(item)) {
+			return botAskInvalid(`questions[${qi}] must be an object.`);
+		}
+		const q = item as Record<string, unknown>;
+		const promptResult = cleanBotAskText(q.question, `questions[${qi}].question`, questionChars, true);
+		if (!promptResult.ok) return botAskInvalid(promptResult.error);
+		const prompt = promptResult.value;
+		if (!prompt) return botAskInvalid(`questions[${qi}].question is required.`);
+		if (!Array.isArray(q.options)) {
+			return botAskInvalid(
+				`questions[${qi}].options must be an array of ${minOptions} to ${maxOptions} options.`,
+			);
+		}
+		if (q.options.length < minOptions) {
+			return botAskInvalid(
+				`questions[${qi}].options is ${q.options.length} entries; the minimum is ${minOptions}.`,
+			);
+		}
+		if (q.options.length > maxOptions) {
+			return botAskInvalid(
+				`questions[${qi}].options is ${q.options.length} entries; the limit is ${maxOptions}.`,
+			);
+		}
+		const options: AskUserOption[] = [];
+		const labels = new Map<string, number>();
+		for (let oi = 0; oi < q.options.length; oi++) {
+			const rawOpt = q.options[oi];
+			if (!rawOpt || typeof rawOpt !== "object" || Array.isArray(rawOpt)) {
+				return botAskInvalid(`questions[${qi}].options[${oi}] must be an object.`);
+			}
+			const opt = rawOpt as Record<string, unknown>;
+			const labelResult = cleanBotAskText(
+				opt.label,
+				`questions[${qi}].options[${oi}].label`,
+				labelChars,
+				true,
+			);
+			if (!labelResult.ok) return botAskInvalid(labelResult.error);
+			const label = labelResult.value;
+			if (!label) return botAskInvalid(`questions[${qi}].options[${oi}].label is required.`);
+			const previous = labels.get(label);
+			if (previous !== undefined) {
+				return botAskInvalid(
+					`questions[${qi}].options[${oi}].label is the same as questions[${qi}].options[${previous}].label; labels must differ.`,
+				);
+			}
+			labels.set(label, oi);
+			const detailResult = cleanBotAskText(
+				opt.detail,
+				`questions[${qi}].options[${oi}].detail`,
+				detailChars,
+				false,
+			);
+			if (!detailResult.ok) return botAskInvalid(detailResult.error);
+			const detail = detailResult.value;
+			options.push({
+				id: `opt${oi + 1}`,
+				label,
+				...(detail ? { description: detail } : {}),
+			});
+		}
+		questions.push({
+			id: `q${qi + 1}`,
+			prompt,
+			kind: "single",
+			allowOther: true,
+			required: true,
+			options,
+		});
+	}
+	return { ok: true, payload: { questions } };
+}
+
+function registerAskUserTool(
+	pi: ExtensionAPI,
+	options: {
+		host: AgentHostContext;
+		parameters: unknown;
+		description: string;
+		normalize: (raw: unknown) => AskUserNormalizeResult;
+	},
+): void {
+	const { host, parameters, description, normalize } = options;
+	pi.registerTool({
+		name: "ask_user",
+		label: "Ask User",
+		description,
+		parameters: parameters as Parameters<ExtensionAPI["registerTool"]>[0]["parameters"],
+		async execute(_toolCallId, params, signal) {
+			const normalized = normalize(params);
+			if (!normalized.ok) {
+				return {
+					content: [{ type: "text", text: normalized.error }],
+					details: { status: "invalid" },
+					isError: true,
+				};
+			}
+			const payload = normalized.payload;
+			if (!host.structuredUi) {
+				return {
+					content: [
+						{
+							type: "text",
+							text: "Interactive ask_user UI is unavailable in this non-interactive session. Ask the user concisely in plain text instead.",
+						},
+					],
+					details: { status: "unavailable" },
+				};
+			}
+			const rawResponse = await host.structuredUi.request("ask_user", payload, { signal });
+			if (!rawResponse || typeof rawResponse !== "object") {
+				return {
+					content: [{ type: "text", text: "User dismissed the interactive question card without answering." }],
+					details: { status: "cancelled", questionCount: payload.questions.length },
+				};
+			}
+			const formatted = formatAskUserToolResult(payload, rawResponse as AgentUIResponse);
+			return {
+				content: [{ type: "text", text: formatted.text }],
+				details: formatted.details,
+			};
+		},
+	});
+}
+
 /**
  * Registers the built-in interactive `ask_user` tool so models can present structured single-select,
  * multi-select, and free-text decision cards through Pika's E2E encrypted `structuredUi` bridge.
+ * Bot-controlled Agents get the `bot_ask` schema (without `item`) mapped to single questions.
  */
-export function createAskUserExtension(host: AgentHostContext): ExtensionFactory {
+export function createAskUserExtension(
+	host: AgentHostContext,
+	options?: { botControlled?: boolean },
+): ExtensionFactory {
+	if (options?.botControlled) {
+		return (pi) => {
+			registerAskUserTool(pi, {
+				host,
+				parameters: BOT_ASK_USER_TOOL_PARAMETERS,
+				description: BOT_ASK_USER_TOOL_DESCRIPTION,
+				normalize: normalizeBotAskUserPayload,
+			});
+		};
+	}
 	return (pi) => {
-		pi.registerTool({
-			name: "ask_user",
-			label: "Ask User",
-			description:
-				"Ask the user 1–8 structured clarifying questions or present architectural/UX choices in an interactive Graphite UI card (single-select, multi-select, or free-text, with built-in custom 'Other' support and recommended option badges). Use this instead of numbered plain-text lists whenever real user input or trade-off decisions are needed; skip it for trivial yes/no checks or facts you can verify by reading the codebase.",
-			parameters: ASK_USER_TOOL_PARAMETERS as unknown as Parameters<ExtensionAPI["registerTool"]>[0]["parameters"],
-			async execute(_toolCallId, params, signal) {
-				const payload = normalizeAskUserPayload(params);
-				if (!payload) {
-					return {
-						content: [{ type: "text", text: "Invalid ask_user parameters: provide at least 1 question with a non-empty prompt." }],
-						details: { status: "invalid" },
-						isError: true,
-					};
-				}
-				if (!host.structuredUi) {
-					return {
-						content: [
-							{
-								type: "text",
-								text: "Interactive ask_user UI is unavailable in this non-interactive session. Ask the user concisely in plain text instead.",
-							},
-						],
-						details: { status: "unavailable" },
-					};
-				}
-				const rawResponse = await host.structuredUi.request("ask_user", payload, { signal });
-				if (!rawResponse || typeof rawResponse !== "object") {
-					return {
-						content: [{ type: "text", text: "User dismissed the interactive question card without answering." }],
-						details: { status: "cancelled", questionCount: payload.questions.length },
-					};
-				}
-				const formatted = formatAskUserToolResult(payload, rawResponse as AgentUIResponse);
-				return {
-					content: [{ type: "text", text: formatted.text }],
-					details: formatted.details,
-				};
+		registerAskUserTool(pi, {
+			host,
+			parameters: ASK_USER_TOOL_PARAMETERS,
+			description: ASK_USER_TOOL_DESCRIPTION,
+			normalize: (raw) => {
+				const payload = normalizeAskUserPayload(raw);
+				return payload
+					? { ok: true, payload }
+					: {
+							ok: false,
+							error:
+								"Invalid ask_user parameters: provide at least 1 question with a non-empty prompt.",
+						};
 			},
 		});
 	};
@@ -2965,7 +3183,7 @@ async function runWorkerMain(): Promise<void> {
 		const extraFactories: ExtensionFactory[] = init.fileReview ? [review.root] : [];
 		if (!init.skipAgentModules) {
 			extraFactories.push(createFormattingPromptExtension({ includeFileLinks: true }));
-			extraFactories.push(createAskUserExtension(host));
+			extraFactories.push(createAskUserExtension(host, { botControlled: Boolean(cloudControl?.botId) }));
 		}
 		const maxTurnsLimit =
 			typeof init.maxTurns === "number" && Number.isSafeInteger(init.maxTurns) && init.maxTurns > 0
@@ -3164,7 +3382,7 @@ async function runWorkerMain(): Promise<void> {
 				throw new Error(`model_unavailable: ${init.provider ?? "?"}/${init.model ?? "?"} is not registered exactly`);
 			}
 
-			const excludedTools: string[] | undefined = cloudControl ? ["ask_user"] : undefined;
+			const excludedTools: string[] | undefined = cloudControl && !cloudControl.botId ? ["ask_user"] : undefined;
 
 			const created = await createAgentSessionFromServices({
 				services,

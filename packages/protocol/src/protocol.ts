@@ -1065,6 +1065,17 @@ export function botRunSummary(answer: string): string {
 export const isBotRunSummaryCut = ({ summary }: Pick<BotRunRecord, "summary">): boolean => utf8Length(summary ?? "") > MAX_WHOLE_SUMMARY_BYTES;
 
 
+/** Limits shared by the Bot `bot_ask` tool and a Bot-controlled Agent's `ask_user` tool. */
+export const BOT_ASK_LIMITS = {
+	minQuestions: 1,
+	maxQuestions: 3,
+	minOptions: 2,
+	maxOptions: 4,
+	questionChars: 1_000,
+	labelChars: 80,
+	detailChars: 160,
+} as const;
+
 export const QUESTION_DELIVERIES = ["pending", "held", "delivered", "failed"] as const;
 const questionDeliverySchema = s.lit(...QUESTION_DELIVERIES);
 export type QuestionDelivery = Infer<typeof questionDeliverySchema>;
