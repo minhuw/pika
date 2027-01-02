@@ -13,6 +13,7 @@ import {
 	type BotItemsListResponse,
 	type BotItemSummary,
 	type CloudBotRecord,
+	type CreateBotItemRequest,
 	PikaApi,
 } from "../src/lib/api";
 import type { NodeView } from "../src/nodes/client";
@@ -718,5 +719,291 @@ describe("BotItemDrawer", () => {
 
 		fireEvent.click(document.querySelector<HTMLElement>("[data-bot-item-reload-retry]")!);
 		await waitFor(() => expect(document.querySelector("[data-bot-item-deleted]")?.textContent).toContain("deleted"));
+	});
+
+	it("a second press after a lost reply makes one item, and applies text changed before retrying", async () => {
+		const seenByRequestId = new Map<string, BotItemDetail>();
+		let calls = 0;
+		const createItem = vi.fn(async (_botId: string, input: CreateBotItemRequest): Promise<BotItemDetail> => {
+			calls += 1;
+			let existing = seenByRequestId.get(input.requestId);
+			if (!existing) {
+				existing = {
+					no: seenByRequestId.size + 1,
+					title: input.title,
+					status: input.status ?? "planned",
+					links: input.links ?? [],
+					body: input.body ?? "",
+					notes: [],
+					createdAt: 1_000,
+					updatedAt: 1_000,
+				};
+				seenByRequestId.set(input.requestId, existing);
+			}
+			if (calls === 1) throw new Error("Network error");
+			return existing;
+		});
+		const updateItem = vi.fn(async (_botId: string, no: number, input) => {
+			const existing = [...seenByRequestId.values()].find((item) => item.no === no)!;
+			return { ...existing, ...input };
+		});
+		const onClose = vi.fn();
+
+		render(
+			<BotItemDrawer
+				botId="b1"
+				botName="Pika Dev"
+				itemNo={null}
+				creating
+				createKey={1}
+				loadItem={vi.fn()}
+				createItem={createItem}
+				updateItem={updateItem}
+				onClose={onClose}
+			/>,
+		);
+
+		const titleInput = document.querySelector<HTMLInputElement>("[data-bot-item-form-title]")!;
+		fireEvent.change(titleInput, { target: { value: "Verify replay idempotency" } });
+		fireEvent.change(document.querySelector<HTMLTextAreaElement>("[data-bot-item-form-links]")!, {
+			target: { value: "https://github.com/pika-labs/pika/pull/1\n\ndoc:cloud:doc_123" },
+		});
+
+		await act(async () => {
+			fireEvent.click(document.querySelector<HTMLElement>("[data-bot-item-form-save]")!);
+		});
+		expect(createItem).toHaveBeenCalledTimes(1);
+		expect(onClose).not.toHaveBeenCalled();
+
+		// Owner edits the title after the lost reply and presses Command+Enter to retry.
+		fireEvent.change(titleInput, { target: { value: "Verify replay idempotency v2" } });
+		await act(async () => {
+			fireEvent.keyDown(titleInput, { key: "Enter", metaKey: true });
+		});
+		expect(createItem).toHaveBeenCalledTimes(2);
+		const firstReq = createItem.mock.calls[0]![1];
+		const secondReq = createItem.mock.calls[1]![1];
+		expect(secondReq.requestId).toBe(firstReq.requestId);
+		expect(firstReq.links).toEqual(["https://github.com/pika-labs/pika/pull/1", "doc:cloud:doc_123"]);
+		expect(seenByRequestId.size).toBe(1);
+		// Replayed reply carried the old title, so the drawer reconciles the changed words before closing.
+		expect(updateItem).toHaveBeenCalledWith("b1", 1, { title: "Verify replay idempotency v2" });
+		expect(onClose).toHaveBeenCalledTimes(1);
+	});
+
+	it("keeps the form and says Not saved, places field refusals beside their fields, and asks before closing a dirty form", async () => {
+		const createItem = vi
+			.fn()
+			.mockRejectedValueOnce(new Error("Gateway timeout"))
+			.mockRejectedValueOnce(new ApiError(400, "body must be at most 8192 bytes", { error: "bad_request" }))
+			.mockRejectedValueOnce(new ApiError(400, 'unknown link "http://bad.example"', { error: "bad_request" }))
+			.mockRejectedValueOnce(new ApiError(400, "too_many_items", { error: "too_many_items" }));
+		const onClose = vi.fn();
+
+		render(
+			<BotItemDrawer
+				botId="b1"
+				botName="Pika Dev"
+				itemNo={null}
+				creating
+				createKey={2}
+				loadItem={vi.fn()}
+				createItem={createItem}
+				updateItem={vi.fn()}
+				onClose={onClose}
+			/>,
+		);
+
+		const titleInput = document.querySelector<HTMLInputElement>("[data-bot-item-form-title]")!;
+		const bodyInput = document.querySelector<HTMLTextAreaElement>("[data-bot-item-form-body]")!;
+		const linksInput = document.querySelector<HTMLTextAreaElement>("[data-bot-item-form-links]")!;
+		// No silent maxLength truncation on long pastes.
+		expect(titleInput.hasAttribute("maxlength")).toBe(false);
+		expect(document.querySelector("[data-bot-item-form-note]")?.hasAttribute("maxlength")).toBe(false);
+
+		fireEvent.change(titleInput, { target: { value: "Keep my draft" } });
+		fireEvent.change(bodyInput, { target: { value: "Important details" } });
+		fireEvent.change(linksInput, { target: { value: "https://example.com/a\nhttp://bad.example" } });
+		await settled();
+
+		// 1. Generic failure says Not saved and keeps all fields.
+		await act(async () => {
+			fireEvent.click(document.querySelector<HTMLElement>("[data-bot-item-form-save]")!);
+		});
+		expect(document.querySelector("[data-bot-item-form-error]")?.textContent).toContain("Not saved");
+		expect(titleInput.value).toBe("Keep my draft");
+		expect(bodyInput.value).toBe("Important details");
+		expect(linksInput.value).toBe("https://example.com/a\nhttp://bad.example");
+
+		// 2. Details too long stands beside the Details field.
+		await act(async () => {
+			fireEvent.click(document.querySelector<HTMLElement>("[data-bot-item-form-save]")!);
+		});
+		const bodyField = bodyInput.closest("[data-slot='field']")!;
+		expect(bodyField.textContent).toContain("Details too long");
+
+		// 3. Rejected link stands beside the Links field naming Line 2 and what is accepted.
+		await act(async () => {
+			fireEvent.click(document.querySelector<HTMLElement>("[data-bot-item-form-save]")!);
+		});
+		const linksField = linksInput.closest("[data-slot='field']")!;
+		expect(linksField.textContent).toContain("Line 2");
+		expect(linksField.textContent).toMatch(/https.*Agent.*document/i);
+
+		// 4. Too many open items in plain words.
+		await act(async () => {
+			fireEvent.click(document.querySelector<HTMLElement>("[data-bot-item-form-save]")!);
+		});
+		expect(document.querySelector("[data-bot-item-form-error]")?.textContent).toContain("Too many open items");
+		expect(onClose).not.toHaveBeenCalled();
+
+		// Escape asks before discarding the dirty form.
+		await pressEscape();
+		expect(onClose).not.toHaveBeenCalled();
+		const dialog = document.querySelector<HTMLElement>("[data-dialog='confirm-close-bot-item']")!;
+		expect(dialog.textContent).toContain("Discard unsaved changes?");
+		fireEvent.click(within(dialog).getByRole("button", { name: "Discard" }));
+		expect(onClose).toHaveBeenCalledTimes(1);
+	});
+
+	it("asks before it deletes, takes 404 as deleted, and says Not deleted on failure", async () => {
+		const detail: BotItemDetail = {
+			no: 12,
+			title: "Old migration check",
+			status: "planned",
+			links: [],
+			body: "Check old migration rows.",
+			notes: [],
+			createdAt: 1_000,
+			updatedAt: 1_000,
+		};
+		const deleteItem = vi
+			.fn()
+			.mockRejectedValueOnce(new Error("HTTP 500"))
+			.mockRejectedValueOnce(new ApiError(404, "item_not_found", { error: "item_not_found" }));
+		const onDeleted = vi.fn();
+		const onClose = vi.fn();
+
+		render(
+			<BotItemDrawer
+				botId="b1"
+				botName="Pika Dev"
+				itemNo={12}
+				loadItem={vi.fn(async () => detail)}
+				updateItem={vi.fn()}
+				deleteItem={deleteItem}
+				onDeleted={onDeleted}
+				onClose={onClose}
+			/>,
+		);
+
+		await waitFor(() => expect(screen.getByText("Check old migration rows.")).toBeTruthy());
+
+		// First delete attempt fails with 500 -> stays open and says "Not deleted".
+		fireEvent.click(document.querySelector<HTMLElement>("[data-bot-item-menu]")!);
+		fireEvent.click(await screen.findByRole("menuitem", { name: "Delete" }));
+		const dialog1 = await waitFor(() => {
+			const el = document.querySelector<HTMLElement>("[data-dialog='confirm-delete-bot-item']");
+			expect(el).not.toBeNull();
+			return el!;
+		});
+		expect(dialog1.textContent).toContain("Delete item 12?");
+		expect(deleteItem).not.toHaveBeenCalled();
+
+		await act(async () => {
+			fireEvent.click(within(dialog1).getByRole("button", { name: "Delete" }));
+		});
+		expect(document.querySelector("[data-bot-item-save-error]")?.textContent).toContain("Not deleted");
+		expect(onClose).not.toHaveBeenCalled();
+
+		// Second attempt gets 404 -> treated as deleted and closes cleanly.
+		fireEvent.click(document.querySelector<HTMLElement>("[data-bot-item-menu]")!);
+		fireEvent.click(await screen.findByRole("menuitem", { name: "Delete" }));
+		const dialog2 = await waitFor(() => {
+			const el = document.querySelector<HTMLElement>("[data-dialog='confirm-delete-bot-item']");
+			expect(el).not.toBeNull();
+			return el!;
+		});
+		await act(async () => {
+			fireEvent.click(within(dialog2).getByRole("button", { name: "Delete" }));
+		});
+		expect(deleteItem).toHaveBeenCalledWith("b1", 12);
+		expect(onDeleted).toHaveBeenCalledWith(12);
+		expect(onClose).toHaveBeenCalledTimes(1);
+	});
+
+	it("sends only changed fields on edit so a Bot status change is not overwritten, and Escape ends edit", async () => {
+		const onNewItem = vi.fn();
+		renderHome({ items: makeFeed({ items: [], closed: [], closedCount: 0 }), onNewItem });
+		const progress = document.querySelector<HTMLElement>("[data-bot-home-progress]")!;
+		expect(progress).not.toBeNull();
+		fireEvent.click(within(progress).getByRole("button", { name: "New item" }));
+		expect(onNewItem).toHaveBeenCalledTimes(1);
+		cleanup();
+
+		let serverItem: BotItemDetail = {
+			no: 7,
+			title: "Initial title",
+			status: "in_progress",
+			links: ["https://example.com/old"],
+			body: "Old details",
+			notes: [],
+			createdAt: 1_000,
+			updatedAt: 1_000,
+		};
+		const loadItem = vi.fn(async () => ({ ...serverItem }));
+		const updateItem = vi.fn(async (_botId, _no, patch) => {
+			serverItem = { ...serverItem, ...patch };
+			return { ...serverItem };
+		});
+		let openNo: number | null = 7;
+		const onClose = vi.fn(() => {
+			openNo = null;
+		});
+
+		const view = render(
+			<BotItemDrawer
+				botId="b1"
+				botName="Pika Dev"
+				itemNo={openNo}
+				loadItem={loadItem}
+				updateItem={updateItem}
+				onClose={onClose}
+			/>,
+		);
+		await waitFor(() => expect(screen.getByText("Old details")).toBeTruthy());
+
+		// Open Edit, press Escape without editing, then reopen the same item: it opens in view mode, not the edit form.
+		fireEvent.click(document.querySelector<HTMLElement>("[data-bot-item-menu]")!);
+		fireEvent.click(await screen.findByRole("menuitem", { name: "Edit" }));
+		expect(document.querySelector("[data-bot-item-form='edit']")).not.toBeNull();
+		await settled();
+		await pressEscape();
+		expect(onClose).toHaveBeenCalledTimes(1);
+
+		view.rerender(
+			<BotItemDrawer botId="b1" botName="Pika Dev" itemNo={null} loadItem={loadItem} updateItem={updateItem} onClose={onClose} />,
+		);
+		view.rerender(
+			<BotItemDrawer botId="b1" botName="Pika Dev" itemNo={7} loadItem={loadItem} updateItem={updateItem} onClose={onClose} />,
+		);
+		await waitFor(() => expect(screen.getByText("Old details")).toBeTruthy());
+		expect(document.querySelector("[data-bot-item-form='edit']")).toBeNull();
+
+		// Now open Edit again and only fix the title while the Bot marks the item Done on the server meanwhile.
+		fireEvent.click(document.querySelector<HTMLElement>("[data-bot-item-menu]")!);
+		fireEvent.click(await screen.findByRole("menuitem", { name: "Edit" }));
+		serverItem = { ...serverItem, status: "done", closedAt: 2_000 };
+
+		fireEvent.change(document.querySelector<HTMLInputElement>("[data-bot-item-form-title]")!, {
+			target: { value: "Fixed title" },
+		});
+		await act(async () => {
+			fireEvent.click(document.querySelector<HTMLElement>("[data-bot-item-form-save]")!);
+		});
+
+		// PATCH contains ONLY `title` — never overwrites the Bot's `done` status or untouched body/links.
+		expect(updateItem).toHaveBeenCalledWith("b1", 7, { title: "Fixed title" });
+		await waitFor(() => expect(document.querySelector("[data-bot-item-status-select]")?.textContent).toContain("Done"));
 	});
 });

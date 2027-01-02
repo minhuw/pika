@@ -2,7 +2,6 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { BotConversationsFeed } from "../../cloud/useBotConversations";
 import {
 	ApiError,
-	apiErrorCode,
 	type BotConversationSummary,
 	type BotItemDetail,
 	type BotPauseActionResult,
@@ -898,7 +897,7 @@ export function useBotsWorkspace({
 			try {
 				await api.deleteBotItem(botId, no);
 			} catch (failure) {
-				if (!(failure instanceof ApiError && failure.status === 404 && apiErrorCode(failure) === "item_not_found")) {
+				if (!(failure instanceof ApiError && failure.status === 404)) {
 					throw failure;
 				}
 			}

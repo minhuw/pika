@@ -5,9 +5,11 @@ import { type DocumentPlaces, DocumentPlacesContext } from "../components/Docume
 import { Button, cn, Pressable } from "../components/ui";
 import {
 	ApiContext,
+	ApiError,
 	type BotItemDetail,
 	type BotWebhookSecretResponse,
 	type CreateBotAutomationRequest,
+	type CreateBotItemRequest,
 	type CreateBotRequest,
 	type CreateBotWebhookRequest,
 	type LogicalProject,
@@ -58,7 +60,7 @@ import { parseOrchestrationView } from "../nodes/workspace/orchestration";
 import { placeKey, railNode } from "../nodes/workspace/places";
 import { AgentStatusBadge } from "../nodes/workspace/status";
 import { ThreadTabShell } from "../nodes/workspace/ThreadTabShell";
-import { isClosedBotItemStatus } from "../nodes/workspace/bots/botItems";
+import { isClosedBotItemStatus, parseBotItemLink } from "../nodes/workspace/bots/botItems";
 import type { BotItemsFeed } from "../pages/workspace/useBotItems";
 import { WorkspaceFrame } from "../pages/workspace/WorkspaceCanvas";
 import { AskUserPreview } from "./AskUserPreview";
@@ -1180,6 +1182,53 @@ export function DesignPlayground() {
 		if (!found) throw new Error("Item not found");
 		return found;
 	}, []);
+	const handleDemoCreateBotItem = useCallback(async (botId: string, input: CreateBotItemRequest): Promise<BotItemDetail> => {
+		const trimmedTitle = input.title.trim();
+		if (!trimmedTitle) throw new ApiError(400, "title is required", { error: "bad_request" });
+		if ([...trimmedTitle].length > 200) throw new ApiError(400, "title must be at most 200 characters", { error: "bad_request" });
+		if (input.body && new TextEncoder().encode(input.body).length > 8_192) {
+			throw new ApiError(400, "body must be at most 8192 bytes", { error: "bad_request" });
+		}
+		if (input.note && [...input.note.trim()].length > 1_000) {
+			throw new ApiError(400, "note must be at most 1000 characters", { error: "bad_request" });
+		}
+		if (input.links) {
+			if (input.links.length > 8) throw new ApiError(400, "at most 8 links", { error: "bad_request" });
+			for (const link of input.links) {
+				if (parseBotItemLink(link).kind === "unknown") {
+					throw new ApiError(400, `unknown link "${link}"`, { error: "bad_request" });
+				}
+			}
+		}
+		const now = Date.now();
+		const list = botItemsRef.current[botId] ?? [];
+		const nextNo = list.reduce((max, item) => Math.max(max, item.no), 0) + 1;
+		const status = input.status ?? "planned";
+		const noteText = input.note?.trim();
+		const notes = noteText ? [{ at: now, by: "owner" as const, status, text: noteText }] : [];
+		const created: BotItemDetail = {
+			no: nextNo,
+			title: trimmedTitle,
+			status,
+			...(noteText ? { note: noteText } : {}),
+			links: [...(input.links ?? [])],
+			body: input.body ?? "",
+			notes,
+			createdAt: now,
+			updatedAt: now,
+			...(isClosedBotItemStatus(status) ? { closedAt: now } : {}),
+		};
+		setBotItemsByBot((prev) => ({ ...prev, [botId]: [created, ...(prev[botId] ?? [])] }));
+		setBotItemsVersion((n) => n + 1);
+		return created;
+	}, []);
+	const handleDemoDeleteBotItem = useCallback(async (botId: string, no: number): Promise<void> => {
+		setBotItemsByBot((prev) => ({
+			...prev,
+			[botId]: (prev[botId] ?? []).filter((item) => item.no !== no),
+		}));
+		setBotItemsVersion((n) => n + 1);
+	}, []);
 	const handleDemoUpdateBotItem = useCallback(
 		async (botId: string, no: number, input: UpdateBotItemRequest): Promise<BotItemDetail> => {
 			const now = Date.now();
@@ -1807,7 +1856,9 @@ export function DesignPlayground() {
 									attention={botAttention}
 									items={activeBotItemsFeed}
 									onLoadItem={handleDemoLoadBotItem}
+									onCreateItem={handleDemoCreateBotItem}
 									onUpdateItem={handleDemoUpdateBotItem}
+									onDeleteItem={handleDemoDeleteBotItem}
 									{...(botConversationId ? { selectedConversationId: botConversationId } : {})}
 									draftIntent={botDraftIntent}
 									onSelectConversation={showBotChat}

@@ -90,6 +90,7 @@ export interface BotHomePaneProps {
 	onRetryNeeds?: () => unknown;
 	items?: BotItemsFeed;
 	onOpenItem?: (no: number) => void;
+	onNewItem?: () => void;
 	conversations: readonly BotConversationSummary[];
 	runs: readonly BotRunRecord[];
 	automations: readonly CloudBotAutomation[];
@@ -299,6 +300,7 @@ export function BotHomePane({
 	onRetryNeeds,
 	items,
 	onOpenItem,
+	onNewItem,
 	conversations,
 	runs,
 	automations,
@@ -407,8 +409,22 @@ export function BotHomePane({
 				</div>
 			)}
 
-			{inProgress > 0 && (
-				<Section density="compact" title="In progress" count={inProgress} data-bot-home-progress="">
+			<Section
+				density="compact"
+				title="In progress"
+				{...(inProgress > 0 ? { count: inProgress } : {})}
+				{...(onNewItem
+					? {
+							actions: (
+								<IconButton type="button" label="New item" tooltip size="icon-xs" onClick={onNewItem} data-bot-home-new-item="">
+									<Plus {...uiIcon(14)} />
+								</IconButton>
+							),
+						}
+					: {})}
+				data-bot-home-progress=""
+			>
+				{inProgress > 0 && (
 					<div className="-mx-2">
 						{inProgressItems.map((item) => {
 							const linked = linkedByItemNo.get(item.no);
@@ -461,8 +477,8 @@ export function BotHomePane({
 							);
 						})}
 					</div>
-				</Section>
-			)}
+				)}
+			</Section>
 
 			{waitingItems.length > 0 && (
 				<Section density="compact" title="Waiting" count={waitingItems.length} data-bot-home-waiting="">

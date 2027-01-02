@@ -749,7 +749,9 @@ function MainCanvas(props: WorkspaceMainCanvasProps) {
 					{...(attention ? { attention } : {})}
 					items={botsCtrl.botItems}
 					onLoadItem={botsCtrl.handleLoadBotItem}
+					onCreateItem={botsCtrl.handleCreateBotItem}
 					onUpdateItem={botsCtrl.handleUpdateBotItem}
+					onDeleteItem={botsCtrl.handleDeleteBotItem}
 					conversations={botsCtrl.botConversations}
 					homeConversationId={botsCtrl.selectedBotId && botsCtrl.homeConversationIds.get(botsCtrl.selectedBotId)}
 					selectedConversationId={botsCtrl.selectedConversationId}

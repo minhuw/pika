@@ -4,14 +4,22 @@
  * Unsaved notes use the same discard guard as `BotSettingsDrawer`, and the drawer cannot be closed while saving.
  */
 import { QueryClientContext } from "@tanstack/react-query";
-import { ArrowLeft, Bot, ExternalLink, FileText, Link2, Plus, X } from "lucide-react";
-import { type FormEvent, useContext, useEffect, useId, useMemo, useRef, useState } from "react";
+import { ArrowLeft, Bot, Ellipsis, ExternalLink, FileText, Link2, Pencil, Plus, Trash2, X } from "lucide-react";
+import { type FormEvent, useCallback, useContext, useEffect, useId, useMemo, useRef, useState } from "react";
 import { AgentFace } from "../../../components/AgentFace";
 import { DocumentLink, type DocumentPlaces, DocumentPlacesContext } from "../../../components/DocumentEmbed";
 import { uiIcon } from "../../../components/icons";
 import { Button, IconButton } from "../../../components/ui/button";
 import { ConfirmDialog } from "../../../components/ui/confirm-dialog";
 import { Drawer, DrawerContent, DrawerTitle } from "../../../components/ui/drawer";
+import {
+	DropdownMenu,
+	DropdownMenuContent,
+	DropdownMenuIcon,
+	DropdownMenuItem,
+	DropdownMenuSeparator,
+	DropdownMenuTrigger,
+} from "../../../components/ui/dropdown-menu";
 import { ErrorState } from "../../../components/ui/empty-state";
 import { Field, FormError } from "../../../components/ui/form-field";
 import { Pressable } from "../../../components/ui/pressable";
@@ -28,6 +36,7 @@ import {
 	type BotItemDetail,
 	type BotItemStatus,
 	type BotItemSummary,
+	type CreateBotItemRequest,
 	type UpdateBotItemRequest,
 } from "../../../lib/api";
 import { DOCUMENT_WORD, serverAddress } from "../../../lib/documentRefs";
@@ -37,6 +46,7 @@ import { usePhoneViewport } from "../../../lib/phone";
 import { agentLabel, type NodeView } from "../../client";
 import { sanitize } from "../../contract";
 import { conversationTitle } from "./botActivity";
+import { BotItemForm, type BotItemFormGuard } from "./BotItemForm";
 import {
 	BOT_ITEM_STATUS_LABELS,
 	BOT_ITEM_STATUS_META,
@@ -52,14 +62,23 @@ function isItemNotFound(failure: unknown): boolean {
 	return failure instanceof ApiError && (failure.status === 404 || apiErrorCode(failure) === "item_not_found");
 }
 
+function sameStringList(a: readonly string[], b: readonly string[]): boolean {
+	return a.length === b.length && a.every((item, index) => item === b[index]);
+}
+
 export interface BotItemDrawerProps {
 	botId: string;
 	botName: string;
 	itemNo: number | null;
+	creating?: boolean;
+	createKey?: number;
 	summary?: BotItemSummary | undefined;
 	itemsVersion?: number | undefined;
 	loadItem: (botId: string, no: number) => Promise<BotItemDetail>;
+	createItem?: (botId: string, input: CreateBotItemRequest) => Promise<BotItemDetail>;
 	updateItem: (botId: string, no: number, input: UpdateBotItemRequest) => Promise<BotItemDetail>;
+	deleteItem?: (botId: string, no: number) => Promise<void>;
+	onDeleted?: (no: number) => void;
 	nodes?: readonly NodeView[];
 	conversations?: readonly BotConversationSummary[];
 	onOpenAgent?: (nodeId: string, agentId: string) => void;
@@ -68,14 +87,21 @@ export interface BotItemDrawerProps {
 	onClose: () => void;
 }
 
+const CLEAN_FORM: BotItemFormGuard = { dirty: false, saving: false };
+
 export function BotItemDrawer({
 	botId,
 	botName,
 	itemNo,
+	creating = false,
+	createKey = 0,
 	summary,
 	itemsVersion = 0,
 	loadItem,
+	createItem,
 	updateItem,
+	deleteItem,
+	onDeleted,
 	nodes = [],
 	conversations = [],
 	onOpenAgent,
@@ -85,7 +111,8 @@ export function BotItemDrawer({
 }: BotItemDrawerProps) {
 	const phone = usePhoneViewport();
 	const toast = useToast();
-	const now = useNow(itemNo !== null, CLOCK_MS);
+	const isOpen = creating || itemNo !== null;
+	const now = useNow(isOpen && !creating, CLOCK_MS);
 	const noteFieldId = useId();
 	const outerPlaces = useContext(DocumentPlacesContext);
 	const apiInContext = useContext(ApiContext);
@@ -107,6 +134,10 @@ export function BotItemDrawer({
 	const [noteText, setNoteText] = useState("");
 	const [saving, setSaving] = useState(false);
 	const [saveError, setSaveError] = useState<string | null>(null);
+	const [editing, setEditing] = useState(false);
+	const [formGuard, setFormGuard] = useState<BotItemFormGuard>(CLEAN_FORM);
+	const [confirmDelete, setConfirmDelete] = useState(false);
+	const [deleting, setDeleting] = useState(false);
 	const [leaving, setLeaving] = useState<{ go: () => void } | null>(null);
 
 	const loadSeqRef = useRef(0);
@@ -121,18 +152,27 @@ export function BotItemDrawer({
 	loadItemRef.current = loadItem;
 	const lastItemKeyRef = useRef<string | null>(null);
 	const openKeyRef = useRef<string | null>(null);
-	openKeyRef.current = itemNo !== null ? `${botId}:${itemNo}` : null;
+	openKeyRef.current = !creating && itemNo !== null ? `${botId}:${itemNo}` : null;
 	const detailRef = useRef<BotItemDetail | null>(detail);
 	detailRef.current = detail;
-	const savingRef = useRef(saving);
-	savingRef.current = saving;
-	const hasUnsavedNote = noteOpen && noteText.trim().length > 0;
-	const hasUnsavedNoteRef = useRef(hasUnsavedNote);
-	hasUnsavedNoteRef.current = hasUnsavedNote;
+
+	const busySaving = saving || deleting || formGuard.saving;
+	const busySavingRef = useRef(busySaving);
+	busySavingRef.current = busySaving;
+	const hasUnsavedNote = !creating && !editing && noteOpen && noteText.trim().length > 0;
+	const hasUnsavedForm = (creating || editing) && formGuard.dirty;
+	const hasUnsaved = hasUnsavedNote || hasUnsavedForm;
+	const hasUnsavedRef = useRef(hasUnsaved);
+	hasUnsavedRef.current = hasUnsaved;
 	const onCloseRef = useRef(onClose);
 	onCloseRef.current = onClose;
 	const toastRef = useRef(toast);
 	toastRef.current = toast;
+
+	const handleFormGuardChange = useCallback((next: BotItemFormGuard) => {
+		busySavingRef.current = saving || deleting || next.saving;
+		setFormGuard(next);
+	}, [deleting, saving]);
 
 	const resetNoteDraft = () => {
 		setNoteOpen(false);
@@ -143,21 +183,23 @@ export function BotItemDrawer({
 
 	const leaveRef = useRef<(go: () => void) => void>(() => {});
 	leaveRef.current = (go: () => void) => {
-		if (savingRef.current) return;
-		if (hasUnsavedNoteRef.current) setLeaving({ go });
+		if (busySavingRef.current) return;
+		if (hasUnsavedRef.current) setLeaving({ go });
 		else go();
 	};
 	const leave = (go: () => void) => leaveRef.current(go);
 	const close = () => leave(() => onCloseRef.current());
 
-	const atRisk = itemNo !== null && (saving || hasUnsavedNote);
+	const atRisk = isOpen && (busySaving || hasUnsaved);
 	useEffect(() => {
 		if (!atRisk) return;
 		return guardLeaving((go) => {
-			if (savingRef.current) return;
+			if (busySavingRef.current) return;
 			setLeaving({
 				go: () => {
 					resetNoteDraft();
+					setEditing(false);
+					setFormGuard(CLEAN_FORM);
 					onCloseRef.current();
 					go();
 				},
@@ -166,7 +208,13 @@ export function BotItemDrawer({
 	}, [atRisk]);
 
 	useEffect(() => {
-		if (itemNo === null) return;
+		if (creating || itemNo === null) {
+			setEditing(false);
+			setFormGuard(CLEAN_FORM);
+			setConfirmDelete(false);
+			setLeaving(null);
+			return;
+		}
 		const targetKey = `${botId}:${itemNo}`;
 		const switching = lastItemKeyRef.current !== targetKey;
 		lastItemKeyRef.current = targetKey;
@@ -181,6 +229,9 @@ export function BotItemDrawer({
 			setSavingStatus(null);
 			setNoteText("");
 			setSaveError(null);
+			setEditing(false);
+			setFormGuard(CLEAN_FORM);
+			setConfirmDelete(false);
 			setLeaving(null);
 		}
 
@@ -216,7 +267,7 @@ export function BotItemDrawer({
 					setLoadError(message);
 				}
 			});
-	}, [botId, itemNo, itemsVersion, retryTick]);
+	}, [botId, creating, itemNo, itemsVersion, retryTick]);
 
 	const documentPlaces = useMemo<DocumentPlaces | undefined>(() => {
 		if (!apiInContext || !queryClientInContext) return undefined;
@@ -244,12 +295,79 @@ export function BotItemDrawer({
 		return { server: serverAddress(apiInContext.url("")), open, openFull: open };
 	}, [apiInContext, onOpenDocument, outerPlaces, queryClientInContext]);
 
-	const activeDetail = itemNo !== null && detail?.no === itemNo ? detail : null;
-	const effectiveTitle = sanitize(activeDetail?.title ?? summary?.title ?? (shownNo !== null ? `Item ${shownNo}` : ""));
+	const activeDetail = !creating && itemNo !== null && detail?.no === itemNo ? detail : null;
+	const effectiveTitle = creating
+		? "New item"
+		: sanitize(activeDetail?.title ?? summary?.title ?? (shownNo !== null ? `Item ${shownNo}` : ""));
 	const displayedStatus = savingStatus ?? pendingStatus ?? activeDetail?.status ?? summary?.status ?? "planned";
 
+	const handleCreate = async (input: CreateBotItemRequest) => {
+		if (!createItem) throw new Error("Creating items is unavailable.");
+		const created = await createItem(botId, input);
+		// If a lost reply replayed the first version for this requestId after the owner edited the form, apply the new words.
+		const diff: UpdateBotItemRequest = {};
+		if (created.title !== input.title) diff.title = input.title;
+		if ((created.body ?? "") !== (input.body ?? "")) diff.body = input.body ?? "";
+		if (input.status !== undefined && created.status !== input.status) diff.status = input.status;
+		const wantedLinks = input.links ?? [];
+		if (!sameStringList(created.links, wantedLinks)) diff.links = wantedLinks;
+		const wantedNote = input.note?.trim();
+		if (wantedNote && !created.notes.some((entry) => entry.by === "owner" && entry.text === wantedNote)) {
+			diff.note = wantedNote;
+		}
+		if (Object.keys(diff).length > 0) {
+			await updateItem(botId, created.no, diff);
+		}
+		if (mountedRef.current) {
+			setFormGuard(CLEAN_FORM);
+			onCloseRef.current();
+		}
+	};
+
+	const handleEditSave = async (input: UpdateBotItemRequest) => {
+		if (!activeDetail) return;
+		const updated = await updateItem(botId, activeDetail.no, input);
+		if (mountedRef.current) {
+			setDetail(updated);
+			setEditing(false);
+			setFormGuard(CLEAN_FORM);
+			resetNoteDraft();
+		}
+	};
+
+	const handleDelete = async () => {
+		if (!activeDetail || !deleteItem || deleting) return;
+		const targetNo = activeDetail.no;
+		const startedKey = `${botId}:${targetNo}`;
+		setDeleting(true);
+		setSaveError(null);
+		try {
+			await deleteItem(botId, targetNo);
+		} catch (failure) {
+			if (!isItemNotFound(failure)) {
+				const reason = errorText(failure).trim();
+				const message = reason ? `Not deleted: ${reason}` : "Not deleted";
+				if (mountedRef.current && openKeyRef.current === startedKey) {
+					setDeleting(false);
+					setConfirmDelete(false);
+					setSaveError(message);
+				} else {
+					toastRef.current.show(message);
+				}
+				return;
+			}
+		}
+		if (mountedRef.current) {
+			setDeleting(false);
+			setConfirmDelete(false);
+			resetNoteDraft();
+			onDeleted?.(targetNo);
+			onCloseRef.current();
+		}
+	};
+
 	const commitUpdate = async (input: UpdateBotItemRequest) => {
-		if (itemNo === null || savingRef.current) return;
+		if (itemNo === null || busySavingRef.current) return;
 		const startedKey = `${botId}:${itemNo}`;
 		setSaving(true);
 		setSavingStatus(input.status ?? null);
@@ -348,48 +466,105 @@ export function BotItemDrawer({
 
 	return (
 		<Drawer
-			open={itemNo !== null}
+			open={isOpen}
 			onOpenChange={(open, details) => {
 				if (open) return;
-				if (savingRef.current) {
+				if (busySavingRef.current) {
 					details.cancel();
 					return;
 				}
-				if (hasUnsavedNoteRef.current) {
+				if (hasUnsavedRef.current) {
 					details.cancel();
 					setLeaving({ go: () => onCloseRef.current() });
 					return;
 				}
+				setEditing(false);
+				setFormGuard(CLEAN_FORM);
 				onCloseRef.current();
 			}}
 		>
 			<DrawerContent
 				aria-modal="true"
 				className={phone ? "w-full border-l-0" : undefined}
-				data-bot-item-drawer={shownNo !== null ? String(shownNo) : undefined}
+				data-bot-item-drawer={creating ? "new" : shownNo !== null ? String(shownNo) : undefined}
 			>
-				<div className="flex min-h-11 shrink-0 items-start gap-2 border-b border-line py-2 pr-2 pl-6 max-sm:pl-2">
+				<div className="flex min-h-11 shrink-0 items-start gap-2 border-b border-line py-2 pr-2 pl-6 max-sm:py-0 max-sm:pl-2">
 					{phone && (
-						<Button type="button" variant="ghost" className="h-11 shrink-0 px-2" disabled={saving} onClick={close} data-bot-item-back="">
+						<Button type="button" variant="ghost" className="h-11 shrink-0 px-2" disabled={busySaving} onClick={close} data-bot-item-back="">
 							<ArrowLeft {...uiIcon()} />
 							Back to chat
 						</Button>
 					)}
-					{shownNo !== null && (
-						<span className="mt-1 shrink-0 font-mono text-meta text-subtle tnum" data-bot-item-no={shownNo}>
+					{!creating && shownNo !== null && (
+						<span className="mt-[5px] shrink-0 font-mono text-meta text-subtle tnum max-sm:mt-[13px]" data-bot-item-no={shownNo}>
 							#{shownNo}
 						</span>
 					)}
-					<DrawerTitle className="min-w-0 flex-1 py-0.5 [overflow-wrap:anywhere]">{effectiveTitle}</DrawerTitle>
+					<DrawerTitle className="min-w-0 flex-1 py-[3px] [overflow-wrap:anywhere] max-sm:py-[11px]">{effectiveTitle}</DrawerTitle>
+					{!creating && activeDetail && !editing && !itemDeleted && (
+						<DropdownMenu>
+							<DropdownMenuTrigger
+								render={
+									<IconButton
+										type="button"
+										label={`Actions for item ${activeDetail.no}`}
+										className="shrink-0 max-sm:size-11"
+										disabled={busySaving}
+										data-bot-item-menu=""
+									>
+										<Ellipsis {...uiIcon()} />
+									</IconButton>
+								}
+							/>
+							<DropdownMenuContent align="end">
+								<DropdownMenuItem
+									onClick={() =>
+										leave(() => {
+											resetNoteDraft();
+											setEditing(true);
+										})
+									}
+									data-bot-item-edit=""
+								>
+									<DropdownMenuIcon>
+										<Pencil {...uiIcon(14)} />
+									</DropdownMenuIcon>
+									Edit
+								</DropdownMenuItem>
+								{deleteItem && (
+									<>
+										<DropdownMenuSeparator />
+										<DropdownMenuItem variant="destructive" onClick={() => setConfirmDelete(true)} data-bot-item-delete="">
+											<DropdownMenuIcon>
+												<Trash2 {...uiIcon(14)} />
+											</DropdownMenuIcon>
+											Delete
+										</DropdownMenuItem>
+									</>
+								)}
+							</DropdownMenuContent>
+						</DropdownMenu>
+					)}
 					{!phone && (
-						<IconButton type="button" label="Close" className="shrink-0" disabled={saving} onClick={close} data-bot-item-close="">
+						<IconButton type="button" label="Close" className="shrink-0" disabled={busySaving} onClick={close} data-bot-item-close="">
 							<X {...uiIcon()} />
 						</IconButton>
 					)}
 				</div>
 
 				<div className="min-h-0 flex-1 space-y-5 overflow-y-auto scroll-stable px-6 py-4 max-sm:px-4">
-					{loading && !activeDetail ? (
+					{creating ? (
+						<BotItemForm
+							key={`create-${createKey}`}
+							mode="create"
+							onSubmit={handleCreate}
+							onCancel={() => {
+								setFormGuard(CLEAN_FORM);
+								onCloseRef.current();
+							}}
+							onGuardChange={handleFormGuardChange}
+						/>
+					) : loading && !activeDetail ? (
 						<div data-bot-item-loading="">
 							<SkeletonLines lines={3} />
 						</div>
@@ -406,6 +581,18 @@ export function BotItemDrawer({
 								onRetry={() => setRetryTick((n) => n + 1)}
 							/>
 						</div>
+					) : activeDetail && editing ? (
+						<BotItemForm
+							key={`edit-${activeDetail.no}`}
+							mode="edit"
+							initial={activeDetail}
+							onSubmit={handleEditSave}
+							onCancel={() => {
+								setFormGuard(CLEAN_FORM);
+								setEditing(false);
+							}}
+							onGuardChange={handleFormGuardChange}
+						/>
 					) : activeDetail ? (
 						<>
 							{itemDeleted && (
@@ -574,9 +761,9 @@ export function BotItemDrawer({
 					) : null}
 				</div>
 
-				{leaving && itemNo !== null && (
+				{leaving && isOpen && (
 					<ConfirmDialog
-						title="Discard unsaved note?"
+						title={hasUnsavedForm ? "Discard unsaved changes?" : "Discard unsaved note?"}
 						confirmLabel="Discard"
 						label="confirm-close-bot-item"
 						onCancel={() => setLeaving(null)}
@@ -584,10 +771,25 @@ export function BotItemDrawer({
 							const go = leaving.go;
 							setLeaving(null);
 							resetNoteDraft();
+							setEditing(false);
+							setFormGuard(CLEAN_FORM);
 							go();
 						}}
 					>
-						<p>Your note is not saved and will be lost.</p>
+						<p>{hasUnsavedForm ? "Your changes are not saved and will be lost." : "Your note is not saved and will be lost."}</p>
+					</ConfirmDialog>
+				)}
+
+				{confirmDelete && activeDetail && (
+					<ConfirmDialog
+						title={`Delete item ${activeDetail.no}?`}
+						confirmLabel={deleting ? "Deleting…" : "Delete"}
+						locked={deleting}
+						label="confirm-delete-bot-item"
+						onCancel={() => setConfirmDelete(false)}
+						onConfirm={() => void handleDelete()}
+					>
+						{sanitize(activeDetail.title)}
 					</ConfirmDialog>
 				)}
 			</DrawerContent>

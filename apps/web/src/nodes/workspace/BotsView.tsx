@@ -10,6 +10,7 @@ import { Sheet, SheetContent, SheetTitle } from "../../components/ui/sheet";
 import { StatusDot, StatusLabel } from "../../components/ui/status";
 import {
 	ApiContext,
+	ApiError,
 	type BotConversationSummary,
 	type BotItemDetail,
 	type BotPauseActionResult,
@@ -19,6 +20,7 @@ import {
 	type CloudBotRecord,
 	type CloudBotWebhookDelivery,
 	type CreateBotAutomationRequest,
+	type CreateBotItemRequest,
 	type CreateBotRequest,
 	type CreateBotWebhookRequest,
 	type LogicalProject,
@@ -286,7 +288,9 @@ export interface BotsCanvasProps {
 	/** The live list of this Bot's items. */
 	items?: BotItemsFeed;
 	onLoadItem?: (botId: string, no: number) => Promise<BotItemDetail>;
+	onCreateItem?: (botId: string, input: CreateBotItemRequest) => Promise<BotItemDetail>;
 	onUpdateItem?: (botId: string, no: number, input: UpdateBotItemRequest) => Promise<BotItemDetail>;
+	onDeleteItem?: (botId: string, no: number) => Promise<void>;
 	/** Known conversations of this Bot; those of its detail when left out. */
 	conversations?: readonly BotConversationSummary[];
 	homeConversationId?: string;
@@ -370,7 +374,9 @@ export function BotsCanvas({
 	attention,
 	items,
 	onLoadItem,
+	onCreateItem,
 	onUpdateItem,
+	onDeleteItem,
 	conversations: knownConversations,
 	homeConversationId,
 	selectedConversationId,
@@ -434,7 +440,10 @@ export function BotsCanvas({
 	const [ownSettings, setOwnSettings] = useState<BotSettingsTarget | null>(null);
 	/** The Sheet of a narrow canvas. It is no choice for the dock, so it is never kept. */
 	const [sheetFor, setSheetFor] = useState<string>();
-	const [openItemFor, setOpenItemFor] = useState<{ botId: string; no: number } | null>(null);
+	const [openItemFor, setOpenItemFor] = useState<
+		{ botId: string; mode: "view"; no: number } | { botId: string; mode: "create"; key: number } | null
+	>(null);
+	const createKeyRef = useRef(0);
 	const [actionError, setActionError] = useState<string | null>(null);
 
 	// Load `/api/v1/cloud/models` when the caller did not supply `cloudProviders`.
@@ -553,6 +562,17 @@ export function BotsCanvas({
 		[api, onLoadItem],
 	);
 
+	const handleCreateItem = useCallback(
+		async (targetBotId: string, input: CreateBotItemRequest): Promise<BotItemDetail> => {
+			if (onCreateItem) return onCreateItem(targetBotId, input);
+			if (!api) throw new Error("Items API is unavailable.");
+			const created = await api.createBotItem(targetBotId, input);
+			void items?.refresh();
+			return created;
+		},
+		[api, items, onCreateItem],
+	);
+
 	const handleUpdateItem = useCallback(
 		async (targetBotId: string, no: number, input: UpdateBotItemRequest): Promise<BotItemDetail> => {
 			if (onUpdateItem) return onUpdateItem(targetBotId, no, input);
@@ -562,6 +582,23 @@ export function BotsCanvas({
 			return updated;
 		},
 		[api, items, onUpdateItem],
+	);
+
+	const handleDeleteItem = useCallback(
+		async (targetBotId: string, no: number): Promise<void> => {
+			if (onDeleteItem) {
+				await onDeleteItem(targetBotId, no);
+				return;
+			}
+			if (!api) throw new Error("Items API is unavailable.");
+			try {
+				await api.deleteBotItem(targetBotId, no);
+			} catch (failure) {
+				if (!(failure instanceof ApiError && failure.status === 404)) throw failure;
+			}
+			void items?.refresh();
+		},
+		[api, items, onDeleteItem],
 	);
 
 	const agents = useMemo(() => controlledAgents(nodes).filter((entry) => entry.botId === botId), [botId, nodes]);
@@ -706,14 +743,22 @@ export function BotsCanvas({
 		void handleResumeBot().catch((failure: unknown) => setActionError(errorText(failure)));
 	};
 
-	const openItemNo = openItemFor && openItemFor.botId === bot.id ? openItemFor.no : null;
+	const activeItemDrawer = openItemFor && openItemFor.botId === bot.id ? openItemFor : null;
+	const openItemNo = activeItemDrawer?.mode === "view" ? activeItemDrawer.no : null;
+	const creatingItem = activeItemDrawer?.mode === "create";
+	const createItemKey = activeItemDrawer?.mode === "create" ? activeItemDrawer.key : 0;
 	const openItemSummary =
 		openItemNo !== null
 			? (items?.items.find((item) => item.no === openItemNo) ?? items?.closed.find((item) => item.no === openItemNo))
 			: undefined;
 	const openItem = (no: number) => {
 		closeSheet();
-		setOpenItemFor({ botId: bot.id, no });
+		setOpenItemFor({ botId: bot.id, mode: "view", no });
+	};
+	const openNewItem = () => {
+		closeSheet();
+		createKeyRef.current += 1;
+		setOpenItemFor({ botId: bot.id, mode: "create", key: createKeyRef.current });
 	};
 
 	const home = (
@@ -727,6 +772,7 @@ export function BotsCanvas({
 			{...(attention ? { onRetryNeeds: () => void attention.refresh() } : {})}
 			{...(items ? { items } : {})}
 			onOpenItem={openItem}
+			onNewItem={openNewItem}
 			conversations={conversations}
 			runs={detail?.runs ?? []}
 			automations={automations ?? []}
@@ -882,10 +928,14 @@ export function BotsCanvas({
 				botId={bot.id}
 				botName={bot.name}
 				itemNo={openItemNo}
+				creating={creatingItem}
+				createKey={createItemKey}
 				summary={openItemSummary}
 				itemsVersion={items?.version}
 				loadItem={handleLoadItem}
+				createItem={handleCreateItem}
 				updateItem={handleUpdateItem}
+				deleteItem={handleDeleteItem}
 				nodes={nodes}
 				conversations={conversations}
 				{...(openAgent ? { onOpenAgent: openAgent } : {})}
