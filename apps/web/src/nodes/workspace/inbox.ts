@@ -1,5 +1,6 @@
 import type { NodeView } from "../client";
-import { type AgentInfo, type InterruptedByRestart, sanitize, type TerminalInfo } from "../contract";
+import { type AgentInfo, type InterruptedByRestart, type PendingAgentUIRequest, sanitize, type TerminalInfo } from "../contract";
+import { deriveAgentActor } from "./cloudCollaboration";
 
 export type Section = "needs" | "failed" | "done" | "working" | "quiet";
 export const SECTIONS: readonly Section[] = ["needs", "failed", "done", "working", "quiet"];
@@ -25,8 +26,25 @@ export const cutOffByRestart = (agent: AgentInfo): InterruptedByRestart | undefi
 /** How a turn ended that the owner has not read. One that failed is told as such until it is read, also after a later good one. */
 export type UnreadTurn = "finished" | "failed";
 
+/** Pending UI requests that go straight to the owner (omitting `ask_user` for a Bot-controlled Agent, which routes via `agent_question`). */
+export function ownerPendingRequests(agent: AgentInfo): readonly PendingAgentUIRequest[] {
+	if (deriveAgentActor(agent).kind !== "bot") return agent.pendingRequests;
+	return agent.pendingRequests.filter((req) => req.method !== "ask_user");
+}
+
+/** True when a Bot-controlled Agent is waiting solely on an `ask_user` question (handled by the Bot first via `agent_question`). */
+export function isBotControlledAskOnly(agent: AgentInfo): boolean {
+	return (
+		deriveAgentActor(agent).kind === "bot" &&
+		agent.pendingRequests.length > 0 &&
+		agent.pendingRequests.every((req) => req.method === "ask_user")
+	);
+}
+
 export function agentRawSection(agent: AgentInfo, unread?: UnreadTurn): Section {
-	if (agent.runState === "waiting_approval" || agent.pendingRequests.length > 0) return "needs";
+	const ownerRequests = ownerPendingRequests(agent);
+	if (ownerRequests.length > 0) return "needs";
+	if (agent.runState === "waiting_approval" && !isBotControlledAskOnly(agent)) return "needs";
 	// Only the owner can say whether it goes on.
 	if (cutOffByRestart(agent)) return "needs";
 	if (agent.runState === "interrupted") return "failed";
@@ -36,7 +54,14 @@ export function agentRawSection(agent: AgentInfo, unread?: UnreadTurn): Section 
 	) {
 		return "failed";
 	}
-	if (agent.runState === "running" || agent.runState === "queued" || (agent.subagents ?? 0) > 0) return "working";
+	if (
+		agent.runState === "running" ||
+		agent.runState === "queued" ||
+		isBotControlledAskOnly(agent) ||
+		(agent.subagents ?? 0) > 0
+	) {
+		return "working";
+	}
 	if (unread === "failed") return "failed";
 	return unread ? "done" : "quiet";
 }
@@ -70,7 +95,7 @@ function entryReportedAt(entry: InboxEntry): number | undefined {
 function entryWaitingSince(entry: InboxEntry): number | undefined {
 	const cutOff = entry.agent && cutOffByRestart(entry.agent);
 	if (cutOff) return cutOff.at;
-	const asked = entry.agent?.pendingRequests.map((r) => r.createdAt).filter(Number.isFinite) ?? [];
+	const asked = entry.agent ? ownerPendingRequests(entry.agent).map((r) => r.createdAt).filter(Number.isFinite) : [];
 	return asked.length > 0 ? Math.min(...asked) : undefined;
 }
 
@@ -262,10 +287,11 @@ export const clockInterval = (layout: InboxLayout): number => (layout.working.le
 
 export function needKind(target: TerminalInfo | AgentInfo): "permission" | "question" | "auth" {
 	if ("agentId" in target) {
-		const method = target.pendingRequests[0]?.method;
+		const reqs = ownerPendingRequests(target);
+		const method = reqs[0]?.method;
 		if (method === "confirm" || method === "diff_review" || method === "herder_review") return "permission";
 		// A waiting_approval agent may have its pending request compacted away; it is still waiting for permission.
-		if (target.pendingRequests.length === 0 && target.runState === "waiting_approval") return "permission";
+		if (reqs.length === 0 && target.runState === "waiting_approval") return "permission";
 		return "question";
 	}
 	return "question";
@@ -277,7 +303,7 @@ export function attentionText(target: TerminalInfo | AgentInfo, placement: Place
 	if ("agentId" in target) {
 		const cutOff = cutOffByRestart(target);
 		if (cutOff) return ["Interrupted by a restart", cutOff.doing].filter(Boolean).join(" · ");
-		if (placement.section === "needs") return sanitize(target.pendingRequests[0]?.title) || "Waiting for approval";
+		if (placement.section === "needs") return sanitize(ownerPendingRequests(target)[0]?.title) || "Waiting for approval";
 		if (placement.section === "failed") {
 			if (target.runState === "interrupted") return "Worker exited · click Continue";
 			if (!target.exited && target.failedTurn) return failedTurnText(target);

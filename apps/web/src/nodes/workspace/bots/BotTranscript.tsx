@@ -35,7 +35,7 @@ export interface WorkedItem {
 export type TranscriptItem =
 	| { kind: "user"; key: string; entryId: number; text: string }
 	| { kind: "text"; key: string; entryId: number; text: string }
-	| { kind: "question"; key: string; entryId: number; itemId: string }
+	| { kind: "question"; key: string; entryId: number; itemId: string; fallbackText?: string }
 	| { kind: "error"; key: string; entryId: number; text: string }
 	| { kind: "tool_error"; key: string; entryId: number; name: string; input?: string; text: string }
 	| { kind: "compaction"; key: string }
@@ -115,6 +115,11 @@ function botAskItemId(output: string): string | undefined {
 	}
 }
 
+function agentQuestionItemId(text: string): string | undefined {
+	const match = /^Question\s+(agentq_[A-Za-z0-9_-]+)\b/.exec(text.trimStart());
+	return match?.[1];
+}
+
 interface OpenFold {
 	item: WorkedItem;
 	start: number | undefined;
@@ -162,7 +167,12 @@ export function buildTranscript(entries: readonly CloudMessageEntry[]): Transcri
 		}
 		if (role === "user") {
 			const text = textOf(blocks, "\n");
-			if (text) show({ kind: "user", key, entryId: entry.id, text });
+			const agentQuestionId = text ? agentQuestionItemId(text) : undefined;
+			if (agentQuestionId) {
+				show({ kind: "question", key: `${key}-question`, entryId: entry.id, itemId: agentQuestionId, fallbackText: text });
+			} else if (text) {
+				show({ kind: "user", key, entryId: entry.id, text });
+			}
 			workSince = at;
 			continue;
 		}
@@ -291,7 +301,7 @@ function TranscriptRow({
 	renderQuestion,
 }: {
 	item: TranscriptItem;
-	renderQuestion?: ((itemId: string) => ReactNode) | undefined;
+	renderQuestion?: ((itemId: string, fallbackText?: string) => ReactNode) | undefined;
 }): ReactNode {
 	switch (item.kind) {
 		case "user":
@@ -303,7 +313,7 @@ function TranscriptRow({
 				</div>
 			);
 		case "question":
-			return renderQuestion ? renderQuestion(item.itemId) : null;
+			return renderQuestion ? renderQuestion(item.itemId, item.fallbackText) : null;
 		case "worked":
 			return <WorkedRow item={item} />;
 		case "tool_error":
@@ -354,8 +364,8 @@ export interface BotTranscriptProps {
 	/** The Agents this client knows, by agent id, for live links in an answer. */
 	liveAgents?: ReadonlyMap<string, LiveAgentRef>;
 	onOpenAgent?: (nodeId: string, agentId: string) => void;
-	/** Renders a `bot_ask` question card inline in the transcript by its `AttentionItem` id. */
-	renderQuestion?: (itemId: string) => ReactNode;
+	/** Renders a question card inline in the transcript by its `AttentionItem` id (with optional plain text fallback if expired). */
+	renderQuestion?: (itemId: string, fallbackText?: string) => ReactNode;
 	children?: ReactNode;
 }
 

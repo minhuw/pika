@@ -13,7 +13,7 @@
 import { createMemoryDevice, type Entry, type Holder, newEntryId, Outbox, type Store } from "@pika/outbox";
 import { createContext, useContext, useSyncExternalStore } from "react";
 import { outboxForScope } from "../lib/outbox";
-import type { AgentImage, Checkout, PendingAgentUIRequest } from "./contract";
+import type { AgentImage, AskUserQuestion, Checkout, PendingAgentUIRequest } from "./contract";
 import type { SurfaceContextChip } from "./workspace/surfaceContext";
 
 /** A message with a lost answer auto-resends with the same entry id only while younger than this. */
@@ -181,11 +181,71 @@ function isAnswerData(value: unknown): value is AnswerData {
 	);
 }
 
+const ATTENTION_DRAFT_SCOPE = "attention";
+const agentQuestionIdCache = new Map<string, string>();
+
+/** Deterministic `agent_question` item id matching `agent_question_item_id` on the server (`agentq_` + hex SHA-256 of `<nodeId>\n<agentId>\n<requestId>`). */
+export async function agentQuestionItemId(nodeId: string, agentId: string, requestId: string): Promise<string> {
+	const cacheKey = `${nodeId}\n${agentId}\n${requestId}`;
+	const cached = agentQuestionIdCache.get(cacheKey);
+	if (cached) return cached;
+	const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(cacheKey));
+	const hex = [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
+	const id = `agentq_${hex}`;
+	agentQuestionIdCache.set(cacheKey, id);
+	return id;
+}
+
+/** True when the owner typed own words (not merely clicked a preset option). */
+export function hasOwnTypedAnswerWords(answers: Readonly<Record<string, AnswerToQuestion>> | undefined): boolean {
+	if (!answers) return false;
+	return Object.values(answers).some((entry) => (entry.otherActive || entry.selected.length === 0) && entry.otherText.trim().length > 0);
+}
+
+function mapOptionSelectionId(selId: string, question?: AskUserQuestion): string {
+	if (question?.options) {
+		const idx = question.options.findIndex((opt) => opt.id === selId);
+		if (idx >= 0) return String(idx);
+	}
+	const m = /^opt(\d+)$/.exec(selId);
+	return m ? String(Math.max(0, Number(m[1]) - 1)) : selId;
+}
+
+/** Normalizes an Agent-view `AskUserCard` draft (`q1`/`opt1` keys) into the positional `"0"`, `"1"`, … format used by `AttentionQuestion`. */
+export function normalizeAgentAnswerDraft(draft: TypedAnswers, questions?: readonly AskUserQuestion[]): TypedAnswers {
+	const out: Record<string, AnswerToQuestion> = {};
+	if (questions && questions.length > 0) {
+		for (let i = 0; i < questions.length; i += 1) {
+			const q = questions[i]!;
+			const entry = draft.answers[q.id] ?? draft.answers[String(i)];
+			if (!entry) continue;
+			out[String(i)] = {
+				selected: entry.selected.map((sel) => mapOptionSelectionId(sel, q)),
+				otherActive: entry.otherActive,
+				otherText: entry.otherText,
+			};
+		}
+		return { answers: out, note: "", noteOpen: false };
+	}
+	for (const [key, entry] of Object.entries(draft.answers)) {
+		const m = /^q(\d+)$/.exec(key);
+		const pos = m ? String(Math.max(0, Number(m[1]) - 1)) : key;
+		out[pos] = {
+			selected: entry.selected.map((sel) => mapOptionSelectionId(sel)),
+			otherActive: entry.otherActive,
+			otherText: entry.otherText,
+		};
+	}
+	return { answers: out, note: "", noteOpen: false };
+}
+
 /** Answers to agent questions (`AskUserCard`), backed by `@pika/outbox` (`answers` address). */
 export class AnswerDrafts {
 	readonly #getHolder: () => Holder;
 	readonly #notify: () => void;
 	readonly #listeners = new Set<() => void>();
+	readonly #botQuestionsByReq = new Map<string, readonly AskUserQuestion[]>();
+	readonly #preserving = new Set<string>();
 	#allSnapshot: readonly {
 		id: string;
 		text: string;
@@ -276,21 +336,82 @@ export class AnswerDrafts {
 		if (existing.length > 0) this.#notify();
 	}
 
-	/** Removes answers whose question is gone. `agents` are as their nodes listed them; of others nothing is known. */
+	/** Moves own words typed in a Bot-controlled Agent's view to `("attention", itemId)` before removing `(agentId, requestId)`. */
+	preserveBotQuestionDraft(
+		agentId: string,
+		requestId: string,
+		itemId: string,
+		draft: TypedAnswers,
+		questions?: readonly AskUserQuestion[],
+	): boolean {
+		const keptWords = hasOwnTypedAnswerWords(draft.answers);
+		if (keptWords) {
+			const existing = this.read(ATTENTION_DRAFT_SCOPE, itemId);
+			if (!hasOwnTypedAnswerWords(existing?.answers)) {
+				const normalized = normalizeAgentAnswerDraft(draft, questions ?? this.#botQuestionsByReq.get(answerKey(agentId, requestId)));
+				this.write(ATTENTION_DRAFT_SCOPE, itemId, normalized);
+			}
+		}
+		this.remove(agentId, requestId);
+		this.#botQuestionsByReq.delete(answerKey(agentId, requestId));
+		return keptWords;
+	}
+
+	/** Removes answers whose question is gone. For a Bot-controlled Agent, own words move to `("attention", itemId)` first. */
 	settle(
-		agents: Iterable<{ agentId: string; pendingRequests: readonly PendingAgentUIRequest[] }>,
+		agents: Iterable<{
+			nodeId?: string;
+			agentId: string;
+			pendingRequests: readonly PendingAgentUIRequest[];
+			botControlled?: boolean;
+		}>,
 		isAnswering: (agentId: string, requestId: string) => boolean,
 	): void {
-		const known = new Map([...agents].map((agent) => [agent.agentId, agent]));
+		const known = new Map<
+			string,
+			{ nodeId?: string; agentId: string; pendingRequests: readonly PendingAgentUIRequest[]; botControlled?: boolean }
+		>();
+		for (const agent of agents) {
+			known.set(agent.agentId, agent);
+			if (agent.botControlled) {
+				for (const req of agent.pendingRequests) {
+					if (req.method === "ask_user") {
+						this.#botQuestionsByReq.set(answerKey(agent.agentId, req.id), req.payload.questions);
+					}
+				}
+			}
+		}
 		if (known.size === 0) return;
 		const holder = this.#getHolder();
 		for (const entry of holder.entries.get()) {
-			if (entry.kind !== "answer" || !entry.key) continue;
+			if (entry.kind !== "answer" || !entry.key || !isAnswerData(entry.data)) continue;
 			try {
 				const [agentId, requestId] = JSON.parse(entry.key) as [string, string];
+				if (agentId === ATTENTION_DRAFT_SCOPE) continue;
 				const agent = known.get(agentId);
-				if (agent && !agent.pendingRequests.some((request) => request.id === requestId) && !isAnswering(agentId, requestId)) {
+				if (!agent || agent.pendingRequests.some((request) => request.id === requestId) || isAnswering(agentId, requestId)) {
+					continue;
+				}
+				const draft: TypedAnswers = { answers: entry.data.answers, note: entry.words, noteOpen: entry.data.noteOpen };
+				if (agent.botControlled && agent.nodeId && hasOwnTypedAnswerWords(draft.answers)) {
+					const key = entry.key;
+					if (this.#preserving.has(key)) continue;
+					this.#preserving.add(key);
+					const nodeId = agent.nodeId;
+					const cachedQuestions = this.#botQuestionsByReq.get(key);
+					void agentQuestionItemId(nodeId, agentId, requestId)
+						.then((itemId) => {
+							this.preserveBotQuestionDraft(agentId, requestId, itemId, draft, cachedQuestions);
+						})
+						.catch(() => {
+							this.remove(agentId, requestId);
+						})
+						.finally(() => {
+							this.#preserving.delete(key);
+						});
+				} else {
 					this.remove(agentId, requestId);
+					this.#botQuestionsByReq.delete(entry.key);
 				}
 			} catch {
 				// Leave unreadable keys untouched.

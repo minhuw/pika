@@ -220,7 +220,14 @@ export function AgentStatusBadge({ agent, runState }: { agent: AgentInfo; runSta
 		done: "text-green",
 		working: "rounded-xs bg-blue-soft px-2 text-blue",
 	};
-	const label = mark === "waiting" ? "Needs approval" : mark === "error" ? "Interrupted" : AGENT_HEADER_STATUS_LABELS[runState];
+	const label =
+		mark === "waiting"
+			? "Needs approval"
+			: mark === "error"
+				? "Interrupted"
+				: mark === "working" && runState === "waiting_approval"
+					? "Working"
+					: AGENT_HEADER_STATUS_LABELS[runState];
 
 	return (
 		<span

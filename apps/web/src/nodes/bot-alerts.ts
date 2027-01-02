@@ -89,7 +89,10 @@ export class AttentionAlerts {
 			writeLocal(ATTENTION_STORE_KEY, JSON.stringify([...stored, key].slice(-MAX_TOLD)));
 
 			const title = attentionAlertTitle(item);
-			const parts = [sanitize(item.toolName).trim(), sanitize(item.targetSummary).trim(), sanitize(item.body).trim()].filter(
+			const isQuestion = item.kind === "bot_question" || item.kind === "agent_question";
+			const agentName = item.kind === "agent_question" ? sanitize(item.agent?.name).trim() : "";
+			const toolPart = isQuestion ? "" : sanitize(item.toolName).trim();
+			const parts = [agentName, toolPart, sanitize(item.targetSummary).trim(), sanitize(item.body).trim()].filter(
 				(part, index, list) => Boolean(part) && part !== title && list.indexOf(part) === index,
 			);
 			const body = parts.join(". ").trim();

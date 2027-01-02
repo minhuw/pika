@@ -117,6 +117,8 @@ export interface BotChatTabProps {
 	agents?: readonly ControlledAgent[];
 	/** Every Agent this client knows, by id, for live links in Bot answers. */
 	liveAgents?: ReadonlyMap<string, LiveAgentRef>;
+	/** Live node list used to reflect real machine online state on `agent_question` cards. */
+	nodes?: readonly NodeView[];
 	onOpenAgent?: (nodeId: string, agentId: string) => void;
 	/** The chat behind `Chat`, once it exists; found among `conversations` when left out. */
 	homeConversationId?: string;
@@ -405,6 +407,7 @@ interface ConversationPaneProps {
 	takeFocus: () => boolean;
 	agents: readonly ControlledAgent[];
 	liveAgents: ReadonlyMap<string, LiveAgentRef> | undefined;
+	nodes: readonly NodeView[] | undefined;
 	onOpenAgent: ((nodeId: string, agentId: string) => void) | undefined;
 	attention: BotAttentionFeed | undefined;
 	onAttentionUpdated: ((listener: (event: AttentionUpdated) => void) => () => void) | undefined;
@@ -417,19 +420,25 @@ interface ConversationPaneProps {
 
 function ChatQuestionCard({
 	itemId,
+	fallbackText,
 	attention,
+	nodes,
 	onAttentionUpdated,
 	onAttentionReconnect,
 	onResolveAttention,
 	onGetAttention,
+	onOpenAgent,
 	onFocusComposer,
 }: {
 	itemId: string;
+	fallbackText?: string | undefined;
 	attention: BotAttentionFeed | undefined;
+	nodes: readonly NodeView[] | undefined;
 	onAttentionUpdated: ((listener: (event: AttentionUpdated) => void) => () => void) | undefined;
 	onAttentionReconnect: ((listener: () => void) => () => void) | undefined;
 	onResolveAttention: ((itemId: string, req: AttentionResolveRequest) => Promise<unknown>) | undefined;
 	onGetAttention: ((itemId: string) => Promise<AttentionItemDetailResponse>) | undefined;
+	onOpenAgent: ((nodeId: string, agentId: string) => void) | undefined;
 	onFocusComposer: (() => void) | undefined;
 }) {
 	const api = useContext(ApiContext);
@@ -496,7 +505,7 @@ function ChatQuestionCard({
 		if (fetched === null && !fetchedOnceRef.current) {
 			fetchedOnceRef.current = true;
 			void load();
-		} else if (hadLive && fetched?.state === "open") {
+		} else if (hadLive && (fetched?.state === "open" || fetched?.state === "with_bot")) {
 			void load();
 		}
 	}, [attention?.loading, fetchItem, fetched, gone, liveItem, load, lostEntry]);
@@ -529,14 +538,24 @@ function ChatQuestionCard({
 		if (!onAttentionReconnect || !fetchItem) return;
 		return onAttentionReconnect(() => {
 			const cur = shownItemRef.current;
-			if (!cur || cur.state === "open" || cur.delivery === "pending") {
+			if (!cur || cur.state === "open" || cur.state === "with_bot" || cur.state === "answered" || cur.delivery === "pending") {
 				fetchedOnceRef.current = true;
 				void load();
 			}
 		});
 	}, [fetchItem, load, onAttentionReconnect]);
 
-	if (gone && !liveItem && !lostEntry) return null;
+	if (gone && !liveItem && !lostEntry) {
+		if (!fallbackText) return null;
+		return (
+			<div
+				className="rounded-sm border border-line bg-soft px-4 py-3 text-ui whitespace-pre-wrap text-muted [overflow-wrap:anywhere]"
+				data-bot-chat-question-gone={itemId}
+			>
+				{sanitize(fallbackText)}
+			</div>
+		);
+	}
 
 	const placeholder: AttentionItem = {
 		id: itemId,
@@ -566,14 +585,15 @@ function ChatQuestionCard({
 		);
 	}
 
-	const isOpenOrLost = Boolean(lostEntry) || shownItem.state === "open";
+	const isOpenOrLost =
+		Boolean(lostEntry) || shownItem.state === "open" || (shownItem.kind === "agent_question" && shownItem.state === "with_bot");
 	const handleResolve = resolveItem
 		? async (id: string, req: AttentionResolveRequest) => {
 				const res = await resolveItem(id, req);
 				if (mountedRef.current && res && typeof res === "object" && "item" in res && res.item) {
 					const nextItem = res.item as AttentionItem;
 					// Never let a late POST reply overwrite a newer closed read (e.g. delivered after attention_updated).
-					setFetched((prev) => (!prev || prev.state === "open" ? nextItem : prev));
+					setFetched((prev) => (!prev || prev.state === "open" || prev.state === "with_bot" ? nextItem : prev));
 				}
 				return res;
 			}
@@ -598,6 +618,8 @@ function ChatQuestionCard({
 				onResolve={handleResolve}
 				onForget={attention?.forget}
 				onSettled={handleSettled}
+				onOpenAgent={onOpenAgent}
+				nodes={nodes}
 			/>
 		</div>
 	);
@@ -618,6 +640,7 @@ function ConversationPane({
 	takeFocus,
 	agents,
 	liveAgents,
+	nodes,
 	onOpenAgent,
 	attention,
 	onAttentionUpdated,
@@ -989,15 +1012,18 @@ function ConversationPane({
 				lastError={detail?.lastError}
 				{...(liveAgents ? { liveAgents } : {})}
 				{...(onOpenAgent ? { onOpenAgent } : {})}
-				renderQuestion={(itemId) => (
+				renderQuestion={(itemId, fallbackText) => (
 					<ChatQuestionCard
 						key={itemId}
 						itemId={itemId}
+						fallbackText={fallbackText}
 						attention={attention}
+						nodes={nodes}
 						onAttentionUpdated={onAttentionUpdated}
 						onAttentionReconnect={onAttentionReconnect}
 						onResolveAttention={onResolveAttention}
 						onGetAttention={onGetAttention}
+						onOpenAgent={onOpenAgent}
 						onFocusComposer={focusComposer}
 					/>
 				)}
@@ -1117,6 +1143,7 @@ export function BotChatTab({
 	onConversationUpdated,
 	agents = NO_AGENTS,
 	liveAgents,
+	nodes,
 	onOpenAgent,
 	attention,
 	onAttentionUpdated,
@@ -1376,6 +1403,7 @@ export function BotChatTab({
 					takeFocus={takeFocus}
 					agents={agents}
 					liveAgents={liveAgents}
+					nodes={nodes}
 					onOpenAgent={onOpenAgent}
 					attention={attention}
 					onAttentionUpdated={onAttentionUpdated}

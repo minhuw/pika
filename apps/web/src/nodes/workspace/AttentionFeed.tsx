@@ -5,6 +5,7 @@ import { cn, Pressable } from "../../components/ui";
 import { Button } from "../../components/ui/button";
 import { StatusLabel } from "../../components/ui/status";
 import { tip } from "../chrome/Tooltips";
+import type { NodeView } from "../client";
 import { type AttentionItem, type AttentionItemKind, type AttentionResolveRequest, sanitize } from "../contract";
 import { isLostApprovalState, type LostAttentionItem, lostApprovalStateLabel } from "../useAttention";
 import { AttentionQuestion } from "./AttentionQuestion";
@@ -17,6 +18,8 @@ export interface AttentionActionCallbacks {
 	onOpenDocument?: (docId: string) => void;
 	onOpenBot?: (botId: string) => void;
 	onOpenConversation?: (convId: string) => void;
+	onOpenAgent?: (nodeId: string, agentId: string) => void;
+	nodes?: readonly NodeView[];
 }
 
 const KIND_LABELS: Record<AttentionItemKind, string> = {
@@ -100,7 +103,7 @@ export function attentionItemLabel(item: AttentionItem): string {
 export function attentionItemTip(item: AttentionItem): string {
 	const title = attentionItemLabel(item);
 	const kindLabel = attentionKindLabel(item.kind, item.metadata);
-	const tool = sanitize(item.toolName).trim();
+	const tool = item.kind === "bot_question" || item.kind === "agent_question" ? "" : sanitize(item.toolName).trim();
 	const summary = sanitize(item.targetSummary).trim();
 	const body = sanitize(item.body).trim();
 	const lines: string[] = [title, kindLabel];
@@ -167,6 +170,8 @@ function AttentionItemBody({
 	onOpenDocument,
 	onOpenBot,
 	onOpenConversation,
+	onOpenAgent,
+	nodes,
 }: AttentionItemBodyProps) {
 	const [busyAction, setBusyAction] = useState<string | null>(null);
 	const [actionError, setActionError] = useState<string | null>(null);
@@ -309,7 +314,7 @@ function AttentionItemBody({
 			);
 		}
 
-		if (item.kind === "bot_question") {
+		if (item.kind === "bot_question" || item.kind === "agent_question") {
 			return (
 				<AttentionQuestion
 					item={item}
@@ -317,6 +322,8 @@ function AttentionItemBody({
 					lost={Boolean(lost)}
 					onResolve={onResolve}
 					onForget={onForget}
+					onOpenAgent={onOpenAgent}
+					nodes={nodes}
 					compact={compact}
 					className="w-full"
 				/>
@@ -455,7 +462,7 @@ function AttentionItemBody({
 
 	return (
 		<div className="space-y-2" data-attention-body={item.itemId}>
-			{item.kind !== "bot_question" && renderDetail()}
+			{item.kind !== "bot_question" && item.kind !== "agent_question" && renderDetail()}
 			<div className="flex flex-wrap items-center justify-between gap-2">
 				{renderControls()}
 				{(hasBotJump || hasConvJump || hasDocJump) && (
@@ -539,6 +546,8 @@ export function AttentionSidebarRow({
 	onOpenDocument,
 	onOpenBot,
 	onOpenConversation,
+	onOpenAgent,
+	nodes,
 }: AttentionSidebarRowProps) {
 	const title = attentionItemLabel(item);
 	const lostApproval = Boolean(lost && item.kind === "host_approval" && isLostApprovalState(item.state));
@@ -601,6 +610,8 @@ export function AttentionSidebarRow({
 						{...(onOpenDocument ? { onOpenDocument } : {})}
 						{...(onOpenBot ? { onOpenBot } : {})}
 						{...(onOpenConversation ? { onOpenConversation } : {})}
+						{...(onOpenAgent ? { onOpenAgent } : {})}
+						{...(nodes ? { nodes } : {})}
 					/>
 				</div>
 			)}

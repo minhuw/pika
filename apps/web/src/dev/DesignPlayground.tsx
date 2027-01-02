@@ -1,3 +1,4 @@
+import { createMemoryDevice, Outbox } from "@pika/outbox";
 import { useQueryClient } from "@tanstack/react-query";
 import { useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { CloudConversationCanvas } from "../cloud/CloudConversationCanvas";
@@ -46,9 +47,11 @@ import type {
 	SessionEntryRecord,
 	StopTaskTarget,
 } from "../nodes/contract";
+import { MessageDrafts, MessageDraftsContext } from "../nodes/message-drafts";
 import { isOpenAttentionItem, type LostAttentionItem } from "../nodes/useAttention";
 import { AgentRail, type RailAgent, useInbox } from "../nodes/workspace/AgentRail";
 import { AgentThreadView } from "../nodes/workspace/AgentThreadView";
+import { MachineCanvas } from "../nodes/workspace/MachineCanvas";
 import { type BotDetailData, BotsCanvas, BotsSidebar } from "../nodes/workspace/BotsView";
 import { type BotAttentionFeed, type NeedResolvePayload, resolveHomeConversation, selectBotNeeds } from "../nodes/workspace/bots/botActivity";
 import { ConversationsSidebar } from "../nodes/workspace/ConversationsView";
@@ -1002,14 +1005,82 @@ export function DesignPlayground() {
 
 	const effectiveOrchState = orchOverride ?? scenario.thread.orchestrationState;
 
+	const agentViewQuestionState = initialParams.questionState?.startsWith("agent-view-") ? initialParams.questionState : undefined;
+	const machineWithBot = initialParams.questionState === "machine-with-bot";
 	const agentWithRequests = useMemo<AgentInfo>(() => {
 		let nextModes = [...(activeAgent.sessionModes ?? [])];
 		if (effectiveOrchState !== undefined) {
 			nextModes = nextModes.filter((m) => m !== "swarm");
 			if (effectiveOrchState.swarmActive) nextModes.push("swarm");
 		}
+		if (agentViewQuestionState || machineWithBot) {
+			// Matches the real payload sent by `packages/pika-node/src/agent-host.ts:1087-1105` (q1..q3, opt1..opt4, no `recommended`).
+			const demoAsk: PendingAgentUIRequest = {
+				id: "req-agent-demo",
+				method: "ask_user",
+				title: "重放窗口补丁确认",
+				payload: {
+					title: "重放窗口补丁确认",
+					questions: [
+						{
+							id: "q1",
+							prompt: "重放窗口补丁要覆盖哪些时钟分支？",
+							kind: "single",
+							required: true,
+							allowOther: true,
+							options: [
+								{ id: "opt1", label: "仅覆盖签名校验容差", description: "只改 300s 签名窗口为 305s。" },
+								{ id: "opt2", label: "同时放宽心跳超时", description: "把重连心跳宽限期一并增加 5 秒。" },
+								{ id: "opt3", label: "改用单调时钟测试夹具", description: "不修改生产窗口，统一重写计时器测试。" },
+								{ id: "opt4", label: "仅在 CI 环境变量下放宽", description: "本地与生产保持严格 300s 窗口。" },
+							],
+						},
+						{
+							id: "q2",
+							prompt: "Should the replay margin also apply to legacy webhook receipts?",
+							kind: "single",
+							required: true,
+							allowOther: true,
+							options: [
+								{ id: "opt1", label: "Yes, share one constant" },
+								{ id: "opt2", label: "Worker tests only" },
+								{ id: "opt3", label: "Behind a config flag" },
+								{ id: "opt4", label: "Defer to 0.12.1" },
+							],
+						},
+						{
+							id: "q3",
+							prompt: "测试通过后是否直接向主分支发起合入前复核？",
+							kind: "single",
+							required: true,
+							allowOther: true,
+							options: [
+								{ id: "opt1", label: "跑完全套 Rust 与 Worker 单测后回报" },
+								{ id: "opt2", label: "先只跑受影响的 replay 用例" },
+								{ id: "opt3", label: "附带压测基线对比报告" },
+								{ id: "opt4", label: "仅保存补丁等待桌面端 QA 结论" },
+							],
+						},
+					],
+				},
+				createdAt: BASE_TIME - 90_000,
+			};
+			return {
+				...activeAgent,
+				runState: agentViewQuestionState === "agent-view-lost" ? "running" : "waiting_approval",
+				controller: {
+					actorKind: "bot",
+					actor: "bot",
+					botId: "bot_pika_dev",
+					conversationId: "cc_dev_home",
+					controllerGeneration: 1,
+				},
+				sessionModes: nextModes,
+				pendingRequests: agentViewQuestionState === "agent-view-lost" ? [] : [demoAsk],
+			};
+		}
 		return { ...activeAgent, sessionModes: nextModes, pendingRequests };
-	}, [activeAgent, effectiveOrchState, pendingRequests]);
+	}, [activeAgent, agentViewQuestionState, effectiveOrchState, machineWithBot, pendingRequests]);
 
 	const effectiveThread = useMemo<AgentThreadState>(
 		() =>
@@ -1140,10 +1211,95 @@ export function DesignPlayground() {
 			})),
 		[botDetails],
 	);
-	const [botAttentionItems, setBotAttentionItems] = useState(initialBotsFixture.attention);
+	const [botAttentionItems, setBotAttentionItems] = useState(() => {
+		const base = [...initialBotsFixture.attention];
+		const demoAgentQ = initialBotsFixture.closedAttention?.find((entry) => entry.itemId === "agentq_demo_with_bot");
+		if (demoAgentQ && (initialParams.questionState === "agent-open" || initialParams.questionState === "agent-offline")) {
+			base.unshift({
+				...demoAgentQ,
+				state: "open",
+				status: "open",
+				createdAt: demoAgentQ.createdAt - 4 * 60 * 60_000,
+				...(demoAgentQ.agent
+					? {
+							agent: {
+								...demoAgentQ.agent,
+								nodeId: initialParams.questionState === "agent-offline" ? "gpu-dev" : demoAgentQ.agent.nodeId,
+								online: initialParams.questionState !== "agent-offline",
+							},
+						}
+					: {}),
+			});
+		}
+		if (demoAgentQ && agentViewQuestionState && agentViewQuestionState !== "agent-view-lost") {
+			const viewState =
+				agentViewQuestionState === "agent-view-open" || agentViewQuestionState === "agent-view-offline"
+					? ("open" as const)
+					: agentViewQuestionState === "agent-view-sending"
+						? ("answered" as const)
+						: ("with_bot" as const);
+			base.unshift({
+				...demoAgentQ,
+				id: "agentq_demo_agent_view",
+				itemId: "agentq_demo_agent_view",
+				state: viewState,
+				status: viewState,
+				agent: {
+					nodeId: scenario.nodeId,
+					agentId: scenario.agent.agentId,
+					requestId: "req-agent-demo",
+					name: scenario.agent.name,
+					online: agentViewQuestionState !== "agent-view-offline",
+				},
+			});
+		}
+		return base;
+	});
 	const botAttentionItemsRef = useRef(botAttentionItems);
 	botAttentionItemsRef.current = botAttentionItems;
-	const [botAttentionLost, setBotAttentionLost] = useState<readonly LostAttentionItem[]>([]);
+	const [botAttentionLost, setBotAttentionLost] = useState<readonly LostAttentionItem[]>(() => {
+		if (agentViewQuestionState !== "agent-view-lost") return [];
+		const demoAgentQ = initialBotsFixture.closedAttention?.find((entry) => entry.itemId === "agentq_demo_with_bot");
+		if (!demoAgentQ) return [];
+		return [
+			{
+				item: {
+					...demoAgentQ,
+					id: "agentq_demo_agent_view",
+					itemId: "agentq_demo_agent_view",
+					state: "resolved",
+					status: "resolved",
+					answers: ["仅覆盖签名校验容差", "Yes, share one constant", "跑完全套 Rust 与 Worker 单测后回报"],
+					answeredFrom: "bot",
+					delivery: "delivered",
+					resolvedAt: BASE_TIME - 10_000,
+					agent: {
+						nodeId: scenario.nodeId,
+						agentId: scenario.agent.agentId,
+						requestId: "req-agent-demo",
+						name: scenario.agent.name,
+						online: true,
+					},
+				},
+				code: "already_answered",
+			},
+		];
+	});
+	const [demoDrafts] = useState(() => {
+		const drafts = new MessageDrafts(new Outbox(createMemoryDevice()));
+		if (agentViewQuestionState === "agent-view-lost") {
+			drafts.answers.write("attention", "agentq_demo_agent_view", {
+				answers: {
+					"0": { selected: [], otherActive: true, otherText: "先在 staging 验证 305s 容差，再决定是否放宽" },
+					"1": { selected: ["1"], otherActive: false, otherText: "" },
+					"2": { selected: [], otherActive: true, otherText: "先只跑 replay 用例，今晚再跑全套" },
+				},
+				note: "",
+				noteOpen: false,
+			});
+		}
+		return drafts;
+	});
 	const forgetDemoAttention = useCallback((itemId: string) => {
 		setBotAttentionLost((prev) => prev.filter((entry) => entry.item.itemId !== itemId));
 	}, []);
@@ -1618,11 +1774,13 @@ export function DesignPlayground() {
 	const handleDemoResolveNeed = useCallback(
 		async (_botId: string, itemId: string, action: AttentionResolveAction, payload?: NeedResolvePayload) => {
 			const now = Date.now();
-			const existing = botAttentionItems.find((item) => item.itemId === itemId);
-			if (initialParams.questionState === "error" && existing?.kind === "bot_question" && action === "answer") {
+			const existing =
+				botAttentionItems.find((item) => item.itemId === itemId) ??
+				initialBotsFixture.closedAttention?.find((item) => item.itemId === itemId);
+			if (initialParams.questionState === "error" && (existing?.kind === "bot_question" || existing?.kind === "agent_question") && action === "answer") {
 				throw new ApiError(503, "Could not reach the server. Try again.");
 			}
-			if (initialParams.questionState === "409" && existing?.kind === "bot_question" && action === "answer") {
+			if (initialParams.questionState === "409" && (existing?.kind === "bot_question" || existing?.kind === "agent_question") && action === "answer") {
 				const winner = {
 					...existing,
 					state: "resolved" as const,
@@ -1632,7 +1790,11 @@ export function DesignPlayground() {
 					delivery: "held" as const,
 					resolvedAt: now,
 				};
-				setBotAttentionItems((prev) => prev.map((item) => (item.itemId === itemId ? winner : item)));
+				setBotAttentionItems((prev) =>
+					prev.some((item) => item.itemId === itemId)
+						? prev.map((item) => (item.itemId === itemId ? winner : item))
+						: [winner, ...prev],
+				);
 				setBotAttentionLost((prev) => [...prev.filter((entry) => entry.item.itemId !== itemId), { item: winner, code: "already_answered" }]);
 				throw new ApiError(409, "attention item is already closed", { error: "already_answered", details: { item: winner } });
 			}
@@ -1647,20 +1809,31 @@ export function DesignPlayground() {
 				]);
 				throw new ApiError(409, message, { error: "destination_changed", message, state: "cancelled" });
 			}
+			const isAgentQ = existing?.kind === "agent_question";
 			const state: LostAttentionItem["item"]["state"] =
-				action === "dismiss" ? "dismissed" : action === "deny" ? "denied" : action === "approve" ? "approved" : "resolved";
-			const answers = payload && typeof payload === "object" ? [...payload.answers] : undefined;
+				isAgentQ && (action === "answer" || action === "dismiss")
+					? "answered"
+					: action === "dismiss"
+						? "dismissed"
+						: action === "deny"
+							? "denied"
+							: action === "approve"
+								? "approved"
+								: "resolved";
+			const answers = payload && typeof payload === "object" && payload.answers ? [...payload.answers] : undefined;
 			const answeredFrom = payload && typeof payload === "object" ? payload.from : undefined;
 			const resolution = typeof payload === "string" ? payload : answers ? answers.join(" · ") : null;
 			const targetBot = existing?.botId ? botDetails[existing.botId]?.bot : undefined;
 			const delivery =
-				existing?.kind === "bot_question" && action === "answer"
-					? initialParams.questionState === "sending"
-						? ("pending" as const)
-						: initialParams.questionState === "paused" || targetBot?.paused
-							? ("held" as const)
-							: ("delivered" as const)
-					: undefined;
+				isAgentQ && (action === "answer" || action === "dismiss")
+					? ("pending" as const)
+					: existing?.kind === "bot_question" && action === "answer"
+						? initialParams.questionState === "sending"
+							? ("pending" as const)
+							: initialParams.questionState === "paused" || targetBot?.paused
+								? ("held" as const)
+								: ("delivered" as const)
+						: undefined;
 			const updated = existing
 				? {
 						...existing,
@@ -1670,13 +1843,19 @@ export function DesignPlayground() {
 						...(answers ? { answers } : {}),
 						...(answeredFrom ? { answeredFrom } : {}),
 						...(delivery ? { delivery } : {}),
-						resolvedAt: now,
+						...(isAgentQ && state === "answered" ? {} : { resolvedAt: now }),
 					}
 				: undefined;
-			setBotAttentionItems((prev) => prev.map((item) => (item.itemId === itemId && updated ? updated : item)));
+			if (updated) {
+				setBotAttentionItems((prev) =>
+					prev.some((item) => item.itemId === itemId)
+						? prev.map((item) => (item.itemId === itemId ? updated : item))
+						: [updated, ...prev],
+				);
+			}
 			return updated ? { ok: true, item: updated } : undefined;
 		},
-		[botAttentionItems, botDetails, initialParams.questionState],
+		[botAttentionItems, botDetails, initialBotsFixture.closedAttention, initialParams.questionState],
 	);
 
 	const many = useMemo(
@@ -1844,14 +2023,15 @@ export function DesignPlayground() {
 	const isReady = readyState === `${domain}:${preset}:${theme}:${studioState}`;
 
 	return (
-		<div
-			className="flex h-full min-h-0 w-full flex-col overflow-hidden bg-page text-ink"
-			data-design-playground=""
-			data-design-preset={preset}
-			data-design-theme={theme}
-			data-design-state={studioState}
-			data-design-ready={isReady ? "true" : "false"}
-		>
+		<MessageDraftsContext.Provider value={demoDrafts}>
+			<div
+				className="flex h-full min-h-0 w-full flex-col overflow-hidden bg-page text-ink"
+				data-design-playground=""
+				data-design-preset={preset}
+				data-design-theme={theme}
+				data-design-state={studioState}
+				data-design-ready={isReady ? "true" : "false"}
+			>
 			{initialParams.showControls && (
 				<div
 					className="flex h-7 shrink-0 items-center justify-between gap-3 border-b border-line bg-sidebar px-3 font-sans text-meta select-none"
@@ -1994,7 +2174,9 @@ export function DesignPlayground() {
 										const payload: NeedResolvePayload | undefined =
 											req.action === "answer" && req.answers && req.from
 												? { answers: req.answers, from: req.from }
-												: (req.reason ?? req.resolution);
+												: req.action === "dismiss" && req.from
+													? { from: req.from }
+													: (req.reason ?? req.resolution);
 										return handleDemoResolveNeed(selectedBotId ?? "", itemId, req.action, payload);
 									}}
 									onGetAttention={async (itemId) => {
@@ -2005,6 +2187,39 @@ export function DesignPlayground() {
 											botAttentionItems.find((entry) => entry.itemId === itemId) ??
 											initialBotsFixture.closedAttention?.find((entry) => entry.itemId === itemId);
 										if (!found) throw new ApiError(404, "not_found", { error: "not_found" });
+										if (initialParams.questionState === "agent-unused-owner" && itemId === "agentq_demo_unused") {
+											return {
+												item: {
+													...found,
+													answeredFrom: "bot",
+													unused: { answers: ["保留旧窗口并加特例"], from: "chat" },
+												},
+											};
+										}
+										if (initialParams.questionState === "agent-dismissed-cancelled") {
+											if (itemId === "agentq_demo_unused") {
+												return {
+													item: {
+														...found,
+														state: "dismissed",
+														status: "dismissed",
+														answers: undefined,
+														unused: undefined,
+													},
+												};
+											}
+											if (itemId === "agentq_demo_with_bot") {
+												return {
+													item: {
+														...found,
+														state: "cancelled",
+														status: "cancelled",
+														answers: undefined,
+														unused: undefined,
+													},
+												};
+											}
+										}
 										return { item: found };
 									}}
 									items={activeBotItemsFeed}
@@ -2050,6 +2265,21 @@ export function DesignPlayground() {
 									onStopAgent={asyncNoop}
 								/>
 							</DocumentPlacesContext.Provider>
+						) : machineWithBot ? (
+							<>
+								<WorkspaceTopStrip domain="agents" majorMode={majorMode} title={scenario.nodeName} />
+								<div className="relative flex min-h-0 min-w-0 flex-1 flex-col">
+									<MachineCanvas
+										nodeView={nodeViews[0]!}
+										client={null}
+										home={scenario.home}
+										canAgent
+										clientRole="admin"
+										pollIntervalMs={0}
+										onSelectAgent={noop}
+									/>
+								</div>
+							</>
 						) : domain === "fleet" ? (
 							<>
 								<WorkspaceTopStrip domain="fleet" majorMode={majorMode} title="Active fleet" />
@@ -2143,7 +2373,10 @@ export function DesignPlayground() {
 										home={scenario.home}
 										agent={agentWithRequests}
 										thread={effectiveThread}
-										connected
+										connected={agentViewQuestionState !== "agent-view-offline"}
+										attentionItems={botAttentionItems}
+										lostAttention={botAttentionLost}
+										onForgetAttention={forgetDemoAttention}
 										clientRole="admin"
 										providers={effectiveProviders}
 										filePaths={CARREL_CHANGED_FILES.map((item) => item.path)}
@@ -2176,5 +2409,6 @@ export function DesignPlayground() {
 				</WorkspaceFrame>
 			</div>
 		</div>
+		</MessageDraftsContext.Provider>
 	);
 }

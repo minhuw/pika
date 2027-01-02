@@ -64,6 +64,7 @@ import {
 	type AgentStopTaskResult,
 	type AgentThinkingLevel,
 	type AgentUIResponse,
+	type AttentionItem,
 	type ClientRole,
 	isAgentSandboxState,
 	type OrchestrationStateSnapshot,
@@ -77,11 +78,12 @@ import {
 } from "../contract";
 import { loadFilePathsSWR } from "../file-list-cache";
 import type { NodeFiles } from "../files";
-import { useMessageDrafts } from "../message-drafts";
+import { agentQuestionItemId, hasOwnTypedAnswerWords, useMessageDrafts } from "../message-drafts";
 import { useShownThread } from "../onScreen";
 import { type AgentMutationMeta, EMPTY_AGENT_MUTATION_META, type ResolvedApprovalRecord } from "../optimistic-ledger";
 import type { LocalDesktopNodeIdentity } from "../chrome/folderPickerWiring";
 import { useOptionalWorkspaceRuntime } from "../runtime";
+import type { LostAttentionItem } from "../useAttention";
 import { AgentBoardView } from "./AgentBoardView";
 import { AgentBotAssignmentItems, type AgentBotAssignmentProps, AgentOwnerMenu } from "./AgentBotMenu";
 import {
@@ -92,7 +94,8 @@ import {
 	useAgentThread,
 	useOptionalTargetAgentStream,
 } from "./AgentStreamContext";
-import { AskUserCard } from "./AskUserCard";
+import { type AskUserAgentQuestionStatus, AskUserCard } from "./AskUserCard";
+import { AttentionQuestion } from "./AttentionQuestion";
 import { CollaborationStrip } from "./CollaborationStrip";
 import {
 	ComposerAlertBanner,
@@ -251,6 +254,12 @@ export interface AgentThreadViewProps {
 	assignment?: AgentBotAssignmentProps;
 	/** Navigate to a collaborating peer session/agent when the host supports it. */
 	onSelectPeer?: (peer: CollaborationPeer) => void;
+	/** Optional live attention items override (defaults to `WorkspaceRuntime.attention.items`). */
+	attentionItems?: readonly AttentionItem[];
+	/** Optional lost attention entries override (defaults to `WorkspaceRuntime.attention.lost`). */
+	lostAttention?: readonly LostAttentionItem[];
+	/** Optional forget handler override (defaults to `WorkspaceRuntime.attention.forget`). */
+	onForgetAttention?: (itemId: string) => void;
 }
 
 export function loadFilePathsCached(files: NodeFiles, root: string, home?: string): Promise<string[]> {
@@ -348,12 +357,18 @@ export const SettledApprovalRow = memo(function SettledApprovalRow({
 });
 
 export interface ApprovalCardProps {
+	nodeId?: string;
 	agentId: string;
 	request?: PendingAgentUIRequest;
 	resolved?: ResolvedApprovalRecord;
 	entryId?: string;
 	persisted?: boolean;
 	rollbackError?: string;
+	botControlled?: boolean;
+	connected?: boolean;
+	attentionItems?: readonly AttentionItem[];
+	lostAttention?: readonly LostAttentionItem[];
+	onForgetAttention?: (itemId: string) => void;
 	onRespond?: (requestId: string, response: AgentUIResponse) => Promise<void>;
 }
 
@@ -382,12 +397,58 @@ function isSafetyApprovalMethod(method: PendingAgentUIRequest["method"]): boolea
 	return method === "confirm" || method === "diff_review" || method === "herder_review";
 }
 
-export function ApprovalCard({ agentId, request, resolved, entryId, persisted = false, rollbackError, onRespond }: ApprovalCardProps) {
+export function ApprovalCard({
+	nodeId,
+	agentId,
+	request,
+	resolved,
+	entryId,
+	persisted = false,
+	rollbackError,
+	botControlled = false,
+	connected = true,
+	attentionItems,
+	lostAttention,
+	onForgetAttention,
+	onRespond,
+}: ApprovalCardProps) {
 	const drafts = useMessageDrafts();
+	const runtime = useOptionalWorkspaceRuntime();
+	const effectiveAttentionItems = attentionItems ?? runtime?.attention.items;
+	const effectiveLostAttention = lostAttention ?? runtime?.attention.lost;
+	const effectiveForgetAttention = onForgetAttention ?? runtime?.attention.forget;
 	const effectiveRequest = request ?? resolved?.pendingSnapshot;
 	const requestId = request?.id ?? resolved?.requestId ?? "";
 	const method = effectiveRequest?.method ?? resolved?.method ?? "confirm";
 	const prefill = effectiveRequest?.method === "editor" ? (effectiveRequest.prefill ?? "") : undefined;
+	const agentQuestionRecord =
+		botControlled && effectiveRequest?.method === "ask_user"
+			? effectiveAttentionItems?.find(
+					(item) =>
+						item.kind === "agent_question" &&
+						item.agent?.agentId === agentId &&
+						item.agent?.requestId === requestId,
+				)
+			: undefined;
+	const lostAgentQuestion =
+		botControlled && requestId
+			? effectiveLostAttention?.find(
+					(entry) =>
+						entry.item.kind === "agent_question" &&
+						entry.item.agent?.agentId === agentId &&
+						entry.item.agent?.requestId === requestId,
+				)
+			: undefined;
+	const agentQuestionStatus: AskUserAgentQuestionStatus | undefined =
+		botControlled && effectiveRequest?.method === "ask_user"
+			? !connected
+				? { label: "Machine offline", tone: "neutral", readOnly: true, state: "offline" }
+				: agentQuestionRecord?.state === "answered"
+					? { label: "Sending", tone: "blue", readOnly: true, state: "answered" }
+					: agentQuestionRecord?.state === "open"
+						? { label: "Waits for you", tone: "yellow", readOnly: false, state: "open" }
+						: { label: "With the Bot", tone: "blue", readOnly: false, state: "with_bot" }
+			: undefined;
 
 	const [inputValue, setInputValue] = useState(prefill ?? "");
 	const [note, setNote] = useState("");
@@ -421,9 +482,30 @@ export function ApprovalCard({ agentId, request, resolved, entryId, persisted = 
 			await onRespond(requestId, response);
 			if (agentId) drafts?.answers.remove(agentId, requestId);
 		} catch (failure) {
-			if (failure instanceof NodeRequestError && failure.code === "not_found") {
-				// A second answer returning not_found counts as done (`design.md` §A).
-				if (agentId) drafts?.answers.remove(agentId, requestId);
+			if (failure instanceof NodeRequestError && (failure.code === "not_found" || failure.code === "already_answered")) {
+				// A second answer returning not_found or already_answered counts as done (`design.md` §A).
+				// For a Bot-controlled Agent's ask_user, preserve own words to `("attention", itemId)` before deleting the agent draft.
+				if (agentId && drafts) {
+					const existing = drafts.answers.read(agentId, requestId);
+					if (botControlled && effectiveRequest?.method === "ask_user" && existing && hasOwnTypedAnswerWords(existing.answers)) {
+						const targetItemId =
+							agentQuestionRecord?.itemId ??
+							(nodeId ? await agentQuestionItemId(nodeId, agentId, requestId).catch(() => undefined) : undefined);
+						if (targetItemId) {
+							drafts.answers.preserveBotQuestionDraft(
+								agentId,
+								requestId,
+								targetItemId,
+								existing,
+								effectiveRequest.payload.questions,
+							);
+						} else {
+							drafts.answers.remove(agentId, requestId);
+						}
+					} else {
+						drafts.answers.remove(agentId, requestId);
+					}
+				}
 			} else {
 				setError(errorMessage(failure));
 				setRollbackNudge(true);
@@ -703,6 +785,26 @@ export function ApprovalCard({ agentId, request, resolved, entryId, persisted = 
 
 	const isSafetyApproval = isSafetyApprovalMethod(method);
 
+	if (lostAgentQuestion) {
+		return (
+			<div
+				className="rounded-sm border border-line-strong bg-page px-3.5 py-3"
+				data-agent-approval={requestId}
+				data-request-id={requestId}
+				data-agent-id={agentId}
+				data-agent-lost-question={lostAgentQuestion.item.itemId}
+				{...(entryId ? { "data-entry-id": entryId } : {})}
+			>
+				<AttentionQuestion
+					item={lostAgentQuestion.item}
+					from="agent"
+					lost
+					onForget={effectiveForgetAttention}
+				/>
+			</div>
+		);
+	}
+
 	return (
 		<div
 			className={cn(
@@ -759,6 +861,7 @@ export function ApprovalCard({ agentId, request, resolved, entryId, persisted = 
 								payload={effectiveRequest.payload}
 								busy={busy}
 								error={displayError}
+								agentQuestionStatus={agentQuestionStatus}
 								onSubmit={(response) => void submit(response)}
 								onDismiss={() => void submit({ cancelled: true })}
 							/>
@@ -1353,6 +1456,10 @@ export interface AgentLiveStreamRegionProps {
 	onRespond?: (requestId: string, response: AgentUIResponse) => Promise<void>;
 	onSelectChatroom?: (room: string) => void;
 	onSelectPeer?: (peer: CollaborationPeer) => void;
+	botControlled?: boolean;
+	attentionItems?: readonly AttentionItem[];
+	lostAttention?: readonly LostAttentionItem[];
+	onForgetAttention?: (itemId: string) => void;
 }
 
 const spawnStatusLabel = (phase: SpawnPhase, surface: "agent" | "conversation") =>
@@ -1443,25 +1550,44 @@ function renderApprovalCard(
 	item: ApprovalRenderItem,
 	lastRollback: AgentMutationMeta["lastRollback"],
 	onRespond?: (requestId: string, response: AgentUIResponse) => Promise<void>,
+	opts?: {
+		nodeId?: string;
+		botControlled?: boolean;
+		connected?: boolean;
+		attentionItems?: readonly AttentionItem[];
+		lostAttention?: readonly LostAttentionItem[];
+		onForgetAttention?: (itemId: string) => void;
+	},
 ): ReactNode {
 	const rollbackMsg = lastRollback?.lane === `agent:${agentId}:respond:${item.requestId}` ? lastRollback.message : undefined;
 	return (
 		<ApprovalCard
 			key={`${agentId}:${item.requestId}`}
+			{...(opts?.nodeId ? { nodeId: opts.nodeId } : {})}
 			agentId={agentId}
 			{...(item.request ? { request: item.request } : {})}
 			{...(item.resolved ? { resolved: item.resolved } : {})}
 			{...(rollbackMsg ? { rollbackError: rollbackMsg } : {})}
+			{...(opts?.botControlled !== undefined ? { botControlled: opts.botControlled } : {})}
+			{...(opts?.connected !== undefined ? { connected: opts.connected } : {})}
+			{...(opts?.attentionItems !== undefined ? { attentionItems: opts.attentionItems } : {})}
+			{...(opts?.lostAttention !== undefined ? { lostAttention: opts.lostAttention } : {})}
+			{...(opts?.onForgetAttention ? { onForgetAttention: opts.onForgetAttention } : {})}
 			{...(onRespond ? { onRespond } : {})}
 		/>
 	);
 }
 
 interface SharedTranscriptRenderParams {
+	nodeId?: string;
 	agentId: string;
 	cwd?: string;
 	surface: "agent" | "conversation";
 	connected: boolean;
+	botControlled?: boolean;
+	attentionItems?: readonly AttentionItem[];
+	lostAttention?: readonly LostAttentionItem[];
+	onForgetAttention?: (itemId: string) => void;
 	compact: boolean;
 	agentName: string;
 	/** The last turn of the agent is still going on. */
@@ -1555,7 +1681,17 @@ function renderHistoricalItemNodes(item: TranscriptGroupItem, index: number, p: 
 		);
 	} else if (item.kind === "approval_resolution") {
 		out.push(
-			<ApprovalCard key={item.id} agentId={p.agentId} entryId={item.entryId} persisted resolved={approvalResolutionToRecord(item)} />,
+			<ApprovalCard
+				key={item.id}
+				{...(p.nodeId ? { nodeId: p.nodeId } : {})}
+				agentId={p.agentId}
+				entryId={item.entryId}
+				persisted
+				resolved={approvalResolutionToRecord(item)}
+				{...(p.botControlled !== undefined ? { botControlled: p.botControlled } : {})}
+				{...(p.lostAttention !== undefined ? { lostAttention: p.lostAttention } : {})}
+				{...(p.onForgetAttention ? { onForgetAttention: p.onForgetAttention } : {})}
+			/>,
 		);
 	} else {
 		const userEntry = parseUserEntryMedia(item.entry, p.loadedEntries?.[item.entry.id]);
@@ -1600,7 +1736,16 @@ function renderHistoricalItemNodes(item: TranscriptGroupItem, index: number, p: 
 	if (p.compact && (item.kind === "worklog" || item.kind === "assistant"))
 		out.splice(0, out.length, ...dockedNodes(item.id, out.slice(), turnHeadAt(index, p)));
 	for (const approval of p.anchoredApprovals.get(index) ?? []) {
-		out.push(renderApprovalCard(p.agentId, approval, p.lastRollback, p.onRespond));
+		out.push(
+			renderApprovalCard(p.agentId, approval, p.lastRollback, p.onRespond, {
+				nodeId: p.nodeId,
+				botControlled: p.botControlled,
+				connected: p.connected,
+				attentionItems: p.attentionItems,
+				lostAttention: p.lostAttention,
+				onForgetAttention: p.onForgetAttention,
+			}),
+		);
 	}
 	return out;
 }
@@ -1711,6 +1856,7 @@ interface LiveTailRegionProps extends SharedTranscriptRenderParams {
 	pendingThinkingLabel: string;
 	onStreamMutate?: () => void;
 	trailingApprovals: readonly ApprovalRenderItem[];
+	unmatchedLostQuestions: readonly LostAttentionItem[];
 	resolvedApprovalsCount: number;
 	spawnPhase?: SpawnPhase;
 	onToggleLiveThinking: (turnKey: string, next: boolean) => void;
@@ -1734,6 +1880,10 @@ const LiveTailRegion = memo(function LiveTailRegion({
 	fallbackBashExecutions,
 	running,
 	connected,
+	botControlled,
+	attentionItems,
+	lostAttention,
+	onForgetAttention,
 	compact,
 	agentName,
 	attaching,
@@ -1747,6 +1897,7 @@ const LiveTailRegion = memo(function LiveTailRegion({
 	runTimelineMeta,
 	anchoredApprovals,
 	trailingApprovals,
+	unmatchedLostQuestions,
 	resolvedApprovalsCount,
 	spawnPhase,
 	lastRollback,
@@ -1946,10 +2097,14 @@ const LiveTailRegion = memo(function LiveTailRegion({
 			nodes.push(
 				<ApprovalCard
 					key={handoffKeys.get(item.entryId) ?? item.id}
+					nodeId={node}
 					agentId={agentId}
 					entryId={item.entryId}
 					persisted
 					resolved={approvalResolutionToRecord(item)}
+					{...(botControlled !== undefined ? { botControlled } : {})}
+					{...(lostAttention !== undefined ? { lostAttention } : {})}
+					{...(onForgetAttention ? { onForgetAttention } : {})}
 				/>,
 			);
 		} else {
@@ -1994,7 +2149,16 @@ const LiveTailRegion = memo(function LiveTailRegion({
 			}
 		}
 		for (const approval of anchoredApprovals.get(index) ?? []) {
-			nodes.push(renderApprovalCard(agentId, approval, lastRollback, onRespond));
+			nodes.push(
+				renderApprovalCard(agentId, approval, lastRollback, onRespond, {
+					nodeId: node,
+					botControlled,
+					connected,
+					attentionItems,
+					lostAttention,
+					onForgetAttention,
+				}),
+			);
 		}
 	}
 
@@ -2010,6 +2174,8 @@ const LiveTailRegion = memo(function LiveTailRegion({
 				optimistic
 				surface={surface}
 				connected={connected}
+				{...(botControlled !== undefined ? { botControlled } : {})}
+				{...(attentionItems !== undefined ? { attentionItems } : {})}
 				compact={compact}
 			/>,
 		);
@@ -2091,7 +2257,31 @@ const LiveTailRegion = memo(function LiveTailRegion({
 			`bash:${bash.id}`,
 			<StreamingBashBlock key={`bash:${bash.id}`} id={bash.id} command={bash.command} stdout={bash.stdout} stderr={bash.stderr} />,
 		);
-	for (const approval of trailingApprovals) nodes.push(renderApprovalCard(agentId, approval, lastRollback, onRespond));
+	for (const approval of trailingApprovals) {
+		nodes.push(
+			renderApprovalCard(agentId, approval, lastRollback, onRespond, {
+				nodeId: node,
+				botControlled,
+				connected,
+				attentionItems,
+				lostAttention,
+				onForgetAttention,
+			}),
+		);
+	}
+	for (const lostEntry of unmatchedLostQuestions) {
+		nodes.push(
+			<div
+				key={`lost:${lostEntry.item.itemId}`}
+				className="rounded-sm border border-line-strong bg-page px-3.5 py-3"
+				data-agent-lost-question={lostEntry.item.itemId}
+				data-request-id={lostEntry.item.agent?.requestId ?? ""}
+				data-agent-id={agentId}
+			>
+				<AttentionQuestion item={lostEntry.item} from="agent" lost onForget={onForgetAttention} />
+			</div>,
+		);
+	}
 
 	return <>{nodes}</>;
 });
@@ -2129,7 +2319,14 @@ export const AgentLiveStreamRegion = memo(function AgentLiveStreamRegion({
 	onRespond,
 	onSelectChatroom,
 	onSelectPeer,
+	botControlled,
+	attentionItems,
+	lostAttention,
+	onForgetAttention,
 }: AgentLiveStreamRegionProps) {
+	const runtime = useOptionalWorkspaceRuntime();
+	const effectiveLostAttention = lostAttention ?? runtime?.attention.lost;
+	const effectiveForgetAttention = onForgetAttention ?? runtime?.attention.forget;
 	const [expandedWorklogKeys, setExpandedWorklogKeys] = useState<ReadonlySet<string>>(() => new Set());
 	const [expandedLiveThinkingKeys, setExpandedLiveThinkingKeys] = useState<ReadonlySet<string>>(() => new Set());
 
@@ -2150,7 +2347,7 @@ export const AgentLiveStreamRegion = memo(function AgentLiveStreamRegion({
 		setExpandedLiveThinkingKeys((prev) => (aliasKeys.some((k) => prev.has(k)) ? toggleKeysInSet(prev, [blockId], true) : prev));
 	}, []);
 
-	const { anchoredApprovals, trailingApprovals } = useMemo(() => {
+	const { anchoredApprovals, trailingApprovals, unmatchedLostQuestions } = useMemo(() => {
 		const indexById = new Map<string, number>();
 		const seenIds = new Set<string>();
 		grouped.forEach((item, i) => {
@@ -2195,8 +2392,17 @@ export const AgentLiveStreamRegion = memo(function AgentLiveStreamRegion({
 			if (slot !== undefined) (anchored.get(slot) ?? (anchored.set(slot, []), anchored.get(slot)!)).push(item);
 			else trailing.push(item);
 		}
-		return { anchoredApprovals: anchored, trailingApprovals: trailing };
-	}, [grouped, pendingRequests, resolvedApprovals]);
+		const unmatchedLost =
+			botControlled && effectiveLostAttention && effectiveLostAttention.length > 0
+				? effectiveLostAttention.filter(
+						(entry) =>
+							entry.item.kind === "agent_question" &&
+							entry.item.agent?.agentId === agentId &&
+							(!entry.item.agent.requestId || !seenIds.has(entry.item.agent.requestId)),
+					)
+				: [];
+		return { anchoredApprovals: anchored, trailingApprovals: trailing, unmatchedLostQuestions: unmatchedLost };
+	}, [agentId, botControlled, effectiveLostAttention, grouped, pendingRequests, resolvedApprovals]);
 
 	const runTimelineMeta = useMemo<RunTimelineMeta>(() => {
 		const userRunIndex = new Map<number, number>();
@@ -2273,10 +2479,15 @@ export const AgentLiveStreamRegion = memo(function AgentLiveStreamRegion({
 				scrollEl={scrollEl}
 				grouped={grouped}
 				count={historicalCount}
+				nodeId={node}
 				agentId={agentId}
 				{...(cwd ? { cwd } : {})}
 				surface={surface}
 				connected={connected}
+				{...(botControlled !== undefined ? { botControlled } : {})}
+				{...(attentionItems !== undefined ? { attentionItems } : {})}
+				{...(effectiveLostAttention !== undefined ? { lostAttention: effectiveLostAttention } : {})}
+				{...(effectiveForgetAttention ? { onForgetAttention: effectiveForgetAttention } : {})}
 				compact={compact}
 				agentName={agentName}
 				running={running && visibleOptimisticPrompts.length === 0}
@@ -2311,6 +2522,10 @@ export const AgentLiveStreamRegion = memo(function AgentLiveStreamRegion({
 				fallbackBashExecutions={fallbackBashExecutions}
 				running={running}
 				connected={connected}
+				{...(botControlled !== undefined ? { botControlled } : {})}
+				{...(attentionItems !== undefined ? { attentionItems } : {})}
+				{...(effectiveLostAttention !== undefined ? { lostAttention: effectiveLostAttention } : {})}
+				{...(effectiveForgetAttention ? { onForgetAttention: effectiveForgetAttention } : {})}
 				compact={compact}
 				agentName={agentName}
 				attaching={attaching}
@@ -2324,6 +2539,7 @@ export const AgentLiveStreamRegion = memo(function AgentLiveStreamRegion({
 				runTimelineMeta={runTimelineMeta}
 				anchoredApprovals={anchoredApprovals}
 				trailingApprovals={trailingApprovals}
+				unmatchedLostQuestions={unmatchedLostQuestions}
 				resolvedApprovalsCount={resolvedApprovals.length}
 				{...(spawnPhase ? { spawnPhase } : {})}
 				lastRollback={lastRollback}
@@ -2573,6 +2789,9 @@ export interface AgentThreadTranscriptBodyProps
 		| "surface"
 		| "compact"
 		| "hideHeader"
+		| "attentionItems"
+		| "lostAttention"
+		| "onForgetAttention"
 		| "bots"
 		| "assignment"
 		| "onSelectPeer"
@@ -2784,6 +3003,9 @@ export const AgentThreadTranscriptBody = memo(function AgentThreadTranscriptBody
 	bots,
 	assignment,
 	onSelectPeer,
+	attentionItems,
+	lostAttention,
+	onForgetAttention,
 }: AgentThreadTranscriptBodyProps) {
 	const botNameOf = useMemo(() => createBotNameLookup(bots), [bots]);
 	const isConversation = surface === "conversation";
@@ -3114,6 +3336,10 @@ export const AgentThreadTranscriptBody = memo(function AgentThreadTranscriptBody
 								{...(liveThread?.spawnPhase ? { spawnPhase: liveThread.spawnPhase } : {})}
 								lastRollback={effectiveMutationMeta.lastRollback}
 								onRespond={handleRespondApproval}
+								botControlled={isBotControlledAgent(agent)}
+								{...(attentionItems !== undefined ? { attentionItems } : {})}
+								{...(lostAttention !== undefined ? { lostAttention } : {})}
+								{...(onForgetAttention ? { onForgetAttention } : {})}
 								{...(onSelectChatroom ? { onSelectChatroom } : {})}
 								{...(onSelectPeer ? { onSelectPeer } : {})}
 							/>

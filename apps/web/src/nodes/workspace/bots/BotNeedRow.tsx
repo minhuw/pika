@@ -25,6 +25,7 @@ import { Input } from "../../../components/ui/input";
 import { StatusLabel } from "../../../components/ui/status";
 import { cn } from "../../../components/ui/utils";
 import type { CloudBotAutomation } from "../../../lib/api";
+import type { NodeView } from "../../client";
 import { type AttentionResolveAction, type AttentionResolveRequest, sanitize } from "../../contract";
 import { isLostApprovalState, lostApprovalStateLabel } from "../../useAttention";
 import { AttentionQuestion } from "../AttentionQuestion";
@@ -44,6 +45,7 @@ function needMode(need: BotNeedItem): NeedMode {
 		case "host_approval":
 			return "approval";
 		case "bot_question":
+		case "agent_question":
 			return "question";
 		case "bot_memory_proposal":
 			return "memory";
@@ -113,6 +115,8 @@ export interface BotNeedRowProps {
 	onForget?: ((itemId: string) => void) | undefined;
 	onOpenConversation: (convId: string) => void;
 	onOpenDocument?: ((docId: string) => void) | undefined;
+	onOpenAgent?: ((nodeId: string, agentId: string) => void) | undefined;
+	nodes?: readonly NodeView[] | undefined;
 	triggerRef: (element: HTMLElement | null) => void;
 }
 
@@ -132,6 +136,8 @@ export function BotNeedRow({
 	onForget,
 	onOpenConversation,
 	onOpenDocument,
+	onOpenAgent,
+	nodes,
 	triggerRef,
 }: BotNeedRowProps) {
 	const mode = needMode(need);
@@ -220,6 +226,8 @@ export function BotNeedRow({
 							shownTitle={title}
 							onResolve={onResolveQuestion}
 							onForget={onForget}
+							onOpenAgent={onOpenAgent}
+							nodes={nodes}
 						/>
 					</div>
 				) : (
@@ -444,6 +452,8 @@ export interface BotNeedListProps {
 	onRunAutomation?: ((automationId: string) => Promise<void>) | undefined;
 	onOpenConversation: (convId: string) => void;
 	onOpenDocument?: ((docId: string) => void) | undefined;
+	onOpenAgent?: ((nodeId: string, agentId: string) => void) | undefined;
+	nodes?: readonly NodeView[] | undefined;
 	/** Takes the focus after the last decision. */
 	onAllDecided?: (() => void) | undefined;
 }
@@ -458,6 +468,8 @@ export function BotNeedList({
 	onRunAutomation,
 	onOpenConversation,
 	onOpenDocument,
+	onOpenAgent,
+	nodes,
 	onAllDecided,
 }: BotNeedListProps) {
 	const [openId, setOpenId] = useState<string | null>(null);
@@ -555,7 +567,9 @@ export function BotNeedList({
 		const payload: NeedResolvePayload | undefined =
 			req.action === "answer" && req.answers && req.from
 				? { answers: req.answers, from: req.from }
-				: (req.reason ?? req.resolution);
+				: req.action === "dismiss" && req.from
+					? { from: req.from }
+					: (req.reason ?? req.resolution);
 		try {
 			await onResolveNeed(id, req.action, payload);
 			setOpenId((prev) => (prev === id ? null : prev));
@@ -606,6 +620,8 @@ export function BotNeedList({
 							onForget={forget}
 							onOpenConversation={onOpenConversation}
 							onOpenDocument={onOpenDocument}
+							onOpenAgent={onOpenAgent}
+							nodes={nodes}
 							triggerRef={(element) => {
 								if (element) triggers.current.set(id, element);
 								else triggers.current.delete(id);

@@ -1,7 +1,7 @@
 import { readLocal, writeLocal } from "../lib/storage";
 import { agentLabel, type NodeView } from "./client";
 import { type AgentInfo, sanitize } from "./contract";
-import { agentRawSection, cutOffByRestart } from "./workspace/inbox";
+import { agentRawSection, cutOffByRestart, isBotControlledAskOnly, ownerPendingRequests } from "./workspace/inbox";
 
 export interface PaneAlert {
 	node: string;
@@ -58,10 +58,11 @@ class ToldEvents {
 	}
 }
 
-const agentWaiting = (agent: AgentInfo): boolean => agent.runState === "waiting_approval" || agent.pendingRequests.length > 0;
+const agentWaiting = (agent: AgentInfo): boolean =>
+	ownerPendingRequests(agent).length > 0 || (agent.runState === "waiting_approval" && !isBotControlledAskOnly(agent));
 
 function agentWaitingBody(agent: AgentInfo): string {
-	const req = agent.pendingRequests[0];
+	const req = ownerPendingRequests(agent)[0];
 	if (!req) return "Waiting for approval";
 	return sanitize(req.title) || "Waiting for approval";
 }
@@ -125,7 +126,7 @@ export class PaneAlerts {
 					} else alerts.push({ ...base, kind: "done", body: `Finished on ${view.info.name}` });
 				}
 				if (before && now.waiting && !before.waiting && screen.canAlert !== false) {
-					const ask = agent.pendingRequests[0]?.id;
+					const ask = ownerPendingRequests(agent)[0]?.id;
 					// On screen it has been seen, which counts as told.
 					if ((ask === undefined || this.#told.takeOnce(`${key}\nask:${ask}`, Date.now())) && !onScreen)
 						alerts.push({ ...base, kind: "waiting", body: agentWaitingBody(agent) });
@@ -156,6 +157,11 @@ export function paneCounts(nodes: readonly NodeView[]): { waiting: number } {
 		}
 	}
 	return { waiting: waitingCount };
+}
+
+/** Total items waiting for the owner across local agents, Bots, and unified Cloud attention ("Needs you"). */
+export function totalNeedsYouCount(localNeeds: number, botNeeds: number, openAttention: number): number {
+	return localNeeds + Math.max(botNeeds, openAttention);
 }
 
 /**

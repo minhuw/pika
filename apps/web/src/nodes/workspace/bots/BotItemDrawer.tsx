@@ -757,6 +757,8 @@ export function BotItemDrawer({
 										lost={openQuestionLost}
 										onResolve={handleResolveQuestion}
 										onForget={attention?.forget}
+										onOpenAgent={onOpenAgent}
+										nodes={nodes}
 									/>
 								</div>
 							)}
@@ -807,7 +809,14 @@ export function BotItemDrawer({
 									<ul className="divide-y divide-line">
 										{earlierQuestions.map((q) => (
 											<li key={q.itemId} className="py-2.5 first:pt-1 last:pb-0" data-bot-item-earlier-question={q.itemId}>
-												<AttentionQuestion item={q} from="item" compact onForget={attention?.forget} />
+												<AttentionQuestion
+													item={q}
+													from="item"
+													compact
+													onForget={attention?.forget}
+													onOpenAgent={onOpenAgent}
+													nodes={nodes}
+												/>
 											</li>
 										))}
 									</ul>

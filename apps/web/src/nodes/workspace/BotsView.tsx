@@ -269,6 +269,8 @@ interface LocalBotOverride {
 	projectIds?: readonly string[];
 }
 
+const OPEN_OR_PENDING_NEED_STATES: ReadonlySet<string> = new Set(["open", "with_bot", "answered"]);
+
 /** What was decided, newest first: from the live feed and from the detail, each item once. */
 function resolvedBotNeeds(
 	feed: BotAttentionFeed | undefined,
@@ -280,7 +282,9 @@ function resolvedBotNeeds(
 	for (const need of detailNeeds.map(normalizeNeed)) byId.set(need.itemId, need);
 	for (const need of (feed?.items ?? []).filter((item) => item.botId === botId).map(normalizeNeed)) byId.set(need.itemId, need);
 	for (const need of open) byId.delete(need.itemId);
-	return [...byId.values()].filter((need) => !need.open).sort((a, b) => (b.resolvedAt ?? b.createdAt) - (a.resolvedAt ?? a.createdAt));
+	return [...byId.values()]
+		.filter((need) => !OPEN_OR_PENDING_NEED_STATES.has(need.state))
+		.sort((a, b) => (b.resolvedAt ?? b.createdAt) - (a.resolvedAt ?? a.createdAt));
 }
 
 export interface BotsCanvasProps {
@@ -1035,6 +1039,7 @@ export function BotsCanvas({
 						conversations={conversations}
 						agents={agents}
 						liveAgents={liveAgents}
+						{...(nodes ? { nodes } : {})}
 						{...(openAgent ? { onOpenAgent: openAgent } : {})}
 						{...(attention ? { attention } : {})}
 						{...(onAttentionUpdated ? { onAttentionUpdated } : {})}

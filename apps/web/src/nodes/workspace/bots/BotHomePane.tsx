@@ -403,6 +403,8 @@ export function BotHomePane({
 				onRunAutomation={onRunAutomation}
 				onOpenConversation={onOpenConversation}
 				onOpenDocument={onOpenDocument}
+				onOpenAgent={onOpenAgent}
+				nodes={nodes}
 				onAllDecided={() => paneRef.current?.focus()}
 			/>
 
@@ -863,8 +865,10 @@ function NeedsGroup({
 	onRunAutomation,
 	onOpenConversation,
 	onOpenDocument,
+	onOpenAgent,
+	nodes,
 	onAllDecided,
-}: Pick<BotHomePaneProps, "needs" | "resolvedNeeds" | "automations" | "onResolveNeed" | "onForgetNeed" | "onOpenConversation"> & {
+}: Pick<BotHomePaneProps, "needs" | "resolvedNeeds" | "automations" | "onResolveNeed" | "onForgetNeed" | "onOpenConversation" | "onOpenAgent" | "nodes"> & {
 	canRun: boolean;
 	now: number;
 	onRetry: (() => unknown) | undefined;
@@ -900,6 +904,8 @@ function NeedsGroup({
 						onRunAutomation={onRunAutomation}
 						onOpenConversation={onOpenConversation}
 						onOpenDocument={onOpenDocument}
+						onOpenAgent={onOpenAgent}
+						nodes={nodes}
 						onAllDecided={onAllDecided}
 					/>
 				</div>
@@ -934,10 +940,23 @@ function NeedsGroup({
 									: answeredFromLabel(need.answeredFrom ?? "chat")
 								: null;
 							const delivery = isAnsweredQuestion ? deliveryMeta(need.delivery) : null;
+							const agentInfo = need.kind === "agent_question" ? need.agent : undefined;
+							const agentDisplayName = agentInfo ? sanitize(agentInfo.name).trim() || sanitize(agentInfo.agentId).trim() : "";
+							const resolvedAgentKnown = Boolean(
+								agentInfo?.nodeId &&
+									agentInfo?.agentId &&
+									(!nodes ||
+										nodes.length === 0 ||
+										nodes.some(
+											(n) =>
+												n.info.id === agentInfo.nodeId &&
+												(n.agents ?? []).some((a) => a.agentId === agentInfo.agentId && !a.archived),
+										)),
+							);
 							const resolvedSummary =
 								need.answers && need.answers.length > 0
 									? need.answers.map((entry) => sanitize(entry)).join(" · ")
-									: need.resolution
+									: !isQuestionNeed && need.resolution
 										? sanitize(need.resolution)
 										: "";
 							const rawQuestions = isQuestionNeed
@@ -964,9 +983,32 @@ function NeedsGroup({
 										density="compact"
 										title={<span className="text-muted">{rowTitle}</span>}
 										description={
-											place ? (
+											agentDisplayName || place ? (
 												<span className="inline-flex flex-wrap items-center gap-1.5">
-													<span data-bot-need-resolved-place={need.itemId}>{place}</span>
+													{agentDisplayName &&
+														(resolvedAgentKnown && agentInfo ? (
+															<Pressable
+																type="button"
+																variant="unstyled"
+																onClick={() => onOpenAgent(agentInfo.nodeId, agentInfo.agentId)}
+																className="text-meta font-medium text-blue hover:underline"
+																data-bot-need-resolved-agent={`${agentInfo.nodeId}/${agentInfo.agentId}`}
+															>
+																{agentDisplayName}
+															</Pressable>
+														) : (
+															<span
+																className="text-meta font-medium text-muted"
+																data-bot-need-resolved-agent={agentInfo ? `${agentInfo.nodeId}/${agentInfo.agentId}` : ""}
+															>
+																{agentDisplayName}
+															</span>
+														))}
+													{place ? (
+														<span data-bot-need-resolved-place={need.itemId}>{place}</span>
+													) : (
+														<span>{need.state.charAt(0).toUpperCase() + need.state.slice(1)}</span>
+													)}
 													{delivery && (
 														<StatusLabel tone={delivery.tone} data-bot-need-resolved-delivery={need.delivery}>
 															{delivery.text}
@@ -995,6 +1037,12 @@ function NeedsGroup({
 									) : resolvedSummary ? (
 										<p className="pb-1 text-meta text-subtle [overflow-wrap:anywhere]">{resolvedSummary}</p>
 									) : null}
+									{isQuestionNeed && need.unused?.answers && need.unused.answers.length > 0 && (
+										<p className="pb-1 text-meta text-subtle [overflow-wrap:anywhere]" data-bot-need-resolved-unused={need.itemId}>
+											{need.unused.from === "bot" ? "Bot's answer was not used: " : "Your answer was not used: "}
+											{need.unused.answers.map((entry) => sanitize(entry)).join(" · ")}
+										</p>
+									)}
 								</li>
 							);
 						})}

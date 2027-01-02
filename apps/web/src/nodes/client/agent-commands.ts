@@ -452,7 +452,7 @@ export async function executeRespondAgent(
 		upsertAgentState(ctx.reducerCtx, node, cleaned, { forceEmit: true });
 		return cleaned;
 	} catch (error) {
-		if (error instanceof NodeRequestError && error.code === "not_found") {
+		if (error instanceof NodeRequestError && (error.code === "not_found" || error.code === "already_answered")) {
 			entry.ledger.confirm(lane, mutation.seq);
 			updateRawAgent(entry, agentId, (raw) => {
 				if (!raw.pendingRequests.some((r) => r.id === requestId)) return raw;

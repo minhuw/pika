@@ -368,7 +368,37 @@ function homeMessages(now: number): CloudMessageEntry[] {
 			`已知问题写成了提案，放在 [v0.12 发布说明](${RELEASE_NOTES_URL}) 里等你看，正文没有改动。测试跑完后我会带着结果回到这里。`,
 		].join("\n\n"),
 	);
-	return [...ready, ...open, ...fix];
+	const agentQuestions: CloudMessageEntry[] = [
+		{
+			id: 95,
+			type: "message",
+			timestamp: now - 3 * MINUTE,
+			message: {
+				role: "user",
+				content: [
+					{
+						type: "text",
+						text: "Question agentq_demo_unused of agent:mac-studio/ag-limiter-check:\n限流测试发现重放窗口调整后有一条断言依赖旧窗口，怎么处理？\n- 同步更新断言窗口\n- 保留旧窗口并加特例\n\nUse agent_answer.",
+					},
+				],
+			},
+		},
+		{
+			id: 96,
+			type: "message",
+			timestamp: now - 90 * SECOND,
+			message: {
+				role: "user",
+				content: [
+					{
+						type: "text",
+						text: "Question agentq_demo_with_bot of agent:mac-studio/ag-replay-window:\n重放窗口补丁要覆盖哪些时钟分支？\n- 仅覆盖签名校验容差\n- 同时放宽心跳超时\n\nUse agent_answer.",
+					},
+				],
+			},
+		},
+	];
+	return [...ready, ...open, ...fix, ...agentQuestions];
 }
 
 // ---------------------------------------------------------------------------
@@ -543,6 +573,7 @@ function openAttention(now: number): AttentionItem[] {
 			priority: "high",
 			botId: CI_WATCHER,
 			convId: "cc_ci_probe",
+			toolName: "bot_ask",
 			title: "Rotate SQLite snapshots weekly instead of nightly?",
 			body: "Snapshot directory grew to 18.4 GB on /var/lib/pika/backups overnight. Weekly rotation keeps three days of headroom.",
 			questions: [
@@ -563,6 +594,7 @@ function openAttention(now: number): AttentionItem[] {
 			priority: "high",
 			botId: PIKA_DEV,
 			convId: HOME_CHAT,
+			toolName: "bot_ask",
 			title: "wrangler 4.61 导致异步测试时钟前进，先怎么处理？",
 			item: { no: 15, title: "发布说明补充已知问题并核对桌面端 QA 反馈与首屏性能回归记录" },
 			questions: [
@@ -1257,6 +1289,7 @@ export function buildDesignBotsFixture(home: string, now = Date.now()): DesignBo
 				projRev: 2,
 				botId: PIKA_DEV,
 				convId: HOME_CHAT,
+				toolName: "bot_ask",
 				title: "Should we hold rc2 until desktop QA signs off?",
 				item: { no: 15, title: "发布说明补充已知问题并核对桌面端 QA 反馈与首屏性能回归记录" },
 				questions: [
@@ -1274,6 +1307,99 @@ export function buildDesignBotsFixture(home: string, now = Date.now()): DesignBo
 				createdAt: now - 23 * MINUTE,
 				updatedAt: now - 20 * MINUTE,
 				resolvedAt: now - 20 * MINUTE,
+			},
+			{
+				id: "agentq_demo_unused",
+				itemId: "agentq_demo_unused",
+				kind: "agent_question",
+				source: "node",
+				state: "resolved",
+				status: "resolved",
+				priority: "normal",
+				attentionSeq: 18,
+				projRev: 3,
+				nodeId: "mac-studio",
+				botId: PIKA_DEV,
+				convId: HOME_CHAT,
+				title: "限流测试发现重放窗口调整后有一条断言依赖旧窗口，怎么处理？",
+				agent: {
+					nodeId: "mac-studio",
+					agentId: "ag-limiter-check",
+					requestId: "req-limiter-1",
+					name: "核对限流测试与重放窗口",
+					online: true,
+				},
+				questions: [
+					{
+						question: "限流测试发现重放窗口调整后有一条断言依赖旧窗口，怎么处理？",
+						options: [
+							{ label: "同步更新断言窗口", detail: "与新的 305 秒容差保持一致。" },
+							{ label: "保留旧窗口并加特例", detail: "仅对慢速 runner 放宽断言。" },
+							{ label: "拆分为独立回归用例", detail: "保留原始 300 秒边界验证。" },
+							{ label: "暂缓修改等 CI 结果", detail: "先观察两次夜间构建。" },
+						],
+					},
+				],
+				answers: ["同步更新断言窗口"],
+				answeredFrom: "agent",
+				delivery: "delivered",
+				unused: { answers: ["拆分为独立回归用例"], from: "bot" },
+				createdAt: now - 5 * MINUTE,
+				updatedAt: now - 3 * MINUTE,
+				resolvedAt: now - 3 * MINUTE,
+			},
+			{
+				id: "agentq_demo_with_bot",
+				itemId: "agentq_demo_with_bot",
+				kind: "agent_question",
+				source: "node",
+				state: "with_bot",
+				status: "with_bot",
+				priority: "high",
+				attentionSeq: 19,
+				projRev: 1,
+				nodeId: "mac-studio",
+				botId: PIKA_DEV,
+				convId: HOME_CHAT,
+				title: "重放窗口补丁要覆盖哪些时钟分支？",
+				agent: {
+					nodeId: "mac-studio",
+					agentId: "ag-replay-window",
+					requestId: "req-replay-1",
+					name: "Widen the replay window",
+					online: true,
+				},
+				questions: [
+					{
+						question: "重放窗口补丁要覆盖哪些时钟分支？",
+						options: [
+							{ label: "仅覆盖签名校验容差", detail: "只改 300s 签名窗口为 305s，不触碰其余超时。" },
+							{ label: "同时放宽心跳超时", detail: "把重连心跳宽限期一并增加 5 秒。" },
+							{ label: "改用单调时钟测试夹具", detail: "不修改生产窗口，统一重写计时器测试。" },
+							{ label: "仅在 CI 环境变量下放宽", detail: "本地与生产保持严格 300s 窗口。" },
+						],
+					},
+					{
+						question: "Should the replay margin also apply to legacy webhook receipts?",
+						options: [
+							{ label: "Yes, share one constant", detail: "Keep webhook and worker replay margins identical." },
+							{ label: "Worker tests only", detail: "Leave webhook receipt verification untouched." },
+							{ label: "Behind a config flag", detail: "Allow toggling per environment during rc2." },
+							{ label: "Defer to 0.12.1", detail: "Track webhook margin separately after release." },
+						],
+					},
+					{
+						question: "测试通过后是否直接向主分支发起合入前复核？",
+						options: [
+							{ label: "跑完全套 Rust 与 Worker 单测后回报", detail: "汇总结果后由主人确认合入。" },
+							{ label: "先只跑受影响的 replay 用例", detail: "最快验证补丁是否转绿。" },
+							{ label: "附带压测基线对比报告", detail: "确认没有引入额外序列化开销。" },
+							{ label: "仅保存补丁等待桌面端 QA 结论", detail: "暂不进入合入队列。" },
+						],
+					},
+				],
+				createdAt: now - 90 * SECOND,
+				updatedAt: now - 90 * SECOND,
 			},
 		],
 		conversations,

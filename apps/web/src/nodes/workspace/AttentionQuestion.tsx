@@ -4,8 +4,9 @@
  * and never sends. Drafts live in `useMessageDrafts().answers` under `("attention", itemId)` across places and reloads.
  */
 import { type KeyboardEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Button, ConfirmDialog, cn, SkeletonLines, StatusLabel } from "../../components/ui";
+import { Button, ConfirmDialog, cn, Pressable, SkeletonLines, StatusLabel } from "../../components/ui";
 import { ApiError, apiErrorCode } from "../../lib/api";
+import type { NodeView } from "../client";
 import {
 	type AskUserQuestion,
 	type AttentionItem,
@@ -18,7 +19,12 @@ import {
 	sanitize,
 } from "../contract";
 import { isWriting, type TypedAnswers, useMessageDrafts } from "../message-drafts";
-import { draftMatchesRecordedAnswers, normalizedAnswerForQuestion } from "../useAttention";
+import {
+	draftMatchesRecordedAnswers,
+	isInteractiveQuestionState,
+	isTerminalAttentionState,
+	normalizedAnswerForQuestion,
+} from "../useAttention";
 import { EMPTY_QUESTION_DRAFT, QuestionCard } from "./QuestionCard";
 
 const ATTENTION_DRAFT_SCOPE = "attention";
@@ -26,7 +32,20 @@ const NO_ANSWERS: TypedAnswers = { answers: {}, note: "", noteOpen: false };
 const COMPOSING_WRITE_MS = 300;
 const COPIED_RESET_MS = 1_500;
 
-export type QuestionPlace = "chat" | "needs_you" | "bot_home" | "item";
+export type QuestionPlace = "chat" | "needs_you" | "bot_home" | "item" | "agent";
+
+/** Resolves whether an Agent's machine is online: prefers the live node list when loaded, falling back to the server snapshot. */
+export function resolveQuestionAgentOnline(
+	agent: QuestionAgent | undefined,
+	nodes: readonly NodeView[] | undefined,
+): boolean | undefined {
+	if (!agent) return undefined;
+	if (nodes && nodes.length > 0) {
+		const live = nodes.find((node) => node.info.id === agent.nodeId);
+		if (live) return live.info.online || live.link.kind === "ready";
+	}
+	return agent.online;
+}
 
 export interface QuestionRecord {
 	itemId: string;
@@ -65,6 +84,10 @@ export interface AttentionQuestionProps {
 	onDirtyChange?: ((dirty: boolean) => void) | undefined;
 	/** Called after Send answer, Dismiss, or dismissing a lost card completes (e.g. to focus the chat composer). */
 	onSettled?: (() => void) | undefined;
+	/** Opens the Agent behind an `agent_question`. */
+	onOpenAgent?: ((nodeId: string, agentId: string) => void) | undefined;
+	/** Live node views used to check machine online state when loaded instead of stale server snapshots. */
+	nodes?: readonly NodeView[] | undefined;
 	className?: string;
 }
 
@@ -199,6 +222,8 @@ export function AttentionQuestion({
 	shownTitle,
 	onDirtyChange,
 	onSettled,
+	onOpenAgent,
+	nodes,
 	className,
 }: AttentionQuestionProps) {
 	const kept = useMessageDrafts()?.answers;
@@ -268,13 +293,14 @@ export function AttentionQuestion({
 	useEffect(() => () => clearTimeout(copiedTimerRef.current), []);
 
 	const shownItem = localLostItem ?? item;
+	const interactive = isInteractiveQuestionState(shownItem);
 	const hasTypedWords = useMemo(
 		() => Object.values(typed.answers).some((entry) => entry.otherText.trim().length > 0),
 		[typed.answers],
 	);
 	const matchesRecordedAnswers = useMemo(
-		() => shownItem.state !== "open" && draftMatchesRecordedAnswers(shownItem, typed.answers),
-		[shownItem, typed.answers],
+		() => !interactive && draftMatchesRecordedAnswers(shownItem, typed.answers),
+		[interactive, shownItem, typed.answers],
 	);
 	useEffect(() => {
 		if (!matchesRecordedAnswers || Object.keys(typed.answers).length === 0) return;
@@ -284,12 +310,12 @@ export function AttentionQuestion({
 		setTyped(NO_ANSWERS);
 		kept?.remove(ATTENTION_DRAFT_SCOPE, item.itemId);
 	}, [item.itemId, kept, matchesRecordedAnswers, typed.answers]);
-	const isLost = lost || localLostItem !== null || (shownItem.state !== "open" && hasTypedWords && !matchesRecordedAnswers);
+	const isLost = lost || localLostItem !== null || (!interactive && hasTypedWords && !matchesRecordedAnswers);
 	const wasLostRef = useRef(isLost);
 	useEffect(() => {
 		const wasLost = wasLostRef.current;
 		wasLostRef.current = isLost;
-		if (!wasLost && isLost && from !== "chat" && typeof cardRef.current?.scrollIntoView === "function") {
+		if (!wasLost && isLost && from !== "chat" && from !== "agent" && typeof cardRef.current?.scrollIntoView === "function") {
 			cardRef.current.scrollIntoView({ block: "nearest" });
 		}
 	}, [from, isLost]);
@@ -304,8 +330,53 @@ export function AttentionQuestion({
 		() => questions.map((q, idx) => normalizedAnswerForQuestion(q, typed.answers[String(idx)])),
 		[questions, typed.answers],
 	);
-	const isOpen = !isLost && shownItem.state === "open";
+	const isOpen = !isLost && interactive;
 	const dirty = isOpen && hasTypedWords;
+
+	const isAgentQuestion = shownItem.kind === "agent_question";
+	const agentInfo = isAgentQuestion ? shownItem.agent : undefined;
+	const agentOnline = resolveQuestionAgentOnline(agentInfo, nodes);
+	const agentDisplayName = agentInfo ? sanitize(agentInfo.name).trim() || sanitize(agentInfo.agentId).trim() : "";
+	const showMachineOffline = Boolean(agentInfo && agentOnline === false && !isTerminalAttentionState(shownItem.state));
+	const agentHeader =
+		isAgentQuestion && (agentDisplayName || isOpen || showMachineOffline) ? (
+			<div className="flex flex-wrap items-center gap-2 text-meta" data-question-agent-header={shownItem.itemId}>
+				{agentDisplayName &&
+					(onOpenAgent && agentInfo?.nodeId && agentInfo?.agentId ? (
+						<Pressable
+							type="button"
+							variant="unstyled"
+							onClick={() => onOpenAgent(agentInfo.nodeId, agentInfo.agentId)}
+							className="min-w-0 truncate text-meta font-medium text-blue hover:underline"
+							data-question-agent={`${agentInfo.nodeId}/${agentInfo.agentId}`}
+						>
+							{agentDisplayName}
+						</Pressable>
+					) : (
+						<span
+							className="min-w-0 truncate text-meta font-medium text-muted"
+							data-question-agent={agentInfo ? `${agentInfo.nodeId}/${agentInfo.agentId}` : ""}
+						>
+							{agentDisplayName}
+						</span>
+					))}
+				{isOpen &&
+					(shownItem.state === "with_bot" ? (
+						<StatusLabel tone="blue" data-question-turn="with_bot">
+							With the Bot
+						</StatusLabel>
+					) : (
+						<StatusLabel tone="yellow" data-question-turn="open">
+							Waits for you
+						</StatusLabel>
+					))}
+				{showMachineOffline && (
+					<StatusLabel tone="neutral" data-question-offline="">
+						Machine offline
+					</StatusLabel>
+				)}
+			</div>
+		) : null;
 
 	useEffect(() => {
 		onDirtyChange?.(dirty);
@@ -396,7 +467,7 @@ export function AttentionQuestion({
 		setActionError(null);
 		setLastAction("dismiss");
 		try {
-			await onResolve(item.itemId, { action: "dismiss" });
+			await onResolve(item.itemId, item.kind === "agent_question" ? { action: "dismiss", from } : { action: "dismiss" });
 			clearDraft();
 			setSubmittedOwnAnswers(null);
 			onSettled?.();
@@ -461,8 +532,8 @@ export function AttentionQuestion({
 				: questions.map((_, idx) => typed.answers[String(idx)]?.otherText.trim() ?? "");
 		const ownCopyText = formatOwnAnswersForCopy(questions, ownList);
 		const delivery = shownItem.delivery === "pending" ? null : deliveryMeta(shownItem.delivery);
-		const resolved = shownItem.state === "resolved";
 		const winnerHasAnswers = Boolean(shownItem.answers && shownItem.answers.length > 0);
+		const resolved = shownItem.state === "resolved" || (shownItem.state === "answered" && winnerHasAnswers);
 		const place = winnerHasAnswers ? answeredFromLabel(shownItem.answeredFrom) : answeredFromLabel(shownItem.answeredFrom ?? "chat");
 
 		return (
@@ -472,6 +543,7 @@ export function AttentionQuestion({
 				data-attention-question={shownItem.itemId}
 				data-question-state="lost"
 			>
+				{agentHeader}
 				<div role="status" aria-live="polite" className="flex flex-wrap items-center gap-2">
 					{resolved ? (
 						<StatusLabel tone="yellow" data-question-lost-status="already_answered">
@@ -539,12 +611,19 @@ export function AttentionQuestion({
 		);
 	}
 
-	// Closed state: each question with its answer, where it was given, and delivery if not `delivered`.
-	if (shownItem.state !== "open") {
-		const delivery = deliveryMeta(shownItem.delivery);
-		const resolved = shownItem.state === "resolved";
+	// Closed or in-flight (`answered`) state: each question with its answer, where it was given, delivery, and any unused crossed answer.
+	if (!interactive) {
+		const isAnsweredInFlight = shownItem.state === "answered";
+		const delivery = deliveryMeta(shownItem.delivery ?? (isAnsweredInFlight ? "pending" : undefined));
 		const hasAnswers = Boolean(shownItem.answers && shownItem.answers.length > 0);
+		const showAnsweredPlace = shownItem.state === "resolved" || (isAnsweredInFlight && hasAnswers);
 		const place = hasAnswers ? answeredFromLabel(shownItem.answeredFrom) : answeredFromLabel(shownItem.answeredFrom ?? "chat");
+		const unusedAnswers =
+			isTerminalAttentionState(shownItem.state) && shownItem.unused?.answers && shownItem.unused.answers.length > 0
+				? shownItem.unused.answers
+				: undefined;
+		const unusedCopyText = unusedAnswers ? formatOwnAnswersForCopy(questions, unusedAnswers) : "";
+		const unusedLabel = shownItem.unused?.from === "bot" ? "Bot's answer was not used" : "Your answer was not used";
 
 		return (
 			<div
@@ -552,6 +631,7 @@ export function AttentionQuestion({
 				data-attention-question={shownItem.itemId}
 				data-question-state={shownItem.state}
 			>
+				{agentHeader}
 				<QuestionAnswersList
 					questions={questions}
 					answers={hasAnswers ? shownItem.answers : undefined}
@@ -559,22 +639,47 @@ export function AttentionQuestion({
 					hideFirstPrompt={hideFirstPrompt}
 				/>
 				<div className="flex flex-wrap items-center gap-2 text-meta text-muted" data-question-meta="">
-					{resolved ? (
+					{showAnsweredPlace ? (
 						<span data-question-place="">{place}</span>
 					) : (
 						<span data-question-closed-label="">{shownItem.state === "cancelled" ? "Cancelled" : "Dismissed"}</span>
 					)}
-					{resolved && delivery && (
-						<StatusLabel tone={delivery.tone} data-question-delivery={shownItem.delivery}>
+					{(showAnsweredPlace || isAnsweredInFlight) && delivery && (
+						<StatusLabel tone={delivery.tone} data-question-delivery={shownItem.delivery ?? "pending"}>
 							{delivery.text}
 						</StatusLabel>
 					)}
 				</div>
+				{unusedCopyText && (
+					<div
+						className="space-y-1 border-t border-line pt-2"
+						data-question-unused={shownItem.unused?.from ?? "owner"}
+					>
+						<div className="flex items-center justify-between gap-2">
+							<span className="text-meta font-medium text-muted" data-question-unused-label="">
+								{unusedLabel}
+							</span>
+							<Button
+								type="button"
+								variant="secondary"
+								size="xs"
+								className="max-sm:h-11 max-sm:px-3"
+								onClick={() => void copyOwnWords(unusedCopyText)}
+								data-question-copy=""
+							>
+								{copied ? "Copied" : "Copy"}
+							</Button>
+						</div>
+						<p className="whitespace-pre-wrap text-ui text-ink [overflow-wrap:anywhere]" data-question-unused-words="">
+							{unusedCopyText}
+						</p>
+					</div>
+				)}
 			</div>
 		);
 	}
 
-	// Open state: stacked QuestionCards + Send answer & Dismiss.
+	// Open (or `with_bot` for `agent_question`) state: stacked QuestionCards + Send answer & Dismiss.
 	return (
 		<div
 			ref={cardRef}
@@ -588,8 +693,9 @@ export function AttentionQuestion({
 				writeDraft();
 			}}
 			data-attention-question={shownItem.itemId}
-			data-question-state="open"
+			data-question-state={shownItem.state}
 		>
+			{agentHeader}
 			<div className={cn(compact ? "space-y-2.5" : "space-y-3")}>
 				{askQuestions.map((question, idx) => (
 					<QuestionCard

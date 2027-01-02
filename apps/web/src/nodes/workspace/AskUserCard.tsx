@@ -1,7 +1,7 @@
-import { useCallback, useEffect, useEffectEvent, useRef, useState } from "react";
+import { useCallback, useEffect, useEffectEvent, useMemo, useRef, useState } from "react";
 import { Icon, uiIcon } from "../../components/icons";
 import { KeycapGroup, type KeycapToken } from "../../components/Keycap";
-import { Button, cn, Input } from "../../components/ui";
+import { Button, cn, Input, StatusLabel } from "../../components/ui";
 import { Tabs, TabsList, TabsTab } from "../../components/ui/tabs";
 import { getDesktopBridge } from "../../lib/desktop";
 import type { AgentUIResponse, AskUserAnswer, AskUserOption, AskUserPayload, AskUserQuestion } from "../contract";
@@ -72,6 +72,13 @@ function buildAskUserAnswers(questions: readonly AskUserQuestion[], drafts: Read
 	return answers;
 }
 
+export interface AskUserAgentQuestionStatus {
+	readonly label: string;
+	readonly tone: "blue" | "yellow" | "neutral";
+	readonly readOnly: boolean;
+	readonly state: "with_bot" | "open" | "answered" | "offline";
+}
+
 export interface AskUserCardProps {
 	/** Who asks. With it, what is typed is kept on this device until the question is answered or gone. */
 	agentId?: string;
@@ -80,12 +87,34 @@ export interface AskUserCardProps {
 	payload: AskUserPayload;
 	busy?: boolean;
 	error?: string;
+	/** Status badge and read-only lock when this `ask_user` belongs to a Bot-controlled Agent. */
+	agentQuestionStatus?: AskUserAgentQuestionStatus | undefined;
 	onSubmit: (response: AgentUIResponse) => void;
 	onDismiss: () => void;
 }
 
-export function AskUserCard({ agentId, requestId, title, payload, busy = false, error, onSubmit, onDismiss }: AskUserCardProps) {
-	const questions = payload.questions;
+export function AskUserCard({
+	agentId,
+	requestId,
+	title,
+	payload,
+	busy = false,
+	error,
+	agentQuestionStatus,
+	onSubmit,
+	onDismiss,
+}: AskUserCardProps) {
+	const questions = useMemo(
+		() =>
+			agentQuestionStatus
+				? payload.questions.map((q) =>
+						q.options && q.options.length > 0 && !q.options.some((opt) => opt.recommended !== undefined)
+							? { ...q, options: q.options.map((opt, idx) => (idx === 0 ? { ...opt, recommended: true } : opt)) }
+							: q,
+					)
+				: payload.questions,
+		[agentQuestionStatus, payload.questions],
+	);
 	const [activeIndex, setActiveIndex] = useState(0);
 	const kept = useMessageDrafts()?.answers;
 	const [typed, setTyped] = useState<TypedAnswers>(() => (agentId && kept?.read(agentId, requestId)) || NO_ANSWERS);
@@ -135,10 +164,12 @@ export function AskUserCard({ agentId, requestId, title, payload, busy = false, 
 	const options = activeQuestion.options ?? [];
 	const allowOther = activeKind !== "text" && activeQuestion.allowOther !== false;
 
+	const readOnly = Boolean(agentQuestionStatus?.readOnly);
+	const controlsDisabled = busy || readOnly;
 	const answeredCount = questions.filter((q) => isQuestionAnswered(q, drafts[q.id])).length;
 	const requiredQuestions = questions.filter((q) => q.required !== false);
 	const requiredAnsweredCount = requiredQuestions.filter((q) => isQuestionAnswered(q, drafts[q.id])).length;
-	const canSubmit = !busy && requiredAnsweredCount === requiredQuestions.length;
+	const canSubmit = !controlsDisabled && requiredAnsweredCount === requiredQuestions.length;
 	const isMultiQuestion = questions.length > 1;
 	const hasNext = clampedIndex < questions.length - 1;
 	const hasPrev = clampedIndex > 0;
@@ -150,12 +181,12 @@ export function AskUserCard({ agentId, requestId, title, payload, busy = false, 
 	};
 
 	const selectOption = (optionId: string) => {
-		if (busy || activeKind === "text") return;
+		if (controlsDisabled || activeKind === "text") return;
 		updateDraft(activeQuestion.id, (prev) => selectOptionDraft(prev, activeKind, optionId));
 	};
 
 	const toggleOther = () => {
-		if (busy || activeKind === "text") return;
+		if (controlsDisabled || activeKind === "text") return;
 		const willActivate = activeKind === "single" || !activeDraft.otherActive;
 		updateDraft(activeQuestion.id, (prev) => toggleOtherDraft(prev, activeKind));
 		if (willActivate) {
@@ -171,7 +202,7 @@ export function AskUserCard({ agentId, requestId, title, payload, busy = false, 
 	};
 
 	const onWindowKeyDown = useEffectEvent((event: KeyboardEvent) => {
-		if (busy || event.defaultPrevented) return;
+		if (controlsDisabled || event.defaultPrevented) return;
 		const cardEl = cardRef.current;
 		if (!cardEl) return;
 
@@ -226,7 +257,7 @@ export function AskUserCard({ agentId, requestId, title, payload, busy = false, 
 	});
 
 	const syncHeldModifier = useEffectEvent((event: KeyboardEvent) => {
-		if (busy) {
+		if (controlsDisabled) {
 			setHeldModifier(null);
 			return;
 		}
@@ -268,7 +299,7 @@ export function AskUserCard({ agentId, requestId, title, payload, busy = false, 
 
 	const optionKeysFor = (digit: number): KeycapToken[] => (heldModifier ? [heldModifier, String(digit)] : [String(digit)]);
 	const optionEnd = (opt: AskUserOption, idx: number) => {
-		if (idx >= 9) return undefined;
+		if (readOnly || idx >= 9) return undefined;
 		const checked = activeDraft.selected.includes(opt.id);
 		return (
 			<span data-ask-user-keycap={String(idx + 1)}>
@@ -287,7 +318,7 @@ export function AskUserCard({ agentId, requestId, title, payload, busy = false, 
 		);
 	};
 	const otherEnd =
-		options.length < 9 ? (
+		!readOnly && options.length < 9 ? (
 			<KeycapGroup
 				keys={optionKeysFor(options.length + 1)}
 				active={activeDraft.otherActive}
@@ -300,6 +331,13 @@ export function AskUserCard({ agentId, requestId, title, payload, busy = false, 
 				}
 			/>
 		) : undefined;
+
+	const headerIconTone =
+		agentQuestionStatus?.state === "offline"
+			? "text-subtle"
+			: agentQuestionStatus?.state === "with_bot" || agentQuestionStatus?.state === "answered"
+				? "text-blue-glyph"
+				: "text-yellow-glyph";
 
 	return (
 		<div
@@ -319,7 +357,7 @@ export function AskUserCard({ agentId, requestId, title, payload, busy = false, 
 		>
 			<div className="flex min-h-7 items-center justify-between gap-2 border-b border-line bg-sidebar/70 px-3.5 py-1.5">
 				<div className="flex min-w-0 items-center gap-2">
-					<Icon name="message" {...uiIcon(14)} className="shrink-0 text-yellow-glyph" />
+					<Icon name="message" {...uiIcon(14)} className={cn("shrink-0", headerIconTone)} />
 					<h3 className="truncate text-ui font-semibold text-ink" data-ask-user-title="">
 						{cardTitle}
 					</h3>
@@ -329,6 +367,11 @@ export function AskUserCard({ agentId, requestId, title, payload, busy = false, 
 						</span>
 					)}
 				</div>
+				{agentQuestionStatus && (
+					<StatusLabel tone={agentQuestionStatus.tone} className="shrink-0" data-ask-user-agent-status={agentQuestionStatus.state}>
+						{agentQuestionStatus.label}
+					</StatusLabel>
+				)}
 			</div>
 
 			{payload.description && <p className="border-b border-line/60 bg-page px-3.5 py-2 text-talk text-muted">{payload.description}</p>}
@@ -381,12 +424,12 @@ export function AskUserCard({ agentId, requestId, title, payload, busy = false, 
 				question={activeQuestion}
 				draft={activeDraft}
 				onDraftChange={(next) => updateDraft(activeQuestion.id, () => next)}
-				disabled={busy}
+				disabled={controlsDisabled}
 				optionEnd={optionEnd}
 				otherEnd={otherEnd}
 				otherInputRef={otherInputRef}
 			>
-				{noteOpen && (
+				{!readOnly && noteOpen && (
 					<div className="mt-2.5">
 						<Input
 							type="text"
@@ -412,84 +455,86 @@ export function AskUserCard({ agentId, requestId, title, payload, busy = false, 
 				)}
 			</QuestionCard>
 
-			<div className="flex items-center justify-between gap-2 border-t border-line bg-sidebar/45 px-3.5 py-2">
-				<div className="flex items-center gap-1.5">
-					{isMultiQuestion && hasPrev && (
+			{!readOnly && (
+				<div className="flex items-center justify-between gap-2 border-t border-line bg-sidebar/45 px-3.5 py-2">
+					<div className="flex items-center gap-1.5">
+						{isMultiQuestion && hasPrev && (
+							<Button
+								type="button"
+								variant="ghost"
+								size="sm"
+								disabled={busy}
+								onClick={() => setActiveIndex((idx) => Math.max(0, idx - 1))}
+								data-ask-user-prev=""
+								className="text-muted"
+							>
+								Back
+							</Button>
+						)}
 						<Button
 							type="button"
 							variant="ghost"
 							size="sm"
 							disabled={busy}
-							onClick={() => setActiveIndex((idx) => Math.max(0, idx - 1))}
-							data-ask-user-prev=""
-							className="text-muted"
-						>
-							Back
-						</Button>
-					)}
-					<Button
-						type="button"
-						variant="ghost"
-						size="sm"
-						disabled={busy}
-						onClick={onDismiss}
-						data-approval-cancel=""
-						className="text-subtle"
-					>
-						Dismiss
-					</Button>
-					{!noteOpen && (
-						<Button
-							type="button"
-							variant="ghost"
-							size="xs"
-							disabled={busy}
-							onClick={() => change({ ...typedRef.current, noteOpen: true })}
-							data-ask-user-add-note=""
+							onClick={onDismiss}
+							data-approval-cancel=""
 							className="text-subtle"
 						>
-							+ Note
+							Dismiss
 						</Button>
-					)}
-				</div>
-				<div className="flex items-center gap-1.5">
-					{isMultiQuestion && hasNext && (
+						{!noteOpen && (
+							<Button
+								type="button"
+								variant="ghost"
+								size="xs"
+								disabled={busy}
+								onClick={() => change({ ...typedRef.current, noteOpen: true })}
+								data-ask-user-add-note=""
+								className="text-subtle"
+							>
+								+ Note
+							</Button>
+						)}
+					</div>
+					<div className="flex items-center gap-1.5">
+						{isMultiQuestion && hasNext && (
+							<Button
+								type="button"
+								variant="secondary"
+								size="sm"
+								disabled={busy}
+								onClick={() => setActiveIndex((idx) => Math.min(questions.length - 1, idx + 1))}
+								data-ask-user-next=""
+							>
+								<span>Next</span>
+								<Icon name="arrowRight" {...uiIcon(14)} />
+							</Button>
+						)}
 						<Button
 							type="button"
-							variant="secondary"
-							size="sm"
-							disabled={busy}
-							onClick={() => setActiveIndex((idx) => Math.min(questions.length - 1, idx + 1))}
-							data-ask-user-next=""
+							variant="primary"
+							disabled={!canSubmit}
+							onClick={handleSubmit}
+							data-ask-user-submit=""
+							className={cn(
+								"gap-2 disabled:cursor-not-allowed",
+								isMultiQuestion && !canSubmit && requiredQuestions.length > 0 ? "px-3" : "pl-3 pr-2",
+							)}
 						>
-							<span>Next</span>
-							<Icon name="arrowRight" {...uiIcon(14)} />
+							<span>{payload.submitLabel?.trim() || "Submit"}</span>
+							{isMultiQuestion && !canSubmit && requiredQuestions.length > 0 ? (
+								<span className="font-mono text-meta tnum">
+									({requiredAnsweredCount}/{requiredQuestions.length})
+								</span>
+							) : (
+								<span className="hidden sm:inline-flex" data-ask-user-submit-keys="">
+									<KeycapGroup tone="solid" keys={["cmd", "enter"]} />
+								</span>
+							)}
 						</Button>
-					)}
-					<Button
-						type="button"
-						variant="primary"
-						disabled={!canSubmit}
-						onClick={handleSubmit}
-						data-ask-user-submit=""
-						className={cn(
-							"gap-2 disabled:cursor-not-allowed",
-							isMultiQuestion && !canSubmit && requiredQuestions.length > 0 ? "px-3" : "pl-3 pr-2",
-						)}
-					>
-						<span>{payload.submitLabel?.trim() || "Submit"}</span>
-						{isMultiQuestion && !canSubmit && requiredQuestions.length > 0 ? (
-							<span className="font-mono text-meta tnum">
-								({requiredAnsweredCount}/{requiredQuestions.length})
-							</span>
-						) : (
-							<span className="hidden sm:inline-flex" data-ask-user-submit-keys="">
-								<KeycapGroup tone="solid" keys={["cmd", "enter"]} />
-							</span>
-						)}
-					</Button>
+					</div>
 				</div>
-			</div>
+			)}
 		</div>
 	);
 }

@@ -145,7 +145,11 @@ const HOME: BotSelection = { kind: "home" };
 /** The words of the owner go where the action keeps them. */
 function resolveRequest(action: AttentionResolveAction, payload: NeedResolvePayload | undefined): AttentionResolveRequest {
 	if (payload && typeof payload === "object") {
-		return { action, answers: [...payload.answers], from: payload.from };
+		return {
+			action,
+			...(payload.answers ? { answers: [...payload.answers] } : {}),
+			from: payload.from,
+		};
 	}
 	const words = payload?.trim();
 	if (!words) return { action };
@@ -765,7 +769,7 @@ export function useBotsWorkspace({
 			const item = res?.item;
 			const state =
 				item?.state ?? (action === "dismiss" ? "dismissed" : action === "deny" ? "denied" : action === "approve" ? "approved" : "resolved");
-			if (state === "open") return;
+			if (state === "open" || state === "with_bot") return;
 			const answersText = item?.answers && item.answers.length > 0 ? item.answers.join(" · ") : undefined;
 			// A row of today's server has `state` beside `status`, and both have to say the same.
 			const closed = {

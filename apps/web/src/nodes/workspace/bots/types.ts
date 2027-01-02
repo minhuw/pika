@@ -162,6 +162,7 @@ export const BOT_NEED_KIND_LABELS: Readonly<Record<string, string>> = {
 	question: "Question",
 	host_approval: "Approval",
 	bot_question: "Question",
+	agent_question: "Question from agent",
 	bot_memory_proposal: "Memory",
 	doc_proposal: "Doc proposal",
 	bot_paused: "Paused",

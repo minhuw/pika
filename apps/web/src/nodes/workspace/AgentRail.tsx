@@ -1156,6 +1156,8 @@ export function AgentRail(props: AgentRailProps) {
 					onOpenDocument: props.onOpenAttentionDocument,
 					onOpenBot: props.onOpenAttentionBot,
 					onOpenConversation: props.onOpenAttentionConversation,
+					onOpenAgent: (nodeId: string, agentId: string) => props.onAgent(`${nodeId}\nagent:${agentId}`),
+					nodes: props.nodes,
 				})}
 			/>
 		),

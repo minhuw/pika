@@ -42,7 +42,7 @@ import {
 	sanitize,
 	type TerminalInfo,
 } from "../contract";
-import { agentInboxKey, cutOffByRestart, NODE_STATE_LABELS, nodeLinkState, shortAgo } from "./inbox";
+import { agentInboxKey, agentRawSection, cutOffByRestart, NODE_STATE_LABELS, nodeLinkState, shortAgo } from "./inbox";
 import { NodeStoragePanel } from "./NodeStoragePanel";
 import { StatusGlyph, WorkingRing } from "./status";
 
@@ -112,10 +112,10 @@ function isAgentActive(agent: AgentInfo): boolean {
 }
 
 function agentSortRank(agent: AgentInfo): number {
-	if (cutOffByRestart(agent)) return 0;
-	if (agent.runState === "waiting_approval" || agent.runState === "waiting_input") return 0;
-	if (agent.runState === "running" || agent.runState === "queued") return 1;
-	if (agent.runState === "interrupted") return 2;
+	const section = agentRawSection(agent);
+	if (section === "needs") return 0;
+	if (section === "working") return 1;
+	if (section === "failed") return 2;
 	if (agent.runState === "idle") return 3;
 	return 4;
 }
@@ -124,21 +124,14 @@ type AgentBadgeTone = "blue" | "yellow" | "red" | "neutral";
 
 /** Visible state word for an agent row. Idle agents get no pill: calm silence says it. */
 function agentStateLabel(agent: AgentInfo): { text: string; tone: AgentBadgeTone } | null {
-	switch (agent.runState) {
-		case "running":
-			return { text: "Running", tone: "blue" };
-		case "queued":
-			return { text: "Queued", tone: "blue" };
-		case "waiting_approval":
-		case "waiting_input":
-			return { text: "Needs you", tone: "yellow" };
-		case "interrupted":
-			return { text: "Interrupted", tone: "red" };
-		case "hibernated":
-			return { text: "Hibernated", tone: "neutral" };
-		default:
-			return null;
+	const section = agentRawSection(agent);
+	if (section === "needs") return { text: "Needs you", tone: "yellow" };
+	if (section === "working") {
+		return agent.runState === "queued" ? { text: "Queued", tone: "blue" } : { text: "Running", tone: "blue" };
 	}
+	if (section === "failed") return { text: "Interrupted", tone: "red" };
+	if (agent.runState === "hibernated") return { text: "Hibernated", tone: "neutral" };
+	return null;
 }
 
 export interface MachineCanvasProps {
@@ -267,7 +260,7 @@ export function MachineCanvas({
 
 	const activeAgentCount = useMemo(() => visibleAgents.filter(isAgentActive).length, [visibleAgents]);
 	const waitingAgentCount = useMemo(
-		() => visibleAgents.filter((a) => a.runState === "waiting_approval" || cutOffByRestart(a)).length,
+		() => visibleAgents.filter((a) => agentRawSection(a) === "needs").length,
 		[visibleAgents],
 	);
 	const filteredAgents = useMemo(
@@ -625,6 +618,7 @@ export function MachineCanvas({
 								{filteredAgents.map((agent) => {
 									const worker =
 										workerByAgentId.get(agent.agentId) ?? (agent.rootSessionId ? workerByAgentId.get(agent.rootSessionId) : undefined);
+									const section = agentRawSection(agent);
 									const badge = agentStateLabel(agent);
 									const running = isAgentActive(agent);
 									const key = agentInboxKey(nodeId, agent.agentId);
@@ -641,11 +635,11 @@ export function MachineCanvas({
 												className="flex min-w-0 flex-1 items-center gap-3 text-left focus-visible:underline"
 											>
 												<span className="inline-flex size-4 shrink-0 items-center justify-center">
-													{agent.runState === "running" || agent.runState === "queued" ? (
+													{section === "working" ? (
 														<WorkingRing size={14} />
-													) : agent.runState === "waiting_approval" || agent.runState === "waiting_input" ? (
+													) : section === "needs" ? (
 														<StatusGlyph mark="waiting" size={14} />
-													) : agent.runState === "interrupted" ? (
+													) : section === "failed" ? (
 														<StatusGlyph mark="error" size={14} />
 													) : (
 														<span className="size-[6px] rounded-full bg-subtle/50" aria-hidden="true" />

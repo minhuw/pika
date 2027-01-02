@@ -12,7 +12,7 @@ import {
 	type Question,
 	sanitize,
 } from "./contract";
-import { type AnswerToQuestion, useMessageDrafts } from "./message-drafts";
+import { type AnswerToQuestion, hasOwnTypedAnswerWords, useMessageDrafts } from "./message-drafts";
 
 const TERMINAL_ATTENTION_STATES: ReadonlySet<AttentionItemState> = new Set([
 	"completed",
@@ -32,6 +32,11 @@ export function isTerminalAttentionState(state: AttentionItemState | string): bo
 /** Whether an attention item currently waits for the owner ("Needs you"). */
 export function isOpenAttentionItem(item: Pick<AttentionItem, "state">): boolean {
 	return item.state === "open";
+}
+
+/** Whether a question item can still accept an answer from the owner (`open`, or `with_bot` for an `agent_question`). */
+export function isInteractiveQuestionState(item: { readonly kind: string; readonly state: string }): boolean {
+	return item.state === "open" || (item.kind === "agent_question" && item.state === "with_bot");
 }
 
 /** Deterministic longest-wait-first ordering: smallest `createdAt` first, tie-broken by `itemId`. */
@@ -255,8 +260,7 @@ const LOST_KINDS: ReadonlySet<string> = new Set(["bot_question", "agent_question
 const ATTENTION_DRAFT_SCOPE = "attention";
 
 function hasUnsentQuestionWords(answers: Readonly<Record<string, AnswerToQuestion>> | undefined): boolean {
-	if (!answers) return false;
-	return Object.values(answers).some((entry) => entry.otherText.trim().length > 0);
+	return hasOwnTypedAnswerWords(answers);
 }
 
 /** Normalized answer string sent for one question from a draft entry (trimmed, matching server comparison). */
@@ -653,6 +657,20 @@ export function useAttention({ api, client = null, enabled = true, botId, kind }
 		const offUpdated =
 			typeof client.onAttentionUpdated === "function"
 				? client.onAttentionUpdated((event: AttentionUpdated) => {
+						if (event.kind === "agent_question" || event.kind === "bot_question") {
+							if (event.state !== "open" && event.state !== "with_bot") {
+								checkedClosedDraftsRef.current.delete(event.itemId);
+								const existingDraft = draftsRef.current?.answers.read(ATTENTION_DRAFT_SCOPE, event.itemId);
+								if (
+									hasUnsentQuestionWords(existingDraft?.answers) &&
+									!resolvingOwnRef.current.has(event.itemId) &&
+									!resolvedHereRef.current.has(event.itemId)
+								) {
+									checkedClosedDraftsRef.current.add(event.itemId);
+									void adoptClosedDraftQuestion(event.itemId, generationRef.current);
+								}
+							}
+						}
 						observeSeq(event.attentionSeq);
 						retryInitial();
 					})
@@ -701,7 +719,11 @@ export function useAttention({ api, client = null, enabled = true, botId, kind }
 		const commitLost = (candidate: AttentionItem) => {
 			if (!mountedRef.current || gen !== generationRef.current) return;
 			if (resolvingOwnRef.current.has(itemId) || resolvedHereRef.current.has(itemId)) return;
-			if (!QUESTION_KINDS.has(candidate.kind) || isOpenAttentionItem(candidate) || !matchesFilter(candidate)) return;
+			if (isInteractiveQuestionState(candidate)) {
+				checkedClosedDraftsRef.current.delete(itemId);
+				return;
+			}
+			if (!QUESTION_KINDS.has(candidate.kind) || !matchesFilter(candidate)) return;
 			const currentDraft = draftsRef.current?.answers.read(ATTENTION_DRAFT_SCOPE, itemId);
 			if (!hasUnsentQuestionWords(currentDraft?.answers)) return;
 			if (draftMatchesRecordedAnswers(candidate, currentDraft?.answers)) {

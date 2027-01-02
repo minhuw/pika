@@ -278,6 +278,7 @@ export function usePaneAlerts(
 	working: number,
 	reads: AgentReads,
 	unread: ReadonlyMap<string, UnreadTurn>,
+	waitingCount?: number,
 ) {
 	const finished = useRef(new Map<string, string>());
 	const { bridge } = useDesktop();
@@ -347,8 +348,9 @@ export function usePaneAlerts(
 	}, [snapshot, bridge, reads, unread, close, closeSeen, show]);
 
 	useEffect(() => {
-		document.title = countedTitle(baseTitle.current, paneCounts(snapshot.nodes), working);
-	}, [snapshot, working]);
+		const waiting = waitingCount ?? paneCounts(snapshot.nodes).waiting;
+		document.title = countedTitle(baseTitle.current, { waiting }, working);
+	}, [snapshot, working, waitingCount]);
 
 	useEffect(() => {
 		const open = notifications.current;

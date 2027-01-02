@@ -24,8 +24,8 @@ import { isBotPaused, needKindLabel } from "./types";
 // What waits for the owner
 // ---------------------------------------------------------------------------
 
-/** Payload carried by `onResolveNeed`: `{ answers, from }` for `answer`, optional text otherwise. */
-export type NeedResolvePayload = string | { readonly answers: readonly string[]; readonly from: string };
+/** Payload carried by `onResolveNeed`: `{ answers?, from }` for question answer/dismiss, optional text otherwise. */
+export type NeedResolvePayload = string | { readonly answers?: readonly string[]; readonly from: string };
 
 export interface BotNeedItem {
 	itemId: string;

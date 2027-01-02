@@ -31,6 +31,7 @@ import {
 } from "../lib/relay";
 import { useAppliedTheme, useTheme } from "../lib/theme";
 import { AgentReadContext, useAgentReads } from "../nodes/agentReads";
+import { totalNeedsYouCount } from "../nodes/alerts";
 import { useAttentionAlerts, useBotAlerts } from "../nodes/bot-alerts";
 import { needYou } from "../nodes/chrome/ActivityRail";
 import { WorkspaceTopStrip } from "../nodes/chrome/Chrome";
@@ -62,7 +63,7 @@ import { EnsureWorkspaceRuntime, NodesClientFactory, useWorkspaceRuntime } from 
 import { railAgents, useInbox } from "../nodes/workspace/AgentRail";
 import { AgentStreamProvider } from "../nodes/workspace/AgentStreamContext";
 import { DEFAULT_COMPANION_WIDTH } from "../nodes/workspace/CompanionAgentPane";
-import { resolveTurnRunState } from "../nodes/workspace/cloudCollaboration";
+import { deriveAgentActor, resolveTurnRunState } from "../nodes/workspace/cloudCollaboration";
 import type { CollaborationPeer } from "../nodes/workspace/collaboration";
 import type { FloatingHighlightsTerminalItem } from "../nodes/workspace/FloatingHighlightsCard";
 import type { FileAgents, FileAgentTarget } from "../nodes/workspace/fileAgents";
@@ -630,6 +631,8 @@ function NodesWorkspaceContent({ routeView, documentsEnabled }: { routeView: Wor
 				: undefined
 		: undefined;
 	const inbox = useInbox(agents, selectedKey, hovering);
+	const unifiedAttentionCount = attentionCtrl.openItems.length;
+	const totalNeedsCount = totalNeedsYouCount(inbox.layout.needs.length, botsCtrl.totalBotNeeds, unifiedAttentionCount);
 
 	const rootKey = `${ready?.info.id}\n${place}`;
 	const rootPane = onScreenInfo ?? headerInfo;
@@ -695,7 +698,14 @@ function NodesWorkspaceContent({ routeView, documentsEnabled }: { routeView: Wor
 		if (!answersKept) return;
 		const listed = snapshot.nodes.filter((view) => view.link.kind === "ready" && view.agentsListed);
 		drafts?.answers.settle(
-			listed.flatMap((view) => view.agents ?? []),
+			listed.flatMap((view) =>
+				(view.agents ?? []).map((agent) => ({
+					nodeId: view.info.id,
+					agentId: agent.agentId,
+					pendingRequests: agent.pendingRequests,
+					botControlled: deriveAgentActor(agent).kind === "bot",
+				})),
+			),
 			(agentId, requestId) =>
 				listed.some((view) =>
 					view.agentThreads?.get(agentId)?.resolvedApprovals?.some((item) => item.requestId === requestId && item.phase === "in_flight"),
@@ -813,7 +823,7 @@ function NodesWorkspaceContent({ routeView, documentsEnabled }: { routeView: Wor
 	});
 	// The click on a notification can come while the settings of a Bot hold something unsaved.
 	const openAlert = useCallback((url: string) => askBeforeLeaving(() => navigate(url)), [navigate]);
-	usePaneAlerts(snapshot, openAlert, inbox.layout.working.length, reads.store, reads.unread);
+	usePaneAlerts(snapshot, openAlert, inbox.layout.working.length, reads.store, reads.unread, totalNeedsCount);
 	useBotAlerts(snapshot, client, openAlert);
 	useAttentionAlerts(attentionCtrl.openItems, openAlert);
 
@@ -1044,7 +1054,7 @@ function NodesWorkspaceContent({ routeView, documentsEnabled }: { routeView: Wor
 	});
 	const paletteItems = useMemo<CommandPaletteItem[]>(() => {
 		const items: CommandPaletteItem[] = [];
-		const needsCount = inbox.layout.needs.length + Math.max(botsCtrl.totalBotNeeds, attentionCtrl.openItems.length);
+		const needsCount = totalNeedsCount;
 		const newThreadNode =
 			ready && client?.capabilities(ready.info.id).has("agent")
 				? ready.info.id
@@ -1188,7 +1198,7 @@ function NodesWorkspaceContent({ routeView, documentsEnabled }: { routeView: Wor
 		relayOn,
 		shell,
 		snapshot.nodes,
-		attentionCtrl.openItems.length,
+		totalNeedsCount,
 	]);
 	const commandPalette = <CommandPalette open={commandPaletteOpen} onOpenChange={setCommandPaletteOpen} items={paletteItems} />;
 	const wantsDocuments = domain === "documents" && documentsEnabled && api !== undefined;
@@ -1293,8 +1303,7 @@ function NodesWorkspaceContent({ routeView, documentsEnabled }: { routeView: Wor
 
 	const agentsMap = useMemo(() => new Map((ready?.agents ?? []).map((item) => [item.agentId, item])), [ready?.agents]);
 
-	const unifiedAttentionCount = attentionCtrl.openItems.length;
-	const waitingAgents = inbox.layout.needs.length + Math.max(botsCtrl.totalBotNeeds, unifiedAttentionCount);
+	const waitingAgents = totalNeedsCount;
 	const failedAgents = inbox.layout.failed.length;
 	const column = useSidebarColumn(
 		[waitingAgents > 0 && needYou(waitingAgents), failedAgents > 0 && `${failedAgents} failed`].filter(Boolean).join(", "),
