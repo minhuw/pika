@@ -1,8 +1,8 @@
 import { ChevronDown } from "lucide-react";
-import { type KeyboardEvent, useRef, useState } from "react";
+import { useRef, useState } from "react";
 import { uiIcon } from "../../components/icons";
 import { KeycapGroup } from "../../components/Keycap";
-import { Button, cn, Pressable } from "../../components/ui";
+import { Button, cn, RadioGroup, RadioGroupItem } from "../../components/ui";
 import { Popover, PopoverContent } from "../../components/ui/popover";
 import type { AgentThinkingLevel } from "../contract";
 import { withAlpha } from "../../lib/color";
@@ -144,7 +144,7 @@ export function ThinkingEffortPicker({
 	const [uncontrolledOpen, setUncontrolledOpen] = useState(false);
 	const [hoveredLevel, setHoveredLevel] = useState<AgentThinkingLevel | null>(null);
 	const triggerRef = useRef<HTMLButtonElement>(null);
-	const optionRefs = useRef<(HTMLButtonElement | null)[]>([]);
+	const optionRefs = useRef<(HTMLElement | null)[]>([]);
 
 	if (reasoningSupported === false) {
 		if (hideWhenUnsupported) {
@@ -211,24 +211,6 @@ export function ThinkingEffortPicker({
 		optionRefs.current[clamped]?.focus();
 	};
 
-	const handleGroupKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
-		const focusedIdx = optionRefs.current.findIndex((el) => el === document.activeElement);
-		const baseIdx = focusedIdx >= 0 ? focusedIdx : previewIndex;
-		if (event.key === "ArrowRight" || event.key === "ArrowUp") {
-			event.preventDefault();
-			focusStep(baseIdx + 1);
-		} else if (event.key === "ArrowLeft" || event.key === "ArrowDown") {
-			event.preventDefault();
-			focusStep(baseIdx - 1);
-		} else if (event.key === "Home") {
-			event.preventDefault();
-			focusStep(0);
-		} else if (event.key === "End") {
-			event.preventDefault();
-			focusStep(options.length - 1);
-		}
-	};
-
 	const scaleTag = previewOption.level === "off" ? "OFF" : previewOption.level === "max" ? "MAX" : `${previewIndex}/${maxStep}`;
 
 	return (
@@ -273,8 +255,9 @@ export function ThinkingEffortPicker({
 					<KeycapGroup keys={["cmd", "shift", "E"]} size="xs" title="Cycle thinking effort" />
 				</div>
 
-				<div
-					role="radiogroup"
+				<RadioGroup
+					value={previewOption.level}
+					onValueChange={(next) => setHoveredLevel(next as AgentThinkingLevel)}
 					aria-label="Thinking effort"
 					onMouseLeave={() => setHoveredLevel(null)}
 					onBlur={(event) => {
@@ -282,7 +265,32 @@ export function ThinkingEffortPicker({
 							setHoveredLevel(null);
 						}
 					}}
-					onKeyDown={handleGroupKeyDown}
+					onKeyDownCapture={(event) => {
+						if (event.key.startsWith("Arrow")) {
+							event.preventBaseUIHandler();
+						}
+					}}
+					onKeyDown={(event) => {
+						const focusedIdx = optionRefs.current.findIndex((el) => el === document.activeElement);
+						const baseIdx = focusedIdx >= 0 ? focusedIdx : previewIndex;
+						if (event.key === "ArrowRight" || event.key === "ArrowUp") {
+							event.preventDefault();
+							event.preventBaseUIHandler();
+							focusStep(baseIdx + 1);
+						} else if (event.key === "ArrowLeft" || event.key === "ArrowDown") {
+							event.preventDefault();
+							event.preventBaseUIHandler();
+							focusStep(baseIdx - 1);
+						} else if (event.key === "Home") {
+							event.preventDefault();
+							event.preventBaseUIHandler();
+							focusStep(0);
+						} else if (event.key === "End") {
+							event.preventDefault();
+							event.preventBaseUIHandler();
+							focusStep(options.length - 1);
+						}
+					}}
 					style={{ gridTemplateColumns: `repeat(${options.length}, minmax(0, 1fr))` }}
 					className="grid gap-1 rounded-sm border border-line bg-soft p-1"
 				>
@@ -295,14 +303,27 @@ export function ThinkingEffortPicker({
 						const offActive = option.level === "off" && previewIndex === 0;
 
 						return (
-							<Pressable
+							<RadioGroupItem
+								bare
 								key={option.level}
 								ref={(el) => {
 									optionRefs.current[idx] = el;
 								}}
-								role="radio"
-								aria-checked={isSelected}
+								value={option.level}
 								onClick={() => commit(option.level)}
+								onKeyDown={(event) => {
+									if (event.key === "Enter" || event.key === " ") {
+										event.preventDefault();
+										event.preventBaseUIHandler();
+										commit(option.level);
+									}
+								}}
+								onKeyUp={(event) => {
+									if (event.key === " ") {
+										event.preventDefault();
+										event.preventBaseUIHandler();
+									}
+								}}
 								onMouseEnter={() => setHoveredLevel(option.level)}
 								onFocus={() => setHoveredLevel(option.level)}
 								data-thinking-option={option.level}
@@ -351,10 +372,10 @@ export function ThinkingEffortPicker({
 									{option.shortLabel}
 								</span>
 								{option.shortLabel !== option.label && <span className="sr-only">{option.label}</span>}
-							</Pressable>
+							</RadioGroupItem>
 						);
 					})}
-				</div>
+				</RadioGroup>
 
 				<div className="mt-2 flex items-center justify-between gap-2 px-0.5" data-thinking-readout="">
 					<div className="flex min-w-0 items-baseline gap-1.5">

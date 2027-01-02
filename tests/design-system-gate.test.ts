@@ -378,8 +378,95 @@ interface AstAuditResult {
 	toastMountsOutsideUi: string[];
 	toastMountsInUi: string[];
 	rawSelectOutsideUi: string[];
+	handRolledSelectionRoles: string[];
 	backtickCopy: string[];
 	bypassCounts: Record<BypassCategory, number>;
+}
+
+const SELECTION_ROLES = new Set(["radio", "checkbox", "radiogroup"]);
+const SELECTION_ROLE_FILES = new Set(["components/ui/radio-group.tsx", "components/ui/checkbox.tsx"]);
+
+/**
+ * Resolves the finite set of string role literals an expression can yield (ignoring `undefined`, `null`, and
+ * `false`). Returns `null` if any branch is dynamic (for example `role={role}` from a variable or call).
+ */
+function resolveStaticRoleValues(expr: ts.Expression): string[] | null {
+	if (ts.isStringLiteral(expr) || ts.isNoSubstitutionTemplateLiteral(expr)) return [expr.text];
+	if (
+		expr.kind === ts.SyntaxKind.UndefinedKeyword ||
+		expr.kind === ts.SyntaxKind.NullKeyword ||
+		expr.kind === ts.SyntaxKind.FalseKeyword ||
+		(ts.isIdentifier(expr) && expr.text === "undefined")
+	) {
+		return [];
+	}
+	if (
+		ts.isParenthesizedExpression(expr) ||
+		ts.isAsExpression(expr) ||
+		ts.isSatisfiesExpression(expr) ||
+		ts.isNonNullExpression(expr) ||
+		ts.isTypeAssertionExpression(expr)
+	) {
+		return resolveStaticRoleValues(expr.expression);
+	}
+	if (ts.isConditionalExpression(expr)) {
+		const whenTrue = resolveStaticRoleValues(expr.whenTrue);
+		const whenFalse = resolveStaticRoleValues(expr.whenFalse);
+		return whenTrue && whenFalse ? [...whenTrue, ...whenFalse] : null;
+	}
+	if (ts.isBinaryExpression(expr)) {
+		const op = expr.operatorToken.kind;
+		if (op === ts.SyntaxKind.AmpersandAmpersandToken) return resolveStaticRoleValues(expr.right);
+		if (op === ts.SyntaxKind.BarBarToken || op === ts.SyntaxKind.QuestionQuestionToken) {
+			const left = resolveStaticRoleValues(expr.left);
+			const right = resolveStaticRoleValues(expr.right);
+			return left && right ? [...left, ...right] : null;
+		}
+	}
+	if (ts.isElementAccessExpression(expr)) {
+		let target: ts.Expression = expr.expression;
+		while (ts.isParenthesizedExpression(target)) target = target.expression;
+		if (ts.isObjectLiteralExpression(target)) {
+			const collected: string[] = [];
+			for (const prop of target.properties) {
+				if (!ts.isPropertyAssignment(prop)) return null;
+				const vals = resolveStaticRoleValues(prop.initializer);
+				if (!vals) return null;
+				collected.push(...vals);
+			}
+			return collected;
+		}
+		if (ts.isArrayLiteralExpression(target)) {
+			const collected: string[] = [];
+			for (const el of target.elements) {
+				if (ts.isSpreadElement(el)) return null;
+				const vals = resolveStaticRoleValues(el);
+				if (!vals) return null;
+				collected.push(...vals);
+			}
+			return collected;
+		}
+	}
+	return null;
+}
+
+/** Collects string literals nested anywhere inside an expression so forbidden selection roles are still flagged inside dynamic expressions. */
+function collectEmbeddedRoleLiterals(expr: ts.Expression): string[] {
+	const found: string[] = [];
+	function walk(node: ts.Node) {
+		if (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)) {
+			if (SELECTION_ROLES.has(node.text)) found.push(node.text);
+			return;
+		}
+		if (ts.isConditionalExpression(node)) {
+			walk(node.whenTrue);
+			walk(node.whenFalse);
+			return;
+		}
+		ts.forEachChild(node, walk);
+	}
+	walk(expr);
+	return found;
 }
 
 function auditTsxSource(file: string, source: string): AstAuditResult {
@@ -388,6 +475,7 @@ function auditTsxSource(file: string, source: string): AstAuditResult {
 		toastMountsOutsideUi: [],
 		toastMountsInUi: [],
 		rawSelectOutsideUi: [],
+		handRolledSelectionRoles: [],
 		backtickCopy: [],
 		bypassCounts: {
 			rawButton: 0,
@@ -402,6 +490,7 @@ function auditTsxSource(file: string, source: string): AstAuditResult {
 	};
 	const sf = ts.createSourceFile(file, source, ts.ScriptTarget.Latest, true, file.endsWith(".tsx") ? ts.ScriptKind.TSX : ts.ScriptKind.TS);
 	const inUi = file.startsWith("components/ui/");
+	const inSelectionPrimitive = SELECTION_ROLE_FILES.has(file);
 	const isDocOrDev = file.startsWith("docs/") || file.startsWith("dev/") || file.startsWith("documents/dev/");
 	const lineOf = (node: ts.Node) => sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1;
 
@@ -434,6 +523,34 @@ function auditTsxSource(file: string, source: string): AstAuditResult {
 				else if (tag === "button") result.bypassCounts.rawButton += 1;
 				else if (tag === "input") result.bypassCounts.rawInput += 1;
 				else if (tag === "textarea") result.bypassCounts.rawTextarea += 1;
+			}
+		}
+
+		// Refuse hand-written radio/checkbox/radiogroup roles outside radio-group.tsx and checkbox.tsx, and
+		// refuse dynamic `role={...}` outside components/ui/ unless it resolves only to string literals of other
+		// roles. JSX spreads (`{...props}`) are not seen by this pass.
+		if (!inSelectionPrimitive && ts.isJsxAttribute(node) && node.name.getText(sf) === "role" && node.initializer) {
+			if (ts.isStringLiteral(node.initializer)) {
+				if (SELECTION_ROLES.has(node.initializer.text)) {
+					result.handRolledSelectionRoles.push(`${file}:${lineOf(node)}: role=${JSON.stringify(node.initializer.text)}`);
+				}
+			} else if (ts.isJsxExpression(node.initializer) && node.initializer.expression) {
+				const staticValues = resolveStaticRoleValues(node.initializer.expression);
+				if (staticValues === null) {
+					if (!inUi) {
+						result.handRolledSelectionRoles.push(`${file}:${lineOf(node)}: dynamic role={${node.initializer.expression.getText(sf)}}`);
+					} else {
+						for (const roleVal of collectEmbeddedRoleLiterals(node.initializer.expression)) {
+							result.handRolledSelectionRoles.push(`${file}:${lineOf(node)}: role=${JSON.stringify(roleVal)}`);
+						}
+					}
+				} else {
+					for (const roleVal of staticValues) {
+						if (SELECTION_ROLES.has(roleVal)) {
+							result.handRolledSelectionRoles.push(`${file}:${lineOf(node)}: role=${JSON.stringify(roleVal)}`);
+						}
+					}
+				}
 			}
 		}
 
@@ -480,6 +597,7 @@ function auditWebAppAst(): AstAuditResult {
 			toastMountsOutsideUi: [],
 			toastMountsInUi: [],
 			rawSelectOutsideUi: [],
+			handRolledSelectionRoles: [],
 			backtickCopy: [],
 			bypassCounts: {
 				rawButton: 0,
@@ -499,6 +617,7 @@ function auditWebAppAst(): AstAuditResult {
 			merged.toastMountsOutsideUi.push(...part.toastMountsOutsideUi);
 			merged.toastMountsInUi.push(...part.toastMountsInUi);
 			merged.rawSelectOutsideUi.push(...part.rawSelectOutsideUi);
+			merged.handRolledSelectionRoles.push(...part.handRolledSelectionRoles);
 			merged.backtickCopy.push(...part.backtickCopy);
 			for (const key of Object.keys(merged.bypassCounts) as BypassCategory[]) {
 				merged.bypassCounts[key] += part.bypassCounts[key];
@@ -701,6 +820,14 @@ ${violations.join("\n")}`,
 		);
 	});
 
+	it("forbids hand-rolled radio, checkbox, and radiogroup roles outside radio-group.tsx and checkbox.tsx", () => {
+		const { handRolledSelectionRoles } = auditWebAppAst();
+		expect(
+			handRolledSelectionRoles,
+			`Use components/ui/radio-group.tsx or components/ui/checkbox.tsx instead of hand-written radio/checkbox/radiogroup roles:\n${handRolledSelectionRoles.join("\n")}`,
+		).toEqual([]);
+	});
+
 	it("forbids literal Markdown backtick identifiers in user-facing UI copy outside docs/ and dev/", () => {
 		const { backtickCopy } = auditWebAppAst();
 		expect(
@@ -772,6 +899,12 @@ ${violations.join("\n")}`,
 				'      <div role="switch" />',
 				'      <span role="button" />',
 				'      <div role="tooltip" />',
+				'      <div role="radiogroup" />',
+				'      <span role={x ? "radio" : "checkbox"} />',
+				'      <span role={kind === "radio" ? "menuitemradio" : "menuitemcheckbox"} />',
+				'      <span role={isErr ? "alert" : undefined} />',
+				"      <span role={roleVar} />",
+				'      <span role={cond ? roleVar : "status"} />',
 				"      <p>Stored in `config.json`</p>",
 				"      <select><option>a</option></select>",
 				'      <button type="button">{tmpl}{key}{fence}{String(sel)}</button>',
@@ -785,6 +918,22 @@ ${violations.join("\n")}`,
 		expect(bad.baseUiImportsOutsideUi).toHaveLength(1);
 		expect(bad.toastMountsOutsideUi).toHaveLength(1);
 		expect(bad.rawSelectOutsideUi).toHaveLength(1);
+		expect(bad.handRolledSelectionRoles).toEqual([
+			'pages/Sample.tsx:14: role="radiogroup"',
+			'pages/Sample.tsx:15: role="radio"',
+			'pages/Sample.tsx:15: role="checkbox"',
+			"pages/Sample.tsx:18: dynamic role={roleVar}",
+			'pages/Sample.tsx:19: dynamic role={cond ? roleVar : "status"}',
+		]);
+		expect(
+			auditTsxSource("components/ui/option-row.tsx", 'export const x = <div role={a ? "radio" : "checkbox"} />;').handRolledSelectionRoles,
+		).toHaveLength(2);
+		expect(auditTsxSource("components/ui/custom.tsx", "export const x = <div role={roleVar} />;").handRolledSelectionRoles).toEqual([]);
+		expect(
+			auditTsxSource("components/ui/radio-group.tsx", 'export const x = <div role="radiogroup"><span role="radio" /></div>;')
+				.handRolledSelectionRoles,
+		).toEqual([]);
+		expect(auditTsxSource("components/ui/checkbox.tsx", 'export const x = <span role="checkbox" />;').handRolledSelectionRoles).toEqual([]);
 		expect(bad.backtickCopy).toHaveLength(2);
 		expect(bad.bypassCounts).toEqual({
 			rawButton: 1,
