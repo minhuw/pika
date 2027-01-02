@@ -8115,6 +8115,15 @@ fn bad_tool_args(msg: impl Into<String>) -> CloudDoRpcError {
     CloudDoRpcError::new(400, "bad_request").with_message(msg.into())
 }
 
+fn bot_err_to_rpc(err: crate::bots::BotError) -> CloudDoRpcError {
+    CloudDoRpcError {
+        status: err.status,
+        code: err.code.to_owned(),
+        message: err.message,
+        details: err.details.map(Box::new),
+    }
+}
+
 fn arg_str<'a>(args: &'a Value, keys: &[&str]) -> Option<&'a str> {
     keys.iter()
         .find_map(|k| args.get(*k).and_then(Value::as_str))
@@ -8319,6 +8328,7 @@ pub fn do_cloud_conv_tool<M: Meta>(
     const KNOWN_TOOLS: &[&str] = &[
         "room_read", "room_post", "relay_room", "relay_list", "relay_status", "relay_send",
         "recall_search", "recall_read", "recall_herder", "memory_forget", "bot_ask",
+        "bot_item",
     ];
     if !KNOWN_TOOLS.contains(&tool) {
         return CloudDoRpcResult::err(
@@ -8867,12 +8877,16 @@ pub fn do_cloud_conv_tool<M: Meta>(
             }
         }
         "bot_ask" => crate::bots::ask_owner(meta, ws_transport, clock, &conv, &req.task_id, args)
-            .map_err(|err| CloudDoRpcError {
-                status: err.status,
-                code: err.code.to_owned(),
-                message: err.message,
-                details: err.details.map(Box::new),
-            }),
+            .map_err(bot_err_to_rpc),
+        "bot_item" => crate::bots::run_bot_item_tool(
+            meta,
+            ws_transport,
+            clock,
+            &conv,
+            &req.task_id,
+            args,
+        )
+        .map_err(bot_err_to_rpc),
         _ => Err(CloudDoRpcError::new(400, "bad_request").with_message("unknown tool")),
     };
     match result {

@@ -2528,6 +2528,7 @@ export function createBotAskTool(host: CloudToolHost): ToolRegistration<any, any
 						additionalProperties: false,
 					},
 				},
+				item: { type: "integer", description: "Number of the item it is about" },
 			},
 			required: ["questions"],
 			additionalProperties: false,
@@ -2558,7 +2559,11 @@ export function createBotAskTool(host: CloudToolHost): ToolRegistration<any, any
 					options,
 				};
 			});
-			const normalizedArgs: Record<string, unknown> = { questions };
+			const item = typeof args.item === "number" && Number.isSafeInteger(args.item) ? args.item : undefined;
+			const normalizedArgs: Record<string, unknown> = {
+				questions,
+				...(item !== undefined ? { item } : {}),
+			};
 			const firstQuestion = questions[0]?.question.trim() ?? "";
 			const botGate = await resolveBotToolPolicy({
 				host,
@@ -2573,6 +2578,83 @@ export function createBotAskTool(host: CloudToolHost): ToolRegistration<any, any
 			if (botGate.kind === "park") return botGate.value;
 			if (botGate.kind === "return") return botGate.value;
 			const res = await callCloudConvTool({ host, tool: "bot_ask", args: normalizedArgs, api, context });
+			if (res.kind === "park") return res.value;
+			if (res.kind === "return") return res.value;
+			return { output: [{ type: "text", text: res.text }] };
+		},
+	});
+}
+
+export function createBotItemTool(host: CloudToolHost): ToolRegistration<any, any, any> {
+	return defineTool({
+		name: "bot_item",
+		description:
+			"This Bot's lasting list of work, shared by all its conversations. List the open items before you start work that may already be on it; create one only for work that outlives this turn.",
+		parameters: {
+			type: "object",
+			properties: {
+				action: { type: "string", enum: ["list", "get", "create", "update"] },
+				id: { type: "integer", description: "Item number, for get and update" },
+				title: { type: "string" },
+				body: { type: "string" },
+				status: { type: "string", enum: ["planned", "in_progress", "waiting", "done", "cancelled"] },
+				note: {
+					type: "string",
+					description: "What you did, what it waits for, or the outcome. Required for waiting, done and cancelled",
+				},
+				links: {
+					type: "array",
+					items: { type: "string" },
+					description: "agent:<nodeId>/<agentId>, doc:cloud:<id> or https URL",
+				},
+			},
+			required: ["action"],
+			additionalProperties: false,
+		},
+		replay: "safe",
+		executionMode: "sequential",
+		outputLimits: { maxBytes: MAX_TOOL_OUTPUT_BYTES, retain: "head" },
+		async execute(args: JsonObject, api, context) {
+			const ownerKind = host.getOwnerKind?.() ?? "human";
+			if (ownerKind === "human") {
+				return {
+					isError: true,
+					output: [{ type: "text", text: 'policy_denied: "bot_item" is only available in Bot conversations.' }],
+				};
+			}
+			const action = typeof args.action === "string" ? args.action.trim() : "";
+			const normalizedArgs: Record<string, unknown> = { action };
+			if (typeof args.id === "number" && Number.isSafeInteger(args.id)) normalizedArgs.id = args.id;
+			for (const key of ["title", "body", "status", "note"] as const) {
+				const value = args[key];
+				if (typeof value === "string") normalizedArgs[key] = sanitizeWellFormed(value);
+			}
+			if (Array.isArray(args.links)) {
+				normalizedArgs.links = args.links
+					.filter((link): link is string => typeof link === "string")
+					.map((link) => sanitizeWellFormed(link));
+			}
+			const targetSummary =
+				action === "create"
+					? `Create work item: ${String(normalizedArgs.title ?? "").slice(0, 80)}`
+					: action === "update"
+						? `Update work item ${String(normalizedArgs.id ?? "")}`
+						: action === "get"
+							? `Read work item ${String(normalizedArgs.id ?? "")}`
+							: "List work items";
+			const botGate = await resolveBotToolPolicy({
+				host,
+				toolName: "bot_item",
+				replaySafety: "safe",
+				normalizedArgs,
+				frozenPolicyTarget: { toolName: "bot_item" },
+				targetSummary,
+				api,
+				context,
+			});
+			if (botGate.kind === "park") return botGate.value;
+			if (botGate.kind === "return") return botGate.value;
+			const res = await callCloudConvTool({ host, tool: "bot_item", args: normalizedArgs, api, context });
 			if (res.kind === "park") return res.value;
 			if (res.kind === "return") return res.value;
 			return { output: [{ type: "text", text: res.text }] };
@@ -2765,7 +2847,7 @@ export function createBotProposeMemoryTool(host: CloudToolHost): ToolRegistratio
  * Builds the Pika Cloud Conversation Pi Durable extension:
  * - Static `pika_cloud` system prompt section + fixed pinned `language` section (preserving prompt prefix caches!)
  * - `GenerationTask.beforeRequest` hook enforcing the `4 MiB` active context byte ceiling before EVERY LLM request
- * - Strictly gated tools (`memory_read`, `memory_save`, `mcp__magpie_web_search__web_search`, `cloud_mcp_list_tools`, `cloud_mcp_call`, `bot_ask`, `bot_propose_memory`, document & cloud agent tools)
+ * - Strictly gated tools (`memory_read`, `memory_save`, `mcp__magpie_web_search__web_search`, `cloud_mcp_list_tools`, `cloud_mcp_call`, `bot_ask`, `bot_item`, `bot_propose_memory`, document & cloud agent tools)
  */
 export function createPikaCloudExtension(host: CloudAgentToolHost): Extension {
 	return defineExtension({
@@ -2777,6 +2859,7 @@ export function createPikaCloudExtension(host: CloudAgentToolHost): Extension {
 			createRemoteMcpListToolsTool(host),
 			createRemoteMcpTool(host),
 			createBotAskTool(host),
+			createBotItemTool(host),
 			createBotProposeMemoryTool(host),
 			createRoomReadTool(host),
 			createRoomPostTool(host),

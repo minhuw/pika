@@ -2,7 +2,9 @@
 
 use std::collections::BTreeSet;
 
-use pika_core::catalog::{self, AttentionItemRow, CloudConversationRow};
+use pika_core::catalog::{
+    self, AttentionItemRow, CloudConversationRow, CloudTrustClass,
+};
 use pika_core::traits::{Clock, Meta};
 use pika_core::util::sha256_hex;
 use serde_json::{Value, json};
@@ -113,8 +115,18 @@ fn parse_questions(args: &Value) -> Result<Vec<Value>, BotError> {
     Ok(questions)
 }
 
+fn parse_item(args: &Value) -> Result<Option<i64>, BotError> {
+    match args.get("item") {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => match value.as_i64() {
+            Some(no) if no >= 1 => Ok(Some(no)),
+            _ => Err(bad_request("item must be a positive integer")),
+        },
+    }
+}
+
 /// Creates (or returns) the `bot_question` row of one task and closes the older open question of
-/// this chat as `cancelled` with resolution `replaced`.
+/// this chat (or of the named item, in any chat) as `cancelled` with resolution `replaced`.
 pub fn ask_owner<M: Meta>(
     meta: &M,
     ws_transport: &dyn WsTransport,
@@ -140,6 +152,14 @@ pub fn ask_owner<M: Meta>(
         return Err(BotError::new(400, "missing_task_id"));
     }
     let questions = parse_questions(args)?;
+    let item = parse_item(args)?;
+    if item.is_some() && conv.trust_class != CloudTrustClass::OwnerTrusted {
+        return Err(BotError::with_msg(
+            403,
+            "policy_denied",
+            "an item may be named only in a trusted chat",
+        ));
+    }
     let item_id = format!(
         "ask_{}",
         sha256_hex(format!("{}\n{}", conv.id, task_id).as_bytes())
@@ -149,19 +169,39 @@ pub fn ask_owner<M: Meta>(
         .and_then(Value::as_str)
         .unwrap_or("");
     let title: String = first_question.chars().take(MAX_TITLE_CHARS).collect();
-    let metadata_json = json!({ "questions": questions }).to_string();
+    let metadata_json = match item {
+        Some(no) => json!({ "questions": questions, "itemNo": no }).to_string(),
+        None => json!({ "questions": questions }).to_string(),
+    };
     let now_ms = clock.now_ms();
 
+    type AskOutcome = Result<(AttentionItemRow, Vec<AttentionItemRow>, bool), BotError>;
     let outcome = meta
-        .tx(|tx| -> anyhow::Result<(AttentionItemRow, Vec<AttentionItemRow>, bool)> {
+        .tx(|tx| -> anyhow::Result<AskOutcome> {
             if let Some(existing) = catalog::get_attention_item(tx, &item_id)? {
-                return Ok((existing, Vec::new(), true));
+                return Ok(Ok((existing, Vec::new(), true)));
+            }
+            if let Some(no) = item {
+                let Some(item_row) = catalog::get_bot_item(tx, bot_id, no)? else {
+                    return Ok(Err(BotError::new(404, "item_not_found")));
+                };
+                if catalog::is_closed_bot_item_status(&item_row.status) {
+                    return Ok(Err(BotError::new(409, "item_closed")));
+                }
             }
             let mut closed = Vec::new();
             for older in catalog::list_open_bot_questions(tx, bot_id)? {
-                if older.item_id == item_id
-                    || older.conv_id.as_deref() != Some(conv.id.as_str())
-                {
+                if older.item_id == item_id {
+                    continue;
+                }
+                let matches = match item {
+                    Some(no) => catalog::item_no_of(&older) == Some(no),
+                    None => {
+                        older.conv_id.as_deref() == Some(conv.id.as_str())
+                            && catalog::item_no_of(&older).is_none()
+                    }
+                };
+                if !matches {
                     continue;
                 }
                 match catalog::resolve_local_attention_item_tx(
@@ -203,10 +243,10 @@ pub fn ask_owner<M: Meta>(
                 attention_seq: 0,
             };
             let inserted = catalog::upsert_attention_item_monotone_tx(tx, &row)?.item;
-            Ok((inserted, closed, false))
+            Ok(Ok((inserted, closed, false)))
         })
         .map_err(BotError::internal)?;
-    let (item, closed, replayed) = outcome;
+    let (item, closed, replayed) = outcome?;
     if !replayed {
         for old in &closed {
             broadcast_attention_item(ws_transport, old);

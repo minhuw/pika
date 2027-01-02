@@ -43,7 +43,7 @@ pub use bot_items::{
     MAX_OPEN_BOT_ITEMS, bot_item_latest_note, bot_item_links, bot_item_no_setting_key,
     bot_item_notes, count_closed_bot_items, create_bot_item_tx, delete_bot_item_tx, get_bot_item,
     is_closed_bot_item_status, is_valid_bot_item_link, is_valid_bot_item_status,
-    list_closed_bot_items, list_open_bot_items, update_bot_item_tx,
+    list_closed_bot_items, list_open_bot_items, questions_of_bot_item, update_bot_item_tx,
 };
 pub use bots::{
     AGENT_RESULT_WINDOW_MS, AgentWakeGroup, ATTENTION_CLOSED_MAX_ROWS, ATTENTION_CLOSED_PRUNE_BATCH_LIMIT, ATTENTION_CLOSED_RETENTION_MS,
@@ -79,7 +79,7 @@ pub use bots::{
     get_cloud_agent_turn_binding, get_cloud_agent_turn_binding_by_admission,
     get_cloud_agent_turn_binding_by_node_and_admission, get_latest_cloud_agent_turn_binding,
     get_pending_cloud_agent_turn_binding, get_relay_cloud_delivery, get_revoked_node_token,
-    list_open_bot_questions,
+    item_no_of, list_open_bot_questions,
     get_wait, grant_bot_project, has_active_or_waking_waits_for_conv, ingest_cloud_agent_event_tx,
     insert_bot, insert_bot_automation, insert_bot_webhook, insert_bot_webhook_outbox_idempotent,
     insert_owner_answer_wake_tx,

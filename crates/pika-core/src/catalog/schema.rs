@@ -85,8 +85,8 @@ pub const SETTING_MIGRATION_CLOUD_CONV_CONTINUED_FROM: &str =
 
 /// Revision of the Bot tool list; a rise bumps `config_revision` of existing direct Bot chats once.
 pub const SETTING_BOT_TOOLS_REV: &str = "bot_tools_rev";
-/// Current Bot tool revision (`1` adds `bot_ask`).
-pub const BOT_TOOLS_REV: u64 = 1;
+/// Current Bot tool revision (`1` adds `bot_ask`, `2` adds `bot_item`).
+pub const BOT_TOOLS_REV: u64 = 2;
 
 /// Index and trigger of `streams.seal_due_ms`, the time from which maintenance seals the tail of a
 /// stream; `NULL` means at once. A build that does not know the column leaves it as it is when it

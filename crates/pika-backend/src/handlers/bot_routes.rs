@@ -440,7 +440,7 @@ where
             };
             Some(resp_bot(
                 200,
-                delete_bot_item(env.meta, env.ws_transport, &id, item_no),
+                delete_bot_item(env.meta, env.clock, env.ws_transport, &id, item_no),
             ))
         }
         _ => Some(HttpResponse::err(404, "not_found").with_no_store()),

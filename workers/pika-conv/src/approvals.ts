@@ -74,6 +74,7 @@ const SAFE_REPLAY_TOOLS = new Set([
 	"cloud_mcp_list_tools",
 	"node_list",
 	"bot_ask",
+	"bot_item",
 	"bot_propose_memory",
 	"wait_create",
 	"wait_cancel",

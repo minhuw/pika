@@ -1080,6 +1080,9 @@ const questionSchema = s.obj({
 });
 export type Question = Infer<typeof questionSchema>;
 export const isQuestion = s.guard(questionSchema);
+const questionItemSchema = s.obj({ no: int(1), title: s.opt(str(1 * KiB)) });
+export type QuestionItem = Infer<typeof questionItemSchema>;
+export const isQuestionItem = s.guard(questionItemSchema);
 
 const botNeedMetadataSchema = makeSchema<Record<string, unknown>>(v => {
 	if (!isRecord(v)) return false;
@@ -1185,11 +1188,12 @@ export const attentionItemSchema = s.obj({
 	answers: s.opt(s.arr(str(32 * KiB), 8)),
 	answeredFrom: s.opt(label(64)),
 	delivery: s.opt(questionDeliverySchema),
+	item: s.opt(questionItemSchema),
 });
 export type AttentionItem = Infer<typeof attentionItemSchema>;
 export const isAttentionItem = s.guard(attentionItemSchema);
 /** The question fields of an `AttentionItemView` for a `bot_question`. */
-export type QuestionView = Pick<AttentionItem, "questions" | "answers" | "answeredFrom" | "delivery">;
+export type QuestionView = Pick<AttentionItem, "questions" | "answers" | "answeredFrom" | "delivery" | "item">;
 
 export const attentionClosedEntrySchema = s.obj({
 	itemId: label(256),

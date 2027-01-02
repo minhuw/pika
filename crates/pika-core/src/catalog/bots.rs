@@ -3570,6 +3570,16 @@ pub fn open_or_coalesce_incident_attention_tx(
     })
 }
 
+/// The `itemNo` of a question row that names an item, from its `metadata_json`.
+pub fn item_no_of(row: &AttentionItemRow) -> Option<i64> {
+    let metadata = row.metadata_json.as_deref()?;
+    let value = serde_json::from_str::<serde_json::Value>(metadata).ok()?;
+    value
+        .get("itemNo")
+        .and_then(serde_json::Value::as_i64)
+        .filter(|no| *no >= 1)
+}
+
 /// The open `bot_question` rows of a Bot, newest first.
 pub fn list_open_bot_questions(r: &dyn MetaRead, bot_id: &str) -> Result<Vec<AttentionItemRow>> {
     r.query_map(

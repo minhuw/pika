@@ -110,7 +110,11 @@ pub fn answer_message(row: &AttentionItemRow) -> String {
         let quoted = serde_json::Value::String(question.question.clone()).to_string();
         pairs.push(format!("Answer to {quoted}:\n{answer}"));
     }
-    pairs.join("\n\n")
+    let text = pairs.join("\n\n");
+    match item_no_of(row) {
+        Some(no) => format!("Item {no}.\n\n{text}"),
+        None => text,
+    }
 }
 
 /// Validates and trims an `answer` request: one non-empty text for each question, `answers` as
@@ -170,6 +174,21 @@ pub struct QuestionView {
     pub answered_from: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delivery: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub item: Option<QuestionItemView>,
+}
+
+/// The item number a question row names, from its `metadata.itemNo`.
+pub fn item_no_of(row: &AttentionItemRow) -> Option<i64> {
+    catalog::item_no_of(row)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QuestionItemView {
+    pub no: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
 }
 
 pub fn delivery_of_wake_status(status: &str) -> &'static str {
@@ -209,6 +228,13 @@ pub fn fill_question(
     }
     if from_metadata {
         view.metadata = None;
+    }
+    if let Some(no) = item_no_of(row) {
+        let title = match row.bot_id.as_deref() {
+            Some(bot_id) => catalog::get_bot_item(r, bot_id, no)?.map(|item| item.title),
+            None => None,
+        };
+        view.question.item = Some(QuestionItemView { no, title });
     }
     Ok(())
 }

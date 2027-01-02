@@ -40,7 +40,7 @@ pub use crud::{
 };
 pub use items::{
     CreateBotItemRequest, UpdateBotItemRequest, create_bot_item, delete_bot_item,
-    get_bot_item_detail, list_bot_items, update_bot_item,
+    get_bot_item_detail, list_bot_items, run_bot_item_tool, update_bot_item,
 };
 pub use webhooks::{
     CreateWebhookRequest, PatchWebhookRequest, WebhookContext, WebhookIngestInput,

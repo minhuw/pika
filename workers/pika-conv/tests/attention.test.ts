@@ -13,8 +13,9 @@ import {
 	type CloudToolHost,
 	computeDeterministicAttentionItemId,
 	computeEnabledCloudToolNames,
-	createBotProposeMemoryTool,
 	createBotAskTool,
+	createBotItemTool,
+	createBotProposeMemoryTool,
 	MAX_PROPOSED_MEMORY_BODY_BYTES,
 	MAX_PROPOSED_MEMORY_HOOK_CHARS,
 	MAX_PROPOSED_MEMORY_TITLE_CHARS,
@@ -864,6 +865,7 @@ describe("Commit 2: Unified AttentionItem projections & Bot need/memory proposal
 					options: [{ label: "main", detail: "only main" }, { label: "feature" }],
 				},
 			],
+			item: 3,
 		});
 		expect(asked.output[0]?.text).toContain("ask_unit_1");
 
@@ -1063,6 +1065,122 @@ describe("Commit 2: Unified AttentionItem projections & Bot need/memory proposal
 			],
 		});
 		expect(asked.output[0]?.text).toContain("ask_named_fields");
+
+		// A safe integer item is passed through, including 0: the server refuses invalid numbers.
+		await botAsk.execute(
+			{
+				questions: [{ question: "Which branch?", options: [{ label: "main" }, { label: "feature" }] }],
+				item: 0,
+			} as never,
+			{ taskId: 8 } as never,
+			{} as never,
+		);
+		expect(calls).toHaveLength(2);
+		expect(calls[1]!.body.args).toEqual({
+			questions: [{ question: "Which branch?", options: [{ label: "main" }, { label: "feature" }] }],
+			item: 0,
+		});
+	});
+
+	it("bot_item sends only its named fields", async () => {
+		expect(getToolReplaySafety("bot_item")).toBe("safe");
+		const calls: Array<{ url: string; body: Record<string, unknown> }> = [];
+		const host: CloudToolHost = {
+			env: {
+				...typedEnv,
+				PIKA_EDGE: {
+					fetch: async (input: unknown, init?: { body?: unknown }) => {
+						calls.push({ url: String(input), body: JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown> });
+						return new Response(JSON.stringify({ item: { no: 1, title: "Work", status: "planned" } }), {
+							status: 200,
+							headers: { "content-type": "application/json" },
+						});
+					},
+				},
+			} as unknown as Env,
+			uid: "alice",
+			conversationId: "cc_unit_item_1",
+			now: () => 1_750_000_000_000,
+			getDataAccessMode: () => "unrestricted",
+			setDataAccessMode: async () => {},
+			getToolsConfig: () => ({ memory: true, web: false, mcp: false, browser: false }),
+			getPinnedLanguage: () => null,
+			getServiceBindingBudget: () => new ServiceBindingBudget(),
+			getProjectedContextBytes: async () => 0,
+			resolveMagpieCloud: async () => null,
+			resolveRemoteMcpServers: async () => [],
+			getOwnerKind: () => "bot_persistent",
+			getBotId: () => "bot_unit_1",
+			getToolEffect: () => "allow",
+		};
+
+		const humanItem = createBotItemTool({ ...host, getOwnerKind: () => "human" });
+		const humanRes = await humanItem.execute({ action: "list" }, { taskId: 1 } as never, {} as never);
+		expect(humanRes).toMatchObject({ isError: true });
+		expect((humanRes as { output: Array<{ text: string }> }).output[0]?.text).toContain("policy_denied");
+		expect(calls).toHaveLength(0);
+
+		const botItem = createBotItemTool(host);
+		const res = (await botItem.execute(
+			{
+				action: "create",
+				title: "Build the board",
+				body: "Details",
+				status: "planned",
+				note: "Start",
+				links: ["https://example.com/board"],
+				triggerKind: "look_around",
+				extra: "ignored",
+			} as never,
+			{ taskId: 9 } as never,
+			{} as never,
+		)) as { isError?: boolean; output: Array<{ text: string }> };
+		expect(res.isError).not.toBe(true);
+		expect(calls).toHaveLength(1);
+		expect(calls[0]!.url).toContain("/__internal/cloud-conv/tools");
+		expect(calls[0]!.body.tool).toBe("bot_item");
+		expect(calls[0]!.body.taskId).toBe("9");
+		expect(calls[0]!.body.args).toEqual({
+			action: "create",
+			title: "Build the board",
+			body: "Details",
+			status: "planned",
+			note: "Start",
+			links: ["https://example.com/board"],
+		});
+		expect(res.output[0]?.text).toContain("Work");
+
+		// bot_ask now carries the item number when given, and drops it when absent.
+		const askCalls: Array<{ body: Record<string, unknown> }> = [];
+		const askHost: CloudToolHost = {
+			...host,
+			env: {
+				...typedEnv,
+				PIKA_EDGE: {
+					fetch: async (_input: unknown, init?: { body?: unknown }) => {
+						askCalls.push({ body: JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown> });
+						return new Response(JSON.stringify({ ok: true, itemId: "ask_1", state: "open" }), {
+							status: 200,
+							headers: { "content-type": "application/json" },
+						});
+					},
+				},
+			} as unknown as Env,
+		};
+		const botAsk = createBotAskTool(askHost);
+		await botAsk.execute(
+			{
+				questions: [{ question: "Which branch?", options: [{ label: "main" }, { label: "feature" }] }],
+				item: 12,
+				triggerKind: "look_around",
+			} as never,
+			{ taskId: 10 } as never,
+			{} as never,
+		);
+		expect(askCalls[0]!.body.args).toEqual({
+			questions: [{ question: "Which branch?", options: [{ label: "main" }, { label: "feature" }] }],
+			item: 12,
+		});
 	});
 
 	it("enforces exact memory_notes caps (120-char title, 150-char hook, 8192-byte body) on bot_propose_memory with zero silent truncation", async () => {

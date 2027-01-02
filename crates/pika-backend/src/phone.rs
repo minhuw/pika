@@ -50,6 +50,7 @@ const PHONE_ALLOWED_TOOLS: &[&str] = &[
     "agent_status",
     "agent_stop",
     "bot_ask",
+    "bot_item",
     "bot_propose_memory",
     "cloud_mcp_call",
     "document_comments",

@@ -9,7 +9,10 @@ use serde::{Deserialize, Serialize};
 use crate::sql_params;
 use crate::traits::{MetaRead, MetaReadExt, MetaTx, SqlRow};
 
-use super::bots::get_bot_by_id;
+use super::bots::{
+    AttentionItemRow, LocalAttentionResolveError, get_bot_by_id, item_no_of,
+    list_open_bot_questions, resolve_local_attention_item_tx,
+};
 use super::schema::bump_u64_setting;
 
 pub const BOT_ITEM_STATUSES: &[&str] = &["planned", "in_progress", "waiting", "done", "cancelled"];
@@ -415,6 +418,8 @@ pub fn create_bot_item_tx(
     Ok(Ok((row, true)))
 }
 
+type UpdateBotItemOutcome = std::result::Result<(BotItemRow, bool, Vec<AttentionItemRow>), BotItemError>;
+
 /// Applies only the fields named in `change`, and adds a note when there is one.
 /// The bool is `true` when something changed; a repeated change returns the item as it is.
 pub fn update_bot_item_tx(
@@ -424,7 +429,7 @@ pub fn update_bot_item_tx(
     actor: &BotItemActor,
     change: &BotItemChange,
     now_ms: i64,
-) -> Result<std::result::Result<(BotItemRow, bool), BotItemError>> {
+) -> Result<UpdateBotItemOutcome> {
     let Some(mut row) = get_bot_item(tx, bot_id, item_no)? else {
         return Ok(Err(BotItemError::ItemNotFound));
     };
@@ -437,7 +442,7 @@ pub fn update_bot_item_tx(
                 && note.task_id.as_deref() == Some(task_id.as_str())
         })
     {
-        return Ok(Ok((row, false)));
+        return Ok(Ok((row, false, Vec::new())));
     }
 
     let new_title = match change.title.as_deref() {
@@ -556,7 +561,7 @@ pub fn update_bot_item_tx(
         changed = true;
     }
     if !changed {
-        return Ok(Ok((row, false)));
+        return Ok(Ok((row, false, Vec::new())));
     }
     row.updated_at = now_ms;
     tx.execute(
@@ -575,20 +580,80 @@ pub fn update_bot_item_tx(
             &row.body,
         ),
     )?;
-    Ok(Ok((row, true)))
+    let closed_questions = if status_changed && is_closed_bot_item_status(&row.status) {
+        cancel_open_item_questions_tx(tx, bot_id, item_no, "item_closed", now_ms)?
+    } else {
+        Vec::new()
+    };
+    Ok(Ok((row, true, closed_questions)))
 }
 
 pub fn delete_bot_item_tx(
     tx: &mut dyn MetaTx,
     bot_id: &str,
     item_no: i64,
-) -> Result<std::result::Result<(), BotItemError>> {
-    let deleted = tx.execute(
+    now_ms: i64,
+) -> Result<std::result::Result<Vec<AttentionItemRow>, BotItemError>> {
+    if get_bot_item(tx, bot_id, item_no)?.is_none() {
+        return Ok(Err(BotItemError::ItemNotFound));
+    }
+    let closed_questions =
+        cancel_open_item_questions_tx(tx, bot_id, item_no, "item_deleted", now_ms)?;
+    tx.execute(
         "DELETE FROM bot_items WHERE bot_id = ?1 AND item_no = ?2",
         sql_params!(bot_id, item_no),
     )?;
-    if deleted == 0 {
-        return Ok(Err(BotItemError::ItemNotFound));
+    Ok(Ok(closed_questions))
+}
+
+fn cancel_open_item_questions_tx(
+    tx: &mut dyn MetaTx,
+    bot_id: &str,
+    item_no: i64,
+    resolution: &str,
+    now_ms: i64,
+) -> Result<Vec<AttentionItemRow>> {
+    let mut closed = Vec::new();
+    for question in list_open_bot_questions(tx, bot_id)? {
+        if item_no_of(&question) != Some(item_no) {
+            continue;
+        }
+        match resolve_local_attention_item_tx(
+            tx,
+            &question.item_id,
+            "cancelled",
+            Some(resolution),
+            now_ms,
+        )? {
+            Ok(updated) => closed.push(updated),
+            Err(LocalAttentionResolveError::AlreadyTerminal { item }) => closed.push(*item),
+            Err(_) => {}
+        }
     }
-    Ok(Ok(()))
+    Ok(closed)
+}
+
+/// The newest `limit` `bot_question` rows naming an item, newest first.
+pub fn questions_of_bot_item(
+    r: &dyn MetaRead,
+    bot_id: &str,
+    item_no: i64,
+    limit: usize,
+) -> Result<Vec<AttentionItemRow>> {
+    let rows = r.query_map(
+        &format!(
+            "SELECT {} FROM {} \
+             WHERE bot_id = ?1 AND kind = 'bot_question' \
+             ORDER BY attention_seq DESC, item_id DESC",
+            AttentionItemRow::COLS,
+            AttentionItemRow::TABLE,
+        ),
+        sql_params!(bot_id),
+        AttentionItemRow::from_row,
+    )?;
+    Ok(rows
+        .into_iter()
+        .filter(|row| item_no_of(row) == Some(item_no))
+        .take(limit)
+        .collect())
 }

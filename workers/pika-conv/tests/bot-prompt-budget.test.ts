@@ -282,7 +282,7 @@ function installCapturingProvider(runs: CapturedRun[], reply = "ok"): void {
 // Full Rust `resolve_conversation_tool_effects` map for `Proposer × OwnerSchedule × OwnerTrusted`
 // (all 36 `CONVERSATION_RUNTIME_TOOLS`; `memory_forget` denied by Proposer, everything else
 // allow/ask). `document_upload` is allowed in the Rust map but not registered in `pika-conv`, so
-// selected registered tools = 34 with `PIKA_DOCS` bound and 24 without documents.
+// selected registered tools = 35 with `PIKA_DOCS` bound and 25 without documents.
 const PROPOSER_OWNER_SCHEDULE_TOOL_EFFECTS: Record<string, PolicyEffect> = {
 	document_list: "allow",
 	document_create: "allow",
@@ -302,6 +302,7 @@ const PROPOSER_OWNER_SCHEDULE_TOOL_EFFECTS: Record<string, PolicyEffect> = {
 	recall_read: "allow",
 	recall_herder: "allow",
 	bot_ask: "allow",
+	bot_item: "allow",
 	bot_propose_memory: "allow",
 	wait_create: "allow",
 	wait_cancel: "allow",
@@ -343,6 +344,7 @@ const REGISTERED_NON_DOC_TOOL_NAMES = new Set([
 	"recall_read",
 	"recall_herder",
 	"bot_ask",
+	"bot_item",
 	"bot_propose_memory",
 	"wait_create",
 	"wait_cancel",
@@ -363,13 +365,14 @@ const REGISTERED_NON_DOC_TOOL_NAMES = new Set([
 	"agent_stop",
 ]);
 
-const EXPECTED_OWNER_SCHEDULE_34_TOOLS = [
+const EXPECTED_OWNER_SCHEDULE_35_TOOLS = [
 	"agent_send",
 	"agent_spawn",
 	"agent_status",
 	"agent_stop",
 	"bot_propose_memory",
 	"bot_ask",
+	"bot_item",
 	"cloud_mcp_call",
 	"cloud_mcp_list_tools",
 	"document_comments",
@@ -400,9 +403,24 @@ const EXPECTED_OWNER_SCHEDULE_34_TOOLS = [
 	"worktree_create",
 ].sort();
 
-const EXPECTED_OWNER_SCHEDULE_24_TOOLS = EXPECTED_OWNER_SCHEDULE_34_TOOLS.filter(
+const EXPECTED_OWNER_SCHEDULE_25_TOOLS = EXPECTED_OWNER_SCHEDULE_35_TOOLS.filter(
 	(name) => !REGISTERED_DOC_TOOL_NAMES.has(name),
 );
+
+// Full Rust `resolve_conversation_tool_effects` map for `Operator × OwnerSchedule × OwnerTrusted`:
+// the Proposer map plus the Operator preset's own changes (`document_edit`, `document_script`,
+// `memory_save` and `cloud_mcp_call` allowed, `memory_forget` ask). `document_upload` is still
+// not registered in `pika-conv`, so selected registered tools = 36 with `PIKA_DOCS` bound.
+const OPERATOR_OWNER_SCHEDULE_TOOL_EFFECTS: Record<string, PolicyEffect> = {
+	...PROPOSER_OWNER_SCHEDULE_TOOL_EFFECTS,
+	document_edit: "allow",
+	document_script: "allow",
+	memory_save: "allow",
+	memory_forget: "ask",
+	cloud_mcp_call: "allow",
+};
+
+const EXPECTED_OWNER_SCHEDULE_36_TOOLS = [...EXPECTED_OWNER_SCHEDULE_35_TOOLS, "memory_forget"].sort();
 
 function expectedSelectedToolNames(
 	effects: Record<string, PolicyEffect>,
@@ -444,6 +462,7 @@ const PROPOSER_LOOK_AROUND_TOOL_EFFECTS: Record<string, PolicyEffect> = {
 	recall_read: "allow",
 	recall_herder: "allow",
 	bot_ask: "allow",
+	bot_item: "deny",
 	bot_propose_memory: "allow",
 	wait_create: "allow",
 	wait_cancel: "allow",
@@ -483,6 +502,7 @@ const PROPOSER_WEBHOOK_TOOL_EFFECTS: Record<string, PolicyEffect> = {
 	recall_read: "deny",
 	recall_herder: "deny",
 	bot_ask: "allow",
+	bot_item: "deny",
 	bot_propose_memory: "allow",
 	wait_create: "allow",
 	wait_cancel: "allow",
@@ -513,6 +533,7 @@ const PROPOSER_ROOM_NON_OWNER_TOOL_EFFECTS: Record<string, PolicyEffect> = {
 
 const PROPOSER_OWNER_DOC_BATCH_TOOL_EFFECTS: Record<string, PolicyEffect> = {
 	...PROPOSER_OWNER_SCHEDULE_TOOL_EFFECTS,
+	bot_item: "deny",
 	room_read: "deny",
 	room_post: "deny",
 	relay_room: "deny",
@@ -561,12 +582,12 @@ describe("Item 47 — Bot first-turn prompt budget & model-aware context admissi
 			utf8ByteLength(`<pika_cloud>\n${PIKA_CLOUD_BASE_PROMPT}\n</pika_cloud>\n\n<language>\n${languageSectionText(pinnedLanguage)}\n</language>\n\n<live_links>\n${LIVE_LINKS_PROMPT}\n</live_links>`),
 		);
 
-		// Real 34-tool schema bytes = 24,713 B = 8,238 est. tokens (<= 12,288 schema ceiling).
-		const schemaBytes34 = 24_713;
+		// Real 35-tool schema bytes = 25,635 B = 8,545 est. tokens (<= 12,288 schema ceiling).
+		const schemaBytes35 = 25_635;
 		expect(measureRegisteredToolSchemasBytes([])).toBe(2);
-		expect(checkBotFirstTurnSchemaBudget(schemaBytes34)).toEqual({
+		expect(checkBotFirstTurnSchemaBudget(schemaBytes35)).toEqual({
 			ok: true,
-			schemaTokens: 8_238,
+			schemaTokens: 8_545,
 			limitTokens: BOT_FIRST_TURN_SCHEMA_BUDGET_TOKENS,
 		});
 		expect(checkBotFirstTurnSchemaBudget(BOT_FIRST_TURN_SCHEMA_BUDGET_TOKENS * 3)).toMatchObject({ ok: true });
@@ -580,21 +601,21 @@ describe("Item 47 — Bot first-turn prompt budget & model-aware context admissi
 		expect(
 			checkBotFirstTurnPromptBudget({
 				baseSystemBytes: 288,
-				toolSchemasBytes: schemaBytes34,
+				toolSchemasBytes: schemaBytes35,
 				soulMdBytes: 12_000,
 			}),
 		).toMatchObject({
 			ok: true,
 			fixedTokens: BOT_PROMPT_BUDGET_TOKENS,
 			limitTokens: BOT_PROMPT_BUDGET_TOKENS,
-			schemaTokens: 8_238,
+			schemaTokens: 8_545,
 			schemaLimitTokens: BOT_FIRST_TURN_SCHEMA_BUDGET_TOKENS,
 			remainingBytes: 0,
 		});
 		expect(
 			checkBotFirstTurnPromptBudget({
 				baseSystemBytes: 289,
-				toolSchemasBytes: schemaBytes34,
+				toolSchemasBytes: schemaBytes35,
 				soulMdBytes: 12_000,
 			}),
 		).toMatchObject({
@@ -607,7 +628,7 @@ describe("Item 47 — Bot first-turn prompt budget & model-aware context admissi
 		expect(
 			checkBotFirstTurnPromptBudget({
 				baseSystemBytes: 216,
-				toolSchemasBytes: schemaBytes34,
+				toolSchemasBytes: schemaBytes35,
 				soulMdBytes: 12_289,
 			}),
 		).toMatchObject({ ok: false, reason: "persona_budget_exceeded" });
@@ -666,7 +687,7 @@ describe("Item 47 — Bot first-turn prompt budget & model-aware context admissi
 		});
 		const trunc = checkBotFirstTurnPromptBudget({
 			baseSystemBytes: zhWithSoul.baseSystemBytes,
-			toolSchemasBytes: schemaBytes34,
+			toolSchemasBytes: schemaBytes35,
 			soulMdBytes: zhWithSoul.soulMdBytes,
 			pinnedMemory: "P".repeat(8_000),
 		});
@@ -683,20 +704,20 @@ describe("Item 47 — Bot first-turn prompt budget & model-aware context admissi
 		}
 	});
 
-	it("real Rust proposer owner_schedule contract: 34 tools with docs / 24 without pass first turn with empty and 8 KiB SOUL", async () => {
-		expect(Object.keys(PROPOSER_OWNER_SCHEDULE_TOOL_EFFECTS)).toHaveLength(36);
+	it("real Rust proposer owner_schedule contract: 35 tools with docs / 25 without pass first turn with empty and 8 KiB SOUL", async () => {
+		expect(Object.keys(PROPOSER_OWNER_SCHEDULE_TOOL_EFFECTS)).toHaveLength(37);
 		const allowAsk = Object.entries(PROPOSER_OWNER_SCHEDULE_TOOL_EFFECTS)
 			.filter(([, effect]) => effect === "allow" || effect === "ask")
 			.map(([name]) => name);
-		expect(allowAsk).toHaveLength(35);
+		expect(allowAsk).toHaveLength(36);
 		expect(PROPOSER_OWNER_SCHEDULE_TOOL_EFFECTS.memory_forget).toBe("deny");
-		expect(EXPECTED_OWNER_SCHEDULE_34_TOOLS).toHaveLength(34);
-		expect(EXPECTED_OWNER_SCHEDULE_24_TOOLS).toHaveLength(24);
+		expect(EXPECTED_OWNER_SCHEDULE_35_TOOLS).toHaveLength(35);
+		expect(EXPECTED_OWNER_SCHEDULE_25_TOOLS).toHaveLength(25);
 		expect(expectedSelectedToolNames(PROPOSER_OWNER_SCHEDULE_TOOL_EFFECTS, true)).toEqual(
-			EXPECTED_OWNER_SCHEDULE_34_TOOLS,
+			EXPECTED_OWNER_SCHEDULE_35_TOOLS,
 		);
 		expect(expectedSelectedToolNames(PROPOSER_OWNER_SCHEDULE_TOOL_EFFECTS, false)).toEqual(
-			EXPECTED_OWNER_SCHEDULE_24_TOOLS,
+			EXPECTED_OWNER_SCHEDULE_25_TOOLS,
 		);
 
 		const uid = "alice";
@@ -718,7 +739,7 @@ describe("Item 47 — Bot first-turn prompt budget & model-aware context admissi
 				docs: true,
 				soulMd: "",
 				pinnedMemory: "Pinned preference.",
-				expectedTools: EXPECTED_OWNER_SCHEDULE_34_TOOLS,
+				expectedTools: EXPECTED_OWNER_SCHEDULE_35_TOOLS,
 				expectTruncated: false,
 			},
 			{
@@ -727,7 +748,7 @@ describe("Item 47 — Bot first-turn prompt budget & model-aware context admissi
 				docs: true,
 				soulMd: "S".repeat(SOUL_MD_MAX_BYTES),
 				pinnedMemory: "P".repeat(8_000),
-				expectedTools: EXPECTED_OWNER_SCHEDULE_34_TOOLS,
+				expectedTools: EXPECTED_OWNER_SCHEDULE_35_TOOLS,
 				expectTruncated: true,
 			},
 			{
@@ -736,7 +757,7 @@ describe("Item 47 — Bot first-turn prompt budget & model-aware context admissi
 				docs: false,
 				soulMd: "",
 				pinnedMemory: "",
-				expectedTools: EXPECTED_OWNER_SCHEDULE_24_TOOLS,
+				expectedTools: EXPECTED_OWNER_SCHEDULE_25_TOOLS,
 				expectTruncated: false,
 			},
 			{
@@ -745,7 +766,7 @@ describe("Item 47 — Bot first-turn prompt budget & model-aware context admissi
 				docs: false,
 				soulMd: "S".repeat(SOUL_MD_MAX_BYTES),
 				pinnedMemory: "P".repeat(8_000),
-				expectedTools: EXPECTED_OWNER_SCHEDULE_24_TOOLS,
+				expectedTools: EXPECTED_OWNER_SCHEDULE_25_TOOLS,
 				expectTruncated: true,
 			},
 		];
@@ -777,7 +798,7 @@ describe("Item 47 — Bot first-turn prompt budget & model-aware context admissi
 
 			const run = runs[runs.length - 1]!;
 			expect(run.toolNames, c.convId).toEqual(c.expectedTools);
-			expect(run.toolNames.length, c.convId).toBe(c.docs ? 34 : 24);
+			expect(run.toolNames.length, c.convId).toBe(c.docs ? 35 : 25);
 			expect(run.sections.pika_cloud).toContain(PIKA_CLOUD_BASE_PROMPT);
 			if (c.soulMd) {
 				expect(run.sections.soul).toContain("<soul>");
@@ -799,13 +820,69 @@ describe("Item 47 — Bot first-turn prompt budget & model-aware context admissi
 		}
 	});
 
+	it("real Rust operator owner_schedule contract: 36 tools with docs and 8,784 schema tokens", async () => {
+		expect(Object.keys(OPERATOR_OWNER_SCHEDULE_TOOL_EFFECTS)).toHaveLength(37);
+		const allowAsk = Object.entries(OPERATOR_OWNER_SCHEDULE_TOOL_EFFECTS)
+			.filter(([, effect]) => effect === "allow" || effect === "ask")
+			.map(([name]) => name);
+		expect(allowAsk).toHaveLength(37);
+		expect(OPERATOR_OWNER_SCHEDULE_TOOL_EFFECTS.memory_forget).toBe("ask");
+		expect(EXPECTED_OWNER_SCHEDULE_36_TOOLS).toHaveLength(36);
+		expect(expectedSelectedToolNames(OPERATOR_OWNER_SCHEDULE_TOOL_EFFECTS, true)).toEqual(
+			EXPECTED_OWNER_SCHEDULE_36_TOOLS,
+		);
+		expect(EXPECTED_OWNER_SCHEDULE_36_TOOLS.filter((name) => !REGISTERED_DOC_TOOL_NAMES.has(name))).toHaveLength(26);
+
+		// Operator adds `memory_forget` to the Proposer's 35 registered tools: 36 tools, 26,352 B,
+		// 8,784 estimated schema tokens (<= 12,288 schema ceiling).
+		expect(checkBotFirstTurnSchemaBudget(26_352)).toEqual({
+			ok: true,
+			schemaTokens: 8_784,
+			limitTokens: BOT_FIRST_TURN_SCHEMA_BUDGET_TOKENS,
+		});
+
+		const uid = "alice";
+		const runs: CapturedRun[] = [];
+		installCapturingProvider(runs, "Operator turn done.");
+		const convId = "cc_item47_operator_docs";
+		await initConv(uid, convId, {
+			ownerKind: "bot_persistent",
+			botId: "bot_item47_operator",
+			botEpoch: 1,
+			soulMd: "",
+			toolEffects: OPERATOR_OWNER_SCHEDULE_TOOL_EFFECTS,
+			docsService: fakeDocs,
+		});
+		const admit = await signedFetch(uid, convId, "POST", "/__internal/admit", {
+			body: {
+				producer: "schedule",
+				occurrenceId: "occ-operator-docs",
+				kind: "schedule",
+				triggerKind: "owner_schedule",
+				trustClass: "owner_trusted",
+				botEpoch: 1,
+				text: "Run scheduled operator job.",
+			},
+		});
+		expect(admit.status).toBe(200);
+		expect(await admit.json()).toMatchObject({ ok: true, admitted: true, deduplicated: false });
+		await waitForStatus(uid, convId, "idle");
+		const run = runs[runs.length - 1]!;
+		expect(run.toolNames).toEqual(EXPECTED_OWNER_SCHEDULE_36_TOOLS);
+		expect(run.toolNames).toHaveLength(36);
+		const status = await signedFetch(uid, convId, "GET", "/status");
+		expect(await status.json()).toMatchObject({
+			selectedSchemaTokens: 8_784,
+		});
+	});
+
 	it("model-aware context admission rejects tiny-context Bot models, counts non-ASCII language/LANGUAGE_KEEP_CODE without double-charging pinned memory, and leaves Human budgets untouched", async () => {
 		const uid = "alice";
 		const runs: CapturedRun[] = [];
 		installCapturingProvider(runs, "Turn complete.");
 
 		// 1. Non-ASCII pinned language + LANGUAGE_KEEP_CODE + large pinned memory fills the persona
-		// allowance (~11.8 KiB) while the model context window (20K, 4,096 output, 34 tools = 8,238
+		// allowance (~11.8 KiB) while the model context window (20K, 4,096 output, 35 tools = 8,545
 		// schema tokens, 204 persona tokens) leaves 7,422 input tokens: pinned memory is counted
 		// once as message content, NOT double-charged in the fixed reserve.
 		const langConv = "cc_item47_lang_nodouble";
@@ -836,19 +913,19 @@ describe("Item 47 — Bot first-turn prompt budget & model-aware context admissi
 		expect(await admitLang.json()).toMatchObject({ ok: true, admitted: true });
 		const langStatus = await waitForStatus(uid, langConv, "idle");
 		expect(langStatus).toMatchObject({
-			contextReserveTokens: 204 + 8_238,
+			contextReserveTokens: 204 + 8_545,
 			fixedPersonaTokens: 204,
-			selectedSchemaTokens: 8_238,
-			availableInputContextTokens: 20_000 - 4_096 - 204 - 8_238,
+			selectedSchemaTokens: 8_545,
+			availableInputContextTokens: 20_000 - 4_096 - 204 - 8_545,
 		});
 		const langRun = runs[runs.length - 1]!;
-		expect(langRun.toolNames).toEqual(EXPECTED_OWNER_SCHEDULE_34_TOOLS);
+		expect(langRun.toolNames).toEqual(EXPECTED_OWNER_SCHEDULE_35_TOOLS);
 		expect(langRun.sections.language).toContain("简体中文");
 		expect(langRun.sections.language).toContain(LANGUAGE_KEEP_CODE);
 		expect(langRun.userText).toContain(pinnedContent);
 		expect(langRun.userText).not.toContain("...[pinned memory truncated]");
 
-		// 2. Tiny 12,288-context / 4,096-output model with 34 tools + 8 KiB SOUL leaves negative
+		// 2. Tiny 12,288-context / 4,096-output model with 35 tools + 8 KiB SOUL leaves negative
 		// input headroom (12,288 - 4,096 - 2,886 - 8,238 = -2,972) -> rejected 400 prompt_budget_exceeded.
 		const tinyConv = "cc_item47_tiny_negative";
 		await initConv(uid, tinyConv, {
@@ -877,11 +954,11 @@ describe("Item 47 — Bot first-turn prompt budget & model-aware context admissi
 			reason: "context_window_insufficient",
 			contextWindow: 12_288,
 			maxTokens: 4_096,
-			reserveTokens: 2_886 + 8_238,
+			reserveTokens: 2_886 + 8_545,
 			availableInputTokens: 0,
 		});
 
-		// 3. 16,384-context / 4,096-output with 34 tools + 8 KiB SOUL leaves 1,124 input tokens:
+		// 3. 16,384-context / 4,096-output with 35 tools + 8 KiB SOUL leaves 1,124 input tokens:
 		// short turn passes, oversized next message is rejected 413 with the model-aware budget.
 		const edgeConv = "cc_item47_edge_16k";
 		await initConv(uid, edgeConv, {
@@ -908,8 +985,8 @@ describe("Item 47 — Bot first-turn prompt budget & model-aware context admissi
 		await waitForStatus(uid, edgeConv, "idle");
 		const edgeStatus = await signedFetch(uid, edgeConv, "GET", "/status");
 		expect(await edgeStatus.json()).toMatchObject({
-			contextReserveTokens: 2_886 + 8_238,
-			availableInputContextTokens: 16_384 - 4_096 - 2_886 - 8_238,
+			contextReserveTokens: 2_886 + 8_545,
+			availableInputContextTokens: 16_384 - 4_096 - 2_886 - 8_545,
 		});
 		const admitEdgeTooBig = await signedFetch(uid, edgeConv, "POST", "/__internal/admit", {
 			body: {
@@ -988,7 +1065,7 @@ describe("Item 47 — Bot first-turn prompt budget & model-aware context admissi
 				toolEffects: PROPOSER_OWNER_SCHEDULE_TOOL_EFFECTS,
 				allowedMemoryScopes: ["bot:bot_item47"],
 				docs: true,
-				expectedCount: 34,
+				expectedCount: 35,
 			},
 			{
 				convId: "cc_item47_look",
@@ -1022,7 +1099,7 @@ describe("Item 47 — Bot first-turn prompt budget & model-aware context admissi
 				allowedMemoryScopes: ["bot:bot_item47", "user", "project:proj_item47"],
 				targetRoom: "ops",
 				docs: true,
-				expectedCount: 34,
+				expectedCount: 35,
 			},
 			{
 				convId: "cc_item47_room_nonowner",
@@ -1166,14 +1243,14 @@ describe("Item 47 — Bot first-turn prompt budget & model-aware context admissi
 			await waitForStatus(uid, convId, "idle");
 		};
 
-		// Turn 1 persists `pi.system` (persona + 34 tool declarations).
+		// Turn 1 persists `pi.system` (persona + 35 tool declarations).
 		await admitTurn("turn-1", "hi");
 		const statusTurn1 = (await (await signedFetch(uid, convId, "GET", "/status")).json()) as {
 			activeContextTokens: number;
 			contextReserveTokens: number;
 			pendingInboxTokens: number;
 		};
-		expect(statusTurn1.contextReserveTokens).toBe(2_886 + 8_238);
+		expect(statusTurn1.contextReserveTokens).toBe(2_886 + 8_545);
 		expect(statusTurn1.activeContextTokens).toBeLessThan(50);
 		expect(statusTurn1.pendingInboxTokens).toBe(0);
 
@@ -1392,7 +1469,7 @@ describe("Item 47 — Bot first-turn prompt budget & model-aware context admissi
 		expect(preflight.status).toBe(200);
 		expect(await preflight.json()).toMatchObject({
 			pendingInboxTokens: expect.any(Number),
-			contextReserveTokens: 2_886 + 8_238,
+			contextReserveTokens: 2_886 + 8_545,
 		});
 		const preflightJson = (await (await signedFetch(uid, convB, "POST", "/__internal/patch-preflight", {
 			body: {},
@@ -1418,7 +1495,7 @@ describe("Item 47 — Bot first-turn prompt budget & model-aware context admissi
 		const uid = "alice";
 		const convId = "cc_item47_patch_lang";
 		// 17 tokens of input fit without the language section, and none with it.
-		const contextWindow = 16_596;
+		const contextWindow = 16_903;
 		await initConv(uid, convId, {
 			ownerKind: "bot_persistent",
 			botId: "bot_patch_lang",
@@ -1434,8 +1511,8 @@ describe("Item 47 — Bot first-turn prompt budget & model-aware context admissi
 			configRevision: number;
 			language: string | null;
 		};
-		expect(before.contextReserveTokens).toBe(149 + 8_238);
-		expect(before.availableInputContextTokens).toBe(contextWindow - 8_192 - (149 + 8_238));
+		expect(before.contextReserveTokens).toBe(149 + 8_545);
+		expect(before.availableInputContextTokens).toBe(contextWindow - 8_192 - (149 + 8_545));
 		expect(before.language).toBeNull();
 
 		const preflight = await signedFetch(uid, convId, "POST", "/__internal/patch-preflight", {
@@ -1445,9 +1522,9 @@ describe("Item 47 — Bot first-turn prompt budget & model-aware context admissi
 		expect(await preflight.json()).toMatchObject({
 			activeContextTokens: 0,
 			pendingInboxTokens: 0,
-			contextReserveTokens: 204 + 8_238,
+			contextReserveTokens: 204 + 8_545,
 			fixedPersonaTokens: 204,
-			selectedSchemaTokens: 8_238,
+			selectedSchemaTokens: 8_545,
 		});
 
 		// Direct config-sync with the prospective model + language overflows the reserve and is
@@ -1471,7 +1548,7 @@ describe("Item 47 — Bot first-turn prompt budget & model-aware context admissi
 		};
 		expect(after.language).toBeNull();
 		expect(after.configRevision).toBe(before.configRevision);
-		expect(after.contextReserveTokens).toBe(149 + 8_238);
+		expect(after.contextReserveTokens).toBe(149 + 8_545);
 	});
 
 	it("enforces separated persona/schema caps and model-aware context on public Bot /messages", async () => {
@@ -1492,7 +1569,7 @@ describe("Item 47 — Bot first-turn prompt budget & model-aware context admissi
 		});
 		expect(normalMsg.status).toBe(202);
 		await waitForStatus(uid, convId, "idle");
-		expect(runs[runs.length - 1]!.toolNames).toEqual(EXPECTED_OWNER_SCHEDULE_34_TOOLS);
+		expect(runs[runs.length - 1]!.toolNames).toEqual(EXPECTED_OWNER_SCHEDULE_35_TOOLS);
 
 		const overSoulConv = "cc_item47_messages_soul";
 		const overSoulStub = await initConv(uid, overSoulConv, {

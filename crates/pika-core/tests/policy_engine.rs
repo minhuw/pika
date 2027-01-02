@@ -1395,7 +1395,7 @@ fn soul_md_8192_byte_boundary_and_4096_token_prompt_budget_boundary() {
 }
 
 #[test]
-fn proposer_owner_schedule_allow_ask_contract_matches_34_docs_24_nodocs() {
+fn proposer_owner_schedule_allow_ask_contract_matches_35_docs_25_nodocs() {
     use PolicyEffect::{Allow, Ask, Deny};
 
     let ctx = bot_ctx(
@@ -1406,7 +1406,8 @@ fn proposer_owner_schedule_allow_ask_contract_matches_34_docs_24_nodocs() {
     );
     let map = resolve_conversation_tool_effects(&ctx, None);
     assert_eq!(map.len(), CONVERSATION_RUNTIME_TOOLS.len());
-    assert_eq!(map.len(), 36);
+    assert_eq!(map.len(), 37);
+    assert_eq!(map["bot_item"], Allow);
     assert_eq!(map["memory_forget"], Deny);
     assert_eq!(map["document_edit"], Ask);
     assert_eq!(map["document_script"], Ask);
@@ -1423,9 +1424,9 @@ fn proposer_owner_schedule_allow_ask_contract_matches_34_docs_24_nodocs() {
         .copied()
         .filter(|tool| matches!(map[*tool], Allow | Ask))
         .collect();
-    assert_eq!(allow_or_ask.len(), 35);
+    assert_eq!(allow_or_ask.len(), 36);
     assert!(!allow_or_ask.contains(&"memory_forget"));
-    // 10 registered `DOCUMENT_TOOLS` + 24 non-document tools = 34 with docs; 24 without docs
+    // 10 registered `DOCUMENT_TOOLS` + 25 non-document tools = 35 with docs; 25 without docs
     // (`document_upload` is allowed in the Rust map but not registered in `pika-conv`).
     let doc_tools = [
         "document_list",
@@ -1451,7 +1452,7 @@ fn proposer_owner_schedule_allow_ask_contract_matches_34_docs_24_nodocs() {
             .iter()
             .filter(|tool| !doc_tools.contains(tool) && **tool != "document_upload")
             .count(),
-        24
+        25
     );
 }
 
@@ -1765,6 +1766,29 @@ fn every_rfc014_section_7_tool_maps_accurately_and_unknown_tools_fail_closed() {
     // Sanity check ALL_DECLARED_TOOLS covers every conversation tool + every local tool.
     for &tool in CONVERSATION_RUNTIME_TOOLS {
         assert!(ALL_DECLARED_TOOLS.contains(&tool), "missing {tool} in ALL_DECLARED_TOOLS");
+    }
+}
+
+#[test]
+fn bot_item_is_denied_for_look_around_webhook_and_foreign_mention() {
+    use PolicyEffect::{Allow, Deny};
+    assert_eq!(
+        tool_to_capability("bot_item", None).unwrap().capabilities(),
+        &[Capability::MemoryBotWrite]
+    );
+    for trigger in [TriggerKind::OwnerChat, TriggerKind::RoomMentionOwner] {
+        let ctx = bot_ctx(BotPreset::Proposer, trigger, Some("proj_A"), &["proj_A"]);
+        let map = resolve_conversation_tool_effects(&ctx, Some(NodeCloudControlMode::Full));
+        assert_eq!(map["bot_item"], Allow, "{trigger:?}");
+    }
+    for trigger in [
+        TriggerKind::LookAround,
+        TriggerKind::ExternalWebhook,
+        TriggerKind::RoomMentionNonOwner,
+    ] {
+        let ctx = bot_ctx(BotPreset::Operator, trigger, Some("proj_A"), &["proj_A"]);
+        let map = resolve_conversation_tool_effects(&ctx, Some(NodeCloudControlMode::Full));
+        assert_eq!(map["bot_item"], Deny, "{trigger:?}");
     }
 }
 
