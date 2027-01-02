@@ -75,6 +75,30 @@ public struct ServerAddress: Hashable, Sendable, CustomStringConvertible {
         return components.url!
     }
 
+    /// Joins path segments onto the base address, percent-encoding each segment as one path part.
+    public func appending(pathSegments segments: [String]) -> URL {
+        let baseSegments = basePath
+            .split(separator: "/", omittingEmptySubsequences: true)
+            .map { Self.encodePathSegment(String($0)) }
+        let extraSegments = segments.map(Self.encodePathSegment)
+        var components = URLComponents()
+        components.scheme = "https"
+        components.host = host
+        components.port = port
+        components.percentEncodedPath = "/" + (baseSegments + extraSegments).joined(separator: "/")
+        return components.url!
+    }
+
+    private static let pathSegmentAllowed: CharacterSet = {
+        var set = CharacterSet.alphanumerics
+        set.insert(charactersIn: "-._~")
+        return set
+    }()
+
+    private static func encodePathSegment(_ segment: String) -> String {
+        segment.addingPercentEncoding(withAllowedCharacters: pathSegmentAllowed) ?? segment
+    }
+
     /// The authorize URL of section B, with the phone redirect and PKCE parameters.
     public func authorizeURL(pkce: PKCEPair, clientName: String = SignInFlow.clientName) -> URL {
         var components = URLComponents(url: appending(path: "auth/client/authorize"), resolvingAgainstBaseURL: false)!

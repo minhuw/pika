@@ -5,8 +5,20 @@ public enum PikaAPIError: Error, Equatable, Sendable {
     case offline
     case redirected
     case invalidResponse
-    case http(status: Int, code: String?)
+    case http(
+        status: Int,
+        code: String?,
+        state: String? = nil,
+        reason: String? = nil,
+        message: String? = nil
+    )
     case transport(Int)
+}
+
+/// Reply to `POST /api/v1/attention/:id/resolve` with `{"action": "approve"}`.
+public enum ApproveResult: Equatable, Sendable {
+    case settled(ApproveReply)
+    case executing(ApproveReply)
 }
 
 /// Ephemeral HTTP: no cache, no cookies, and redirects to another host are refused.
@@ -34,10 +46,11 @@ public enum PikaHTTP {
     }
 
     public static func errorCode(from data: Data) -> String? {
-        struct Envelope: Decodable {
-            let error: String?
-        }
-        return (try? JSONDecoder().decode(Envelope.self, from: data))?.error
+        errorBody(from: data)?.error
+    }
+
+    public static func errorBody(from data: Data) -> PhoneErrorReply? {
+        try? JSONDecoder().decode(PhoneErrorReply.self, from: data)
     }
 }
 
@@ -111,6 +124,84 @@ public struct PikaAPI: Sendable {
         }
     }
 
+    /// `GET /api/v1/attention/:id` (section D).
+    public func fetchAttentionItem(id: String) async throws -> AttentionItemDetailResponse {
+        var request = URLRequest(url: base.appending(pathSegments: ["api", "v1", "attention", id]))
+        request.httpMethod = "GET"
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+
+        let (data, http) = try await send(request)
+        guard (200..<300).contains(http.statusCode) else {
+            throw Self.httpError(status: http.statusCode, data: data)
+        }
+        do {
+            return try JSONDecoder().decode(AttentionItemDetailResponse.self, from: data)
+        } catch {
+            throw PikaAPIError.invalidResponse
+        }
+    }
+
+    /// `POST /api/v1/attention/:id/resolve` with `{"action": "deny"}`.
+    public func denyApproval(id: String) async throws -> DenyReply {
+        var request = URLRequest(
+            url: base.appending(pathSegments: ["api", "v1", "attention", id, "resolve"])
+        )
+        request.httpMethod = "POST"
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        request.httpBody = try JSONSerialization.data(
+            withJSONObject: ["action": "deny"],
+            options: [.sortedKeys]
+        )
+
+        let (data, http) = try await send(request)
+        guard (200..<300).contains(http.statusCode) else {
+            throw Self.httpError(status: http.statusCode, data: data)
+        }
+        do {
+            return try JSONDecoder().decode(DenyReply.self, from: data)
+        } catch {
+            throw PikaAPIError.invalidResponse
+        }
+    }
+
+    /// `POST /api/v1/attention/:id/resolve` with `{"action": "approve"}`.
+    /// Allows up to 35 s so the Edge's 20 s command wait and 10 s second read can finish cleanly.
+    public func approveApproval(id: String) async throws -> ApproveResult {
+        var request = URLRequest(
+            url: base.appending(pathSegments: ["api", "v1", "attention", id, "resolve"])
+        )
+        request.httpMethod = "POST"
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        request.timeoutInterval = 35
+        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        request.httpBody = try JSONSerialization.data(
+            withJSONObject: ["action": "approve"],
+            options: [.sortedKeys]
+        )
+
+        let (data, http) = try await send(request)
+        if http.statusCode == 200 || http.statusCode == 202 {
+            let reply: ApproveReply
+            do {
+                reply = try JSONDecoder().decode(ApproveReply.self, from: data)
+            } catch {
+                throw PikaAPIError.invalidResponse
+            }
+            if http.statusCode == 202 || reply.state == "executing" {
+                return .executing(reply)
+            }
+            return .settled(reply)
+        }
+        throw Self.httpError(status: http.statusCode, data: data)
+    }
+
     /// `DELETE /api/v1/auth/clients/self`. A `401` means the token is already gone.
     public func revokeSelf() async throws {
         var request = URLRequest(url: base.appending(path: "api/v1/auth/clients/self"))
@@ -122,7 +213,19 @@ public struct PikaAPI: Sendable {
         if (200..<300).contains(http.statusCode) || http.statusCode == 401 {
             return
         }
-        throw PikaAPIError.http(status: http.statusCode, code: PikaHTTP.errorCode(from: data))
+        throw Self.httpError(status: http.statusCode, data: data)
+    }
+
+    private static func httpError(status: Int, data: Data) -> PikaAPIError {
+        if status == 401 { return .unauthorized }
+        let body = PikaHTTP.errorBody(from: data)
+        return .http(
+            status: status,
+            code: body?.error,
+            state: body?.resolvedState,
+            reason: body?.resolvedReason,
+            message: body?.message
+        )
     }
 
     private func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {

@@ -15,16 +15,24 @@ struct RootView: View {
                 SignInView(model: app.signIn)
             case .needs:
                 if let needs = app.needs {
-                    NeedsView(model: needs)
+                    NeedsView(model: needs, initialRoutes: app.initialNeedsRoutes)
                 }
             }
-            if scenePhase != .active {
+            if showsPrivacyCover {
                 PrivacyCoverView()
             }
         }
         .onChange(of: scenePhase) { _, phase in
             app.scenePhaseChanged(phase)
         }
+    }
+
+    private var showsPrivacyCover: Bool {
+        PrivacyCoverPolicy.shouldCover(
+            isActive: scenePhase == .active,
+            isBackground: scenePhase == .background,
+            isAuthenticatingOwner: app.needs?.isAuthenticatingOwner ?? false
+        )
     }
 }
 

@@ -71,6 +71,8 @@ final class StandInServer: @unchecked Sendable {
     private var revokeStatus = 200
     private var authorizeDenied = false
     private var tokenOverride: String?
+    private var itemHandler: ((String, StandInRecordedRequest) -> StandInResponse)?
+    private var resolveHandler: ((String, StandInRecordedRequest) -> StandInResponse)?
 
     init(host: String, basePath: String = "", fixture: Data) {
         self.host = host
@@ -130,6 +132,18 @@ final class StandInServer: @unchecked Sendable {
         lock.unlock()
     }
 
+    func setItemHandler(_ handler: ((String, StandInRecordedRequest) -> StandInResponse)?) {
+        lock.lock()
+        self.itemHandler = handler
+        lock.unlock()
+    }
+
+    func setResolveHandler(_ handler: ((String, StandInRecordedRequest) -> StandInResponse)?) {
+        lock.lock()
+        self.resolveHandler = handler
+        lock.unlock()
+    }
+
     /// A session that goes through the stand-in and refuses cross-host redirects like the app.
     func guardedSession() -> URLSession {
         let configuration = URLSessionConfiguration.ephemeral
@@ -154,11 +168,11 @@ final class StandInServer: @unchecked Sendable {
         requests.append(recorded)
         lock.unlock()
 
-        let path = url.path
-        guard path.hasPrefix(basePath) else {
+        let encodedPath = URLComponents(url: url, resolvingAgainstBaseURL: false)?.percentEncodedPath ?? url.path
+        guard encodedPath.hasPrefix(basePath) else {
             return StandInResponse.json(404, ["error": "not_found"])
         }
-        let relative = String(path.dropFirst(basePath.count))
+        let relative = String(encodedPath.dropFirst(basePath.count))
         switch (method, relative) {
         case ("GET", "/auth/client/authorize"):
             return handleAuthorizeGet(url: url)
@@ -171,8 +185,54 @@ final class StandInServer: @unchecked Sendable {
         case ("DELETE", "/api/v1/auth/clients/self"):
             return handleRevoke(headers: headers)
         default:
+            if relative.hasPrefix("/api/v1/attention/") {
+                let tail = String(relative.dropFirst("/api/v1/attention/".count))
+                if method == "GET", !tail.isEmpty, !tail.contains("/") {
+                    let decoded = tail.removingPercentEncoding ?? tail
+                    return handleItemDetail(id: decoded, request: recorded)
+                }
+                if method == "POST", tail.hasSuffix("/resolve") {
+                    let rawId = String(tail.dropLast("/resolve".count))
+                    if !rawId.isEmpty, !rawId.contains("/") {
+                        let decoded = rawId.removingPercentEncoding ?? rawId
+                        return handleItemResolve(id: decoded, request: recorded)
+                    }
+                }
+            }
             return StandInResponse.json(404, ["error": "not_found"])
         }
+    }
+
+    private func handleItemDetail(id: String, request: StandInRecordedRequest) -> StandInResponse {
+        lock.lock()
+        let auth = request.headers["Authorization"] ?? request.headers["authorization"] ?? ""
+        let token = currentToken
+        let isRevoked = revoked
+        let handler = itemHandler
+        lock.unlock()
+        guard let token, !isRevoked, auth == "Bearer \(token)" else {
+            return StandInResponse.json(401, ["error": "unauthorized"])
+        }
+        guard let handler else {
+            return StandInResponse.json(404, ["error": "not_found"])
+        }
+        return handler(id, request)
+    }
+
+    private func handleItemResolve(id: String, request: StandInRecordedRequest) -> StandInResponse {
+        lock.lock()
+        let auth = request.headers["Authorization"] ?? request.headers["authorization"] ?? ""
+        let token = currentToken
+        let isRevoked = revoked
+        let handler = resolveHandler
+        lock.unlock()
+        guard let token, !isRevoked, auth == "Bearer \(token)" else {
+            return StandInResponse.json(401, ["error": "unauthorized"])
+        }
+        guard let handler else {
+            return StandInResponse.json(404, ["error": "not_found"])
+        }
+        return handler(id, request)
     }
 
     private func handleAuthorizeGet(url: URL) -> StandInResponse {

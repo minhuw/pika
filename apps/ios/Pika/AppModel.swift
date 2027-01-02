@@ -24,6 +24,10 @@ final class AppModel {
     var phase: Phase = .launching
     var signIn = SignInModel()
     var needs: NeedsModel?
+    var initialNeedsRoutes: [NeedsRoute] = []
+    var demoReviewShowDetails: Bool = false
+    var demoReviewExpandLongArgs: Bool = false
+    var demoReviewScrollToBottom: Bool = false
 
     private let tokenStore: TokenStore
     private let draftStore: any DraftStoring
@@ -35,6 +39,7 @@ final class AppModel {
     private let activeAddressKey = "pika.ios.activeAddress"
     private var activeAddress: ServerAddress?
     private var activeToken: String?
+    private var isNeedsBackgrounded = false
     private let demo: DemoConfiguration?
 
     init() {
@@ -62,8 +67,17 @@ final class AppModel {
     func scenePhaseChanged(_ phase: ScenePhase) {
         switch phase {
         case .active:
-            needs?.foreground()
-        case .inactive, .background:
+            if isNeedsBackgrounded {
+                isNeedsBackgrounded = false
+                needs?.foreground()
+            }
+        case .inactive:
+            if !(needs?.isAuthenticatingOwner ?? false) {
+                isNeedsBackgrounded = true
+                needs?.background()
+            }
+        case .background:
+            isNeedsBackgrounded = true
             needs?.background()
         @unknown default:
             break
@@ -120,6 +134,7 @@ final class AppModel {
         guard let address = activeAddress else { return }
         needs?.retire()
         sessions.clear()
+        initialNeedsRoutes = []
         if demo != nil {
             needs = nil
             activeAddress = nil
@@ -179,6 +194,10 @@ final class AppModel {
             sessionID: sessionID,
             loader: loader,
             draftStore: draftStore,
+            detailFetch: { [api] id in try await api.fetchAttentionItem(id: id) },
+            approveCall: { [api] id in try await api.approveApproval(id: id) },
+            denyCall: { [api] id in try await api.denyApproval(id: id) },
+            ownerAuth: DeviceOwnerAuthenticator(),
             clock: clock,
             onUnauthorized: { [weak self] id in
                 self?.signedOutByServer(address: address, sessionID: id)
@@ -186,6 +205,7 @@ final class AppModel {
         )
         activeAddress = address
         activeToken = token
+        initialNeedsRoutes = []
         needs = model
         phase = .needs
         model.foreground()
@@ -198,6 +218,7 @@ final class AppModel {
         defaults.removeObject(forKey: activeAddressKey)
         activeAddress = nil
         activeToken = nil
+        initialNeedsRoutes = []
         needs = nil
         signIn = SignInModel()
         signIn.addressText = address.baseString
@@ -240,6 +261,13 @@ final class AppModel {
             signIn.addressText = address.baseString
             signIn.message = String(localized: "Could not save the sign-in on this iPhone")
             signIn.messageIsError = true
+        case .approvalSummary, .approvalReviewAllowed, .approvalReviewFixture,
+             .approvalReviewRefused, .approvalReviewHidden, .approvalReviewTooLarge,
+             .approvalReviewNoPasscode, .approvalReviewOutcome, .approvalReviewLongHash,
+             .approvalReviewShowAll:
+            configureApprovalDemo(demo, address: address)
+        case .outcomes:
+            configureOutcomesDemo(address: address)
         case .list, .empty, .failed, .offline, .account, .emptyOffline, .questionBody, .failedDraft:
             let items: [AttentionItem]
             switch demo.state {
@@ -272,15 +300,18 @@ final class AppModel {
                 address: address,
                 loader: nil,
                 draftStore: draftStore,
+                ownerAuth: DemoOwnerAuthenticator(availability: .available(biometry: .faceID)),
                 fixedNowMs: fixedNowMs
             )
+            let prDetail = DemoFixtures.pullRequestAllowedDetail(nowMs: fixedNowMs)
             switch demo.state {
             case .list, .account:
                 model.seedDemo(
                     items: items,
                     loadState: .loaded,
                     updatedAt: updatedAt,
-                    openAccountOnAppear: demo.state == .account
+                    openAccountOnAppear: demo.state == .account,
+                    details: [prDetail.item.itemId: prDetail]
                 )
             case .empty:
                 model.seedDemo(items: [], loadState: .loaded, updatedAt: updatedAt)
@@ -312,9 +343,133 @@ final class AppModel {
             }
             activeAddress = address
             activeToken = "demo"
+            initialNeedsRoutes = []
             needs = model
             phase = .needs
         }
+    }
+
+    private func configureApprovalDemo(_ demo: DemoConfiguration, address: ServerAddress) {
+        let nowMs: Int64
+        let detail: AttentionItemDetailResponse
+        let route: NeedsRoute
+        let ownerAuth: any OwnerAuthenticating
+        var outcomes: [String: NeedsOutcomeRecord] = [:]
+
+        switch demo.state {
+        case .approvalSummary:
+            nowMs = DemoFixtures.localTimeMs(hour: 14, minute: 32)
+            detail = DemoFixtures.pullRequestAllowedDetail(nowMs: nowMs)
+            route = .approvalSummary(itemId: detail.item.itemId)
+            ownerAuth = DemoOwnerAuthenticator(availability: .available(biometry: .faceID))
+        case .approvalReviewAllowed:
+            nowMs = DemoFixtures.localTimeMs(hour: 14, minute: 32)
+            detail = DemoFixtures.pullRequestAllowedDetail(nowMs: nowMs)
+            route = .approvalReview(itemId: detail.item.itemId)
+            ownerAuth = DemoOwnerAuthenticator(availability: .available(biometry: .faceID))
+        case .approvalReviewFixture:
+            detail = DemoFixtures.openFixtureDetail(fixturePath: demo.fixturePath)
+            nowMs = (detail.call?.createdAt ?? detail.item.createdAt) + 30 * 60_000
+            route = .approvalReview(itemId: detail.item.itemId)
+            ownerAuth = DemoOwnerAuthenticator(availability: .available(biometry: .faceID))
+        case .approvalReviewRefused:
+            nowMs = DemoFixtures.localTimeMs(hour: 9, minute: 41)
+            detail = DemoFixtures.linearRefusedDetail(nowMs: nowMs)
+            route = .approvalReview(itemId: detail.item.itemId)
+            ownerAuth = DemoOwnerAuthenticator(availability: .available(biometry: .faceID))
+        case .approvalReviewHidden:
+            nowMs = DemoFixtures.localTimeMs(hour: 14, minute: 32)
+            detail = DemoFixtures.hiddenCharactersDetail(nowMs: nowMs)
+            route = .approvalReview(itemId: detail.item.itemId)
+            ownerAuth = DemoOwnerAuthenticator(availability: .available(biometry: .faceID))
+        case .approvalReviewTooLarge:
+            detail = DemoFixtures.tooLargeDetail(
+                fixturePath: demo.fixturePath,
+                nowMs: DemoFixtures.localTimeMs(hour: 14, minute: 32)
+            )
+            nowMs = (detail.call?.createdAt ?? detail.item.createdAt) + 30 * 60_000
+            route = .approvalReview(itemId: detail.item.itemId)
+            ownerAuth = DemoOwnerAuthenticator(availability: .available(biometry: .faceID))
+        case .approvalReviewNoPasscode:
+            nowMs = DemoFixtures.localTimeMs(hour: 14, minute: 32)
+            detail = DemoFixtures.localDocumentAllowedDetail(nowMs: nowMs)
+            route = .approvalReview(itemId: detail.item.itemId)
+            ownerAuth = DemoOwnerAuthenticator(availability: .noPasscode)
+        case .approvalReviewOutcome:
+            nowMs = DemoFixtures.localTimeMs(hour: 14, minute: 32)
+            detail = DemoFixtures.pullRequestAllowedDetail(nowMs: nowMs)
+            route = .approvalReview(itemId: detail.item.itemId)
+            ownerAuth = DemoOwnerAuthenticator(availability: .available(biometry: .faceID))
+            outcomes[detail.item.itemId] = NeedsOutcomeRecord(
+                item: detail.item,
+                outcome: ApprovalOutcome(
+                    kind: .cancelled,
+                    detail: "The settings of this tool changed after you were asked, so the approval was cancelled. The Bot may ask again."
+                )
+            )
+        case .approvalReviewLongHash:
+            nowMs = DemoFixtures.localTimeMs(hour: 14, minute: 32)
+            detail = DemoFixtures.longHashAndURLDetail(nowMs: nowMs)
+            route = .approvalReview(itemId: detail.item.itemId)
+            ownerAuth = DemoOwnerAuthenticator(availability: .available(biometry: .faceID))
+        case .approvalReviewShowAll:
+            nowMs = DemoFixtures.localTimeMs(hour: 14, minute: 32)
+            detail = DemoFixtures.longBodyShowAllDetail(nowMs: nowMs)
+            route = .approvalReview(itemId: detail.item.itemId)
+            ownerAuth = DemoOwnerAuthenticator(availability: .available(biometry: .faceID))
+        default:
+            return
+        }
+
+        demoReviewShowDetails = demo.showDetails
+        demoReviewExpandLongArgs = demo.expandAll
+        demoReviewScrollToBottom = demo.scrollBottom
+
+        let updatedAt = Date(timeIntervalSince1970: Double(nowMs) / 1000)
+        let model = NeedsModel(
+            address: address,
+            loader: nil,
+            draftStore: draftStore,
+            ownerAuth: ownerAuth,
+            fixedNowMs: nowMs
+        )
+        model.seedDemo(
+            items: [detail.item],
+            loadState: .loaded,
+            updatedAt: updatedAt,
+            details: [detail.item.itemId: detail],
+            outcomes: outcomes
+        )
+        activeAddress = address
+        activeToken = "demo"
+        initialNeedsRoutes = [route]
+        needs = model
+        phase = .needs
+    }
+
+    private func configureOutcomesDemo(address: ServerAddress) {
+        let nowMs = DemoFixtures.localTimeMs(hour: 14, minute: 32)
+        let expiredMs = DemoFixtures.localTimeMs(hour: 14, minute: 30)
+        let updatedAt = Date(timeIntervalSince1970: Double(nowMs) / 1000)
+        let records = DemoFixtures.outcomeRecords(nowMs: nowMs, expiredMs: expiredMs)
+        let model = NeedsModel(
+            address: address,
+            loader: nil,
+            draftStore: draftStore,
+            ownerAuth: DemoOwnerAuthenticator(availability: .available(biometry: .faceID)),
+            fixedNowMs: nowMs
+        )
+        model.seedDemo(
+            items: [],
+            loadState: .loaded,
+            updatedAt: updatedAt,
+            outcomes: Dictionary(uniqueKeysWithValues: records.map { ($0.item.itemId, $0) })
+        )
+        activeAddress = address
+        activeToken = "demo"
+        initialNeedsRoutes = []
+        needs = model
+        phase = .needs
     }
 
     private func demoNowMs(items: [AttentionItem]) -> Int64 {
@@ -336,17 +491,37 @@ struct DemoConfiguration: Sendable {
         case questionBody = "question-body"
         case failedSave = "failed-save"
         case failedDraft = "failed-draft"
+        case approvalSummary = "approval-summary"
+        case approvalReviewAllowed = "approval-review-allowed"
+        case approvalReviewFixture = "approval-review-fixture"
+        case approvalReviewRefused = "approval-review-refused"
+        case approvalReviewHidden = "approval-review-hidden"
+        case approvalReviewTooLarge = "approval-review-too-large"
+        case approvalReviewNoPasscode = "approval-review-no-passcode"
+        case approvalReviewOutcome = "approval-review-outcome"
+        case approvalReviewLongHash = "approval-review-long-hash"
+        case approvalReviewShowAll = "approval-review-show-all"
+        case outcomes
     }
 
     let state: State
     let fixturePath: String?
+    let showDetails: Bool
+    let expandAll: Bool
+    let scrollBottom: Bool
 
     static func fromEnvironment(_ environment: [String: String]) -> DemoConfiguration? {
         #if DEBUG
         guard let raw = environment["PIKA_IOS_DEMO"],
               let state = State(rawValue: raw)
         else { return nil }
-        return DemoConfiguration(state: state, fixturePath: environment["PIKA_IOS_FIXTURE_PATH"])
+        return DemoConfiguration(
+            state: state,
+            fixturePath: environment["PIKA_IOS_FIXTURE_PATH"],
+            showDetails: environment["PIKA_IOS_DEMO_SHOW_DETAILS"] == "1",
+            expandAll: environment["PIKA_IOS_DEMO_EXPAND_ALL"] == "1",
+            scrollBottom: environment["PIKA_IOS_DEMO_SCROLL_BOTTOM"] == "1"
+        )
         #else
         return nil
         #endif
@@ -363,8 +538,8 @@ struct DemoConfiguration: Sendable {
                 .deletingLastPathComponent()
                 .appendingPathComponent("item-question.json")
             if let data = FileManager.default.contents(atPath: url.path),
-               let envelope = try? JSONDecoder().decode(DemoItemEnvelope.self, from: data) {
-                return [envelope.item]
+               let detail = try? JSONDecoder().decode(AttentionItemDetailResponse.self, from: data) {
+                return [detail.item]
             }
         }
         return [
@@ -384,8 +559,497 @@ struct DemoConfiguration: Sendable {
     }
 }
 
-private struct DemoItemEnvelope: Decodable {
-    let item: AttentionItem
+private enum DemoFixtures {
+    static func localTimeMs(hour: Int, minute: Int) -> Int64 {
+        let calendar = Calendar.current
+        let date = calendar.date(bySettingHour: hour, minute: minute, second: 0, of: Date()) ?? Date()
+        return Int64(date.timeIntervalSince1970 * 1000)
+    }
+
+    static func pullRequestAllowedDetail(nowMs: Int64) -> AttentionItemDetailResponse {
+        let createdAt = nowMs - 22 * 3_600_000
+        let expiresAt = nowMs + 2 * 3_600_000
+        let item = AttentionItem(
+            itemId: "att-pull-request",
+            kind: AttentionKind.hostApproval,
+            source: "conv",
+            state: "open",
+            attentionSeq: 101,
+            convId: "cc_release",
+            botId: "bot_release",
+            toolName: "cloud_mcp_call",
+            title: "Create pull request on github",
+            body: "pika/pika, fix/relay-busy into main",
+            targetSummary: "Call remote MCP github/create_pull_request",
+            frozenPolicyTarget: .object([
+                "toolName": .string("cloud_mcp_call"),
+                "serverId": .string("github"),
+                "remoteToolName": .string("create_pull_request"),
+                "triggerKind": .string("owner_chat"),
+            ]),
+            createdAt: createdAt,
+            expiresAt: expiresAt,
+            botName: "Release Bot"
+        )
+        let bodyText = """
+        节点每次同步目录，都会把这台机器上所有 Agent 的状态清空，所以正在运行的也显示为空闲。
+        - Keep busy, title and model when the catalog is replaced
+        - Send project and title in the first hello
+        - 新增三个回归测试：同步前、同步中、断线重连
+        Fixes #812
+        """
+        let call = ApprovalCall(
+            approvalId: "att-pull-request",
+            conversationId: "cc_release",
+            botId: "bot_release",
+            toolName: "cloud_mcp_call",
+            state: "open",
+            createdAt: createdAt,
+            updatedAt: createdAt,
+            expiresAt: expiresAt,
+            complete: true,
+            argsBytes: 512,
+            args: .object([
+                "serverId": .string("github"),
+                "toolName": .string("create_pull_request"),
+                "arguments": .object([
+                    "owner": .string("pika"),
+                    "repo": .string("pika"),
+                    "head": .string("fix/relay-busy"),
+                    "base": .string("main"),
+                    "draft": .bool(false),
+                    "title": .string("fix(node): keep busy, title and model on catalog sync"),
+                    "body": .string(bodyText),
+                ]),
+            ]),
+            target: .object([
+                "toolName": .string("cloud_mcp_call"),
+                "serverId": .string("github"),
+                "remoteToolName": .string("create_pull_request"),
+                "triggerKind": .string("owner_chat"),
+            ]),
+            destination: ApprovalDestination(
+                serverId: "github",
+                url: "https://mcp.example.com/github",
+                query: false
+            ),
+            outcome: nil
+        )
+        return AttentionItemDetailResponse(
+            item: item,
+            call: call,
+            phoneApprove: PhoneApprove(allowed: true, code: nil)
+        )
+    }
+
+    static func linearRefusedDetail(nowMs: Int64) -> AttentionItemDetailResponse {
+        let createdAt = nowMs - 3_600_000
+        let expiresAt = nowMs + 23 * 3_600_000 + 19 * 60_000
+        let item = AttentionItem(
+            itemId: "att-linear-issue",
+            kind: AttentionKind.hostApproval,
+            source: "conv",
+            state: "open",
+            attentionSeq: 108,
+            convId: "cc_docs",
+            botId: "bot_wendang",
+            toolName: "cloud_mcp_call",
+            title: "Create issue on linear",
+            createdAt: createdAt,
+            expiresAt: expiresAt,
+            botName: "文档助手"
+        )
+        let call = ApprovalCall(
+            approvalId: "att-linear-issue",
+            conversationId: "cc_docs",
+            botId: "bot_wendang",
+            toolName: "cloud_mcp_call",
+            state: "open",
+            createdAt: createdAt,
+            updatedAt: createdAt,
+            expiresAt: expiresAt,
+            complete: true,
+            argsBytes: 210,
+            args: .object([
+                "serverId": .string("linear"),
+                "toolName": .string("create_issue"),
+                "arguments": .object([
+                    "team": .string("PIKA"),
+                    "title": .string("整理 0.12.1 的发布说明"),
+                    "description": .string("把已经合并的修复按模块分组。\n中文和英文各写一份，完成以后发到文档里。"),
+                ]),
+            ]),
+            target: .object([
+                "toolName": .string("cloud_mcp_call"),
+                "serverId": .string("linear"),
+                "remoteToolName": .string("create_issue"),
+                "triggerKind": .string("owner_schedule"),
+            ]),
+            destination: nil,
+            outcome: nil
+        )
+        return AttentionItemDetailResponse(
+            item: item,
+            call: call,
+            phoneApprove: PhoneApprove(allowed: false, code: "destination_not_recorded")
+        )
+    }
+
+    static func hiddenCharactersDetail(nowMs: Int64) -> AttentionItemDetailResponse {
+        let createdAt = nowMs - 15 * 60_000
+        let expiresAt = nowMs + 2 * 3_600_000
+        let item = AttentionItem(
+            itemId: "att-hidden-chars",
+            kind: AttentionKind.hostApproval,
+            source: "conv",
+            state: "open",
+            attentionSeq: 109,
+            convId: "cc_ops",
+            botId: "bot_ops",
+            toolName: "document_edit",
+            title: "Edit release_\u{202E}txt.sh",
+            createdAt: createdAt,
+            expiresAt: expiresAt,
+            botName: "Ops Bot"
+        )
+        let call = ApprovalCall(
+            approvalId: "att-hidden-chars",
+            conversationId: "cc_ops",
+            botId: "bot_ops",
+            toolName: "document_edit",
+            state: "open",
+            createdAt: createdAt,
+            updatedAt: createdAt,
+            expiresAt: expiresAt,
+            complete: true,
+            argsBytes: 148,
+            args: .object([
+                "documentId": .string("doc_release\u{200B}_notes"),
+                "summary": .string("Update checklist\u{0000} and run script"),
+                "content": .string("Check invoice_\u{202E}gpj.exe before shipping.\nZero width:\u{200B}hidden"),
+            ]),
+            target: .object([
+                "toolName": .string("document_edit"),
+                "documentId": .string("doc_release\u{200B}_notes"),
+                "triggerKind": .string("external_webhook"),
+            ]),
+            destination: nil,
+            outcome: nil
+        )
+        return AttentionItemDetailResponse(
+            item: item,
+            call: call,
+            phoneApprove: PhoneApprove(allowed: true, code: nil)
+        )
+    }
+
+    static func localDocumentAllowedDetail(nowMs: Int64) -> AttentionItemDetailResponse {
+        let createdAt = nowMs - 10 * 60_000
+        let expiresAt = nowMs + 3 * 3_600_000
+        let item = AttentionItem(
+            itemId: "att-doc-edit",
+            kind: AttentionKind.hostApproval,
+            source: "conv",
+            state: "open",
+            attentionSeq: 110,
+            convId: "cc_docs",
+            botId: "bot_wendang",
+            toolName: "document_edit",
+            title: "Edit Release notes",
+            createdAt: createdAt,
+            expiresAt: expiresAt,
+            botName: "文档助手"
+        )
+        let call = ApprovalCall(
+            approvalId: "att-doc-edit",
+            conversationId: "cc_docs",
+            botId: "bot_wendang",
+            toolName: "document_edit",
+            state: "open",
+            createdAt: createdAt,
+            updatedAt: createdAt,
+            expiresAt: expiresAt,
+            complete: true,
+            argsBytes: 112,
+            args: .object([
+                "documentId": .string("doc_release_notes"),
+                "summary": .string("Add phase 1 iOS approvals summary"),
+            ]),
+            target: .object([
+                "toolName": .string("document_edit"),
+                "documentId": .string("doc_release_notes"),
+                "triggerKind": .string("owner_chat"),
+            ]),
+            destination: nil,
+            outcome: nil
+        )
+        return AttentionItemDetailResponse(
+            item: item,
+            call: call,
+            phoneApprove: PhoneApprove(allowed: true, code: nil)
+        )
+    }
+
+    static func openFixtureDetail(fixturePath: String?) -> AttentionItemDetailResponse {
+        if let fixturePath {
+            let url = URL(fileURLWithPath: fixturePath)
+                .deletingLastPathComponent()
+                .appendingPathComponent("item-approval-open.json")
+            if let data = FileManager.default.contents(atPath: url.path),
+               let decoded = try? JSONDecoder().decode(AttentionItemDetailResponse.self, from: data) {
+                return decoded
+            }
+        }
+        return pullRequestAllowedDetail(nowMs: localTimeMs(hour: 14, minute: 32))
+    }
+
+    static func tooLargeDetail(fixturePath: String?, nowMs: Int64) -> AttentionItemDetailResponse {
+        if let fixturePath {
+            let url = URL(fileURLWithPath: fixturePath)
+                .deletingLastPathComponent()
+                .appendingPathComponent("item-approval-too-large.json")
+            if let data = FileManager.default.contents(atPath: url.path),
+               let decoded = try? JSONDecoder().decode(AttentionItemDetailResponse.self, from: data) {
+                return decoded
+            }
+        }
+        let item = AttentionItem(
+            itemId: "apr_3",
+            kind: AttentionKind.hostApproval,
+            source: "conv",
+            state: "open",
+            attentionSeq: 14,
+            convId: "cc_3",
+            botId: "bot_1",
+            toolName: "document_edit",
+            title: "Approve document_edit",
+            targetSummary: "Edit Notes.md",
+            createdAt: nowMs - 3_600_000,
+            expiresAt: nowMs + 2 * 3_600_000,
+            botName: "Mail Bot"
+        )
+        let call = ApprovalCall(
+            approvalId: "apr_3",
+            conversationId: "cc_3",
+            botId: "bot_1",
+            toolName: "document_edit",
+            state: "open",
+            createdAt: nowMs - 3_600_000,
+            updatedAt: nowMs - 3_600_000,
+            expiresAt: nowMs + 2 * 3_600_000,
+            complete: false,
+            argsBytes: 262_145,
+            args: nil,
+            target: nil,
+            destination: nil,
+            outcome: nil
+        )
+        return AttentionItemDetailResponse(
+            item: item,
+            call: call,
+            phoneApprove: PhoneApprove(allowed: false, code: "call_too_large")
+        )
+    }
+
+    static func longHashAndURLDetail(nowMs: Int64) -> AttentionItemDetailResponse {
+        let createdAt = nowMs - 18 * 60_000
+        let expiresAt = nowMs + 26 * 60_000
+        let item = AttentionItem(
+            itemId: "att-long-hash",
+            kind: AttentionKind.hostApproval,
+            source: "conv",
+            state: "open",
+            attentionSeq: 111,
+            convId: "cc_release",
+            botId: "bot_release",
+            toolName: "cloud_mcp_call",
+            title: "Create release tag on github",
+            createdAt: createdAt,
+            expiresAt: expiresAt,
+            botName: "Release Bot"
+        )
+        let call = ApprovalCall(
+            approvalId: "att-long-hash",
+            conversationId: "cc_release",
+            botId: "bot_release",
+            toolName: "cloud_mcp_call",
+            state: "open",
+            createdAt: createdAt,
+            updatedAt: createdAt,
+            expiresAt: expiresAt,
+            complete: true,
+            argsBytes: 342,
+            args: .object([
+                "serverId": .string("github"),
+                "toolName": .string("create_release_tag"),
+                "arguments": .object([
+                    "commit": .string("405611e908a2f7c1d3e9b4a56c7d8e9f01234567"),
+                    "endpoint": .string("https://mcp.example.com/github/organizations/pika-labs/repositories/pika-monorepo/releases/tags"),
+                    "tag": .string("v0.12.2-alpha.1"),
+                ]),
+            ]),
+            target: .object([
+                "toolName": .string("cloud_mcp_call"),
+                "serverId": .string("github"),
+                "remoteToolName": .string("create_release_tag"),
+                "triggerKind": .string("owner_chat"),
+            ]),
+            destination: ApprovalDestination(
+                serverId: "github",
+                url: "https://mcp.example.com/github/organizations/pika-labs/repositories/pika-monorepo/mcp",
+                query: false
+            ),
+            outcome: nil
+        )
+        return AttentionItemDetailResponse(
+            item: item,
+            call: call,
+            phoneApprove: PhoneApprove(allowed: true, code: nil)
+        )
+    }
+
+    static func longBodyShowAllDetail(nowMs: Int64) -> AttentionItemDetailResponse {
+        let createdAt = nowMs - 10 * 60_000
+        let expiresAt = nowMs + 2 * 3_600_000
+        let longPatch = (1...28).map { n in
+            "Entry \(n): Keep busy, title and model across catalog sync; commit 405611e908a2f7c1d3e9b4a56c7d8e9f01234567."
+        }.joined(separator: "\n")
+        let item = AttentionItem(
+            itemId: "att-show-all",
+            kind: AttentionKind.hostApproval,
+            source: "conv",
+            state: "open",
+            attentionSeq: 112,
+            convId: "cc_docs",
+            botId: "bot_release",
+            toolName: "document_edit",
+            title: "Edit Release changelog",
+            createdAt: createdAt,
+            expiresAt: expiresAt,
+            botName: "Release Bot"
+        )
+        let call = ApprovalCall(
+            approvalId: "att-show-all",
+            conversationId: "cc_docs",
+            botId: "bot_release",
+            toolName: "document_edit",
+            state: "open",
+            createdAt: createdAt,
+            updatedAt: createdAt,
+            expiresAt: expiresAt,
+            complete: true,
+            argsBytes: longPatch.utf8.count + 64,
+            args: .object([
+                "documentId": .string("doc_release_changelog"),
+                "patch": .string(longPatch),
+            ]),
+            target: .object([
+                "toolName": .string("document_edit"),
+                "documentId": .string("doc_release_changelog"),
+                "triggerKind": .string("owner_chat"),
+            ]),
+            destination: nil,
+            outcome: nil
+        )
+        return AttentionItemDetailResponse(
+            item: item,
+            call: call,
+            phoneApprove: PhoneApprove(allowed: true, code: nil)
+        )
+    }
+
+    static func outcomeRecords(nowMs: Int64, expiredMs: Int64) -> [NeedsOutcomeRecord] {
+        [
+            NeedsOutcomeRecord(
+                item: AttentionItem(
+                    itemId: "out-1-denied",
+                    kind: AttentionKind.hostApproval,
+                    attentionSeq: 1,
+                    title: "Delete environment on cloudflare",
+                    createdAt: nowMs - 50 * 60_000,
+                    botName: "Ops Bot"
+                ),
+                outcome: ApprovalOutcome(kind: .denied, detail: nil)
+            ),
+            NeedsOutcomeRecord(
+                item: AttentionItem(
+                    itemId: "out-2-expired",
+                    kind: AttentionKind.hostApproval,
+                    attentionSeq: 2,
+                    title: "Rerun workflow run on github",
+                    createdAt: nowMs - 40 * 60_000,
+                    expiresAt: expiredMs,
+                    botName: "Release Bot"
+                ),
+                outcome: ApprovalOutcome(kind: .expired(atMs: expiredMs), detail: nil)
+            ),
+            NeedsOutcomeRecord(
+                item: AttentionItem(
+                    itemId: "out-3-cancelled",
+                    kind: AttentionKind.hostApproval,
+                    attentionSeq: 3,
+                    title: "Send message on slack",
+                    createdAt: nowMs - 30 * 60_000,
+                    botName: "文档助手"
+                ),
+                outcome: ApprovalOutcome(kind: .cancelled, detail: "The Bot was paused. It did not run.")
+            ),
+            NeedsOutcomeRecord(
+                item: AttentionItem(
+                    itemId: "out-4-unknown",
+                    kind: AttentionKind.hostApproval,
+                    attentionSeq: 4,
+                    title: "Merge pull request on github",
+                    createdAt: nowMs - 20 * 60_000,
+                    botName: "Release Bot"
+                ),
+                outcome: ApprovalOutcome(kind: .resultUnknown, detail: "It may have run. The result is not known.")
+            ),
+            NeedsOutcomeRecord(
+                item: AttentionItem(
+                    itemId: "out-5-unconfirmed",
+                    kind: AttentionKind.hostApproval,
+                    attentionSeq: 5,
+                    title: "Edit Release notes",
+                    createdAt: nowMs - 10 * 60_000,
+                    botName: "Ops Bot"
+                ),
+                outcome: ApprovalOutcome(
+                    kind: .deliveryUnconfirmed(
+                        action: .approve,
+                        canRetryApprove: true,
+                        canRetryDeny: true,
+                        offersCheckAgain: true
+                    ),
+                    detail: nil
+                )
+            ),
+            NeedsOutcomeRecord(
+                item: AttentionItem(
+                    itemId: "out-6-approved",
+                    kind: AttentionKind.hostApproval,
+                    attentionSeq: 6,
+                    title: "Save deployment note to memory",
+                    createdAt: nowMs - 5 * 60_000,
+                    botName: "Release Bot"
+                ),
+                outcome: ApprovalOutcome(kind: .approved, detail: "The tool finished.")
+            ),
+        ]
+    }
+}
+
+private struct DemoOwnerAuthenticator: OwnerAuthenticating {
+    let availabilityState: OwnerAuthAvailability
+
+    init(availability: OwnerAuthAvailability) {
+        self.availabilityState = availability
+    }
+
+    func availability() -> OwnerAuthAvailability { availabilityState }
+    func authenticate(reason: String) async -> OwnerAuthResult {
+        availabilityState.isAvailable ? .authenticated : .noPasscode
+    }
 }
 
 private struct DemoDraftSaveError: Error {}

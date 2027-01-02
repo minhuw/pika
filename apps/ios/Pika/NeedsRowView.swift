@@ -6,6 +6,7 @@ struct NeedsRowView: View {
     let draft: String?
     let disabled: Bool
     let onChoose: (String) -> Void
+    var onOpen: (() -> Void)? = nil
 
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     private let theme = PikaTheme.current
@@ -19,6 +20,23 @@ struct NeedsRowView: View {
     }
 
     var body: some View {
+        Group {
+            if let onOpen {
+                Button(action: onOpen) {
+                    rowContent
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(Text(accessibilityLabel))
+                .accessibilityHint(Text("Opens approval summary"))
+            } else {
+                rowContent
+            }
+        }
+    }
+
+    private var rowContent: some View {
         Group {
             if stacked {
                 stackedLayout

@@ -65,6 +65,16 @@ public enum JSONValue: Codable, Equatable, Sendable {
         return nil
     }
 
+    public var boolValue: Bool? {
+        if case .bool(let value) = self { return value }
+        return nil
+    }
+
+    public var doubleValue: Double? {
+        if case .number(let value) = self { return value }
+        return nil
+    }
+
     public var objectValue: [String: JSONValue]? {
         if case .object(let value) = self { return value }
         return nil
@@ -80,12 +90,17 @@ public struct AttentionItem: Codable, Equatable, Sendable, Identifiable {
     public let state: String
     public let attentionSeq: Int64
     public let convId: String?
+    public let botId: String?
+    public let toolName: String?
     public let title: String?
     public let body: String?
+    public let targetSummary: String?
+    public let frozenPolicyTarget: JSONValue?
     public let metadata: JSONValue?
     public let resolution: String?
     public let createdAt: Int64
     public let expiresAt: Int64?
+    public let resolvedAt: Int64?
     public let botName: String?
 
     public var id: String { itemId }
@@ -97,12 +112,17 @@ public struct AttentionItem: Codable, Equatable, Sendable, Identifiable {
         state: String = "open",
         attentionSeq: Int64,
         convId: String? = nil,
+        botId: String? = nil,
+        toolName: String? = nil,
         title: String? = nil,
         body: String? = nil,
+        targetSummary: String? = nil,
+        frozenPolicyTarget: JSONValue? = nil,
         metadata: JSONValue? = nil,
         resolution: String? = nil,
         createdAt: Int64,
         expiresAt: Int64? = nil,
+        resolvedAt: Int64? = nil,
         botName: String? = nil
     ) {
         self.itemId = itemId
@@ -111,13 +131,245 @@ public struct AttentionItem: Codable, Equatable, Sendable, Identifiable {
         self.state = state
         self.attentionSeq = attentionSeq
         self.convId = convId
+        self.botId = botId
+        self.toolName = toolName
         self.title = title
         self.body = body
+        self.targetSummary = targetSummary
+        self.frozenPolicyTarget = frozenPolicyTarget
         self.metadata = metadata
         self.resolution = resolution
         self.createdAt = createdAt
         self.expiresAt = expiresAt
+        self.resolvedAt = resolvedAt
         self.botName = botName
+    }
+
+    /// Keeps the bot name the app already knows when a newer reply omits it (section E).
+    public func preservingBotName(from previous: AttentionItem) -> AttentionItem {
+        let current = botName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard current.isEmpty, let oldName = previous.botName else { return self }
+        return AttentionItem(
+            itemId: itemId,
+            kind: kind,
+            source: source,
+            state: state,
+            attentionSeq: attentionSeq,
+            convId: convId,
+            botId: botId,
+            toolName: toolName,
+            title: title,
+            body: body,
+            targetSummary: targetSummary,
+            frozenPolicyTarget: frozenPolicyTarget,
+            metadata: metadata,
+            resolution: resolution,
+            createdAt: createdAt,
+            expiresAt: expiresAt,
+            resolvedAt: resolvedAt,
+            botName: oldName
+        )
+    }
+}
+
+/// The frozen destination record of an approval call (section D): never carries a digest.
+public struct ApprovalDestination: Codable, Equatable, Sendable {
+    public let serverId: String?
+    public let url: String
+    public let query: Bool
+
+    public init(serverId: String? = nil, url: String, query: Bool = false) {
+        self.serverId = serverId
+        self.url = url
+        self.query = query
+    }
+}
+
+/// The `call` of `GET /api/v1/attention/:id` (section D). Never decodes or stores a tool result.
+public struct ApprovalCall: Codable, Equatable, Sendable {
+    public let approvalId: String
+    public let conversationId: String
+    public let botId: String?
+    public let toolName: String
+    public let state: String
+    public let createdAt: Int64
+    public let updatedAt: Int64
+    public let expiresAt: Int64
+    public let complete: Bool
+    public let argsBytes: Int
+    public let args: JSONValue?
+    public let target: JSONValue?
+    public let destination: ApprovalDestination?
+    public let outcome: String?
+
+    enum CodingKeys: String, CodingKey {
+        case approvalId
+        case conversationId
+        case botId
+        case toolName
+        case state
+        case createdAt
+        case updatedAt
+        case expiresAt
+        case complete
+        case argsBytes
+        case args
+        case target
+        case destination
+        case outcome
+    }
+
+    public init(
+        approvalId: String,
+        conversationId: String,
+        botId: String? = nil,
+        toolName: String,
+        state: String,
+        createdAt: Int64,
+        updatedAt: Int64,
+        expiresAt: Int64,
+        complete: Bool,
+        argsBytes: Int,
+        args: JSONValue? = nil,
+        target: JSONValue? = nil,
+        destination: ApprovalDestination? = nil,
+        outcome: String? = nil
+    ) {
+        self.approvalId = approvalId
+        self.conversationId = conversationId
+        self.botId = botId
+        self.toolName = toolName
+        self.state = state
+        self.createdAt = createdAt
+        self.updatedAt = updatedAt
+        self.expiresAt = expiresAt
+        self.complete = complete
+        self.argsBytes = argsBytes
+        self.args = args
+        self.target = target
+        self.destination = destination
+        self.outcome = outcome
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.approvalId = try container.decode(String.self, forKey: .approvalId)
+        self.conversationId = try container.decode(String.self, forKey: .conversationId)
+        self.botId = try container.decodeIfPresent(String.self, forKey: .botId)
+        self.toolName = try container.decode(String.self, forKey: .toolName)
+        self.state = try container.decode(String.self, forKey: .state)
+        self.createdAt = try container.decode(Int64.self, forKey: .createdAt)
+        self.updatedAt = try container.decode(Int64.self, forKey: .updatedAt)
+        self.expiresAt = try container.decode(Int64.self, forKey: .expiresAt)
+        // Section C: a missing `complete` counts as `false`.
+        self.complete = try container.decodeIfPresent(Bool.self, forKey: .complete) ?? false
+        self.argsBytes = try container.decodeIfPresent(Int.self, forKey: .argsBytes) ?? 0
+        self.args = try container.decodeIfPresent(JSONValue.self, forKey: .args)
+        self.target = try container.decodeIfPresent(JSONValue.self, forKey: .target)
+        self.destination = try container.decodeIfPresent(ApprovalDestination.self, forKey: .destination)
+        self.outcome = try container.decodeIfPresent(String.self, forKey: .outcome)
+    }
+}
+
+/// Server-computed phone approval verdict (`phoneApprove` in `GET /api/v1/attention/:id`).
+public struct PhoneApprove: Codable, Equatable, Sendable {
+    public let allowed: Bool
+    public let code: String?
+
+    public init(allowed: Bool, code: String? = nil) {
+        self.allowed = allowed
+        self.code = code
+    }
+}
+
+/// `GET /api/v1/attention/:id` reply (section D).
+public struct AttentionItemDetailResponse: Codable, Equatable, Sendable {
+    public let item: AttentionItem
+    public let call: ApprovalCall?
+    public let phoneApprove: PhoneApprove
+
+    public init(item: AttentionItem, call: ApprovalCall?, phoneApprove: PhoneApprove) {
+        self.item = item
+        self.call = call
+        self.phoneApprove = phoneApprove
+    }
+}
+
+/// `POST /api/v1/attention/:id/resolve` reply for `deny` on a `host_approval`.
+public struct DenyReply: Codable, Equatable, Sendable {
+    public let ok: Bool
+    public let command: String
+    public let approvalId: String
+    public let state: String
+    public let projRev: Int
+    public let transitioned: Bool
+
+    public init(
+        ok: Bool,
+        command: String,
+        approvalId: String,
+        state: String,
+        projRev: Int,
+        transitioned: Bool
+    ) {
+        self.ok = ok
+        self.command = command
+        self.approvalId = approvalId
+        self.state = state
+        self.projRev = projRev
+        self.transitioned = transitioned
+    }
+}
+
+/// Short `POST /api/v1/attention/:id/resolve` reply for `approve` (200 or 202).
+/// Never decodes or stores a tool result.
+public struct ApproveReply: Codable, Equatable, Sendable {
+    public let ok: Bool
+    public let approvalId: String
+    public let state: String
+    public let outcome: String?
+
+    public init(ok: Bool, approvalId: String, state: String, outcome: String? = nil) {
+        self.ok = ok
+        self.approvalId = approvalId
+        self.state = state
+        self.outcome = outcome
+    }
+}
+
+/// Error JSON envelope from Edge (`details.state`, `details.reason`) or `ConversationDO` (`state`).
+public struct PhoneErrorReply: Codable, Equatable, Sendable {
+    public struct Details: Codable, Equatable, Sendable {
+        public let state: String?
+        public let reason: String?
+
+        public init(state: String? = nil, reason: String? = nil) {
+            self.state = state
+            self.reason = reason
+        }
+    }
+
+    public let error: String
+    public let message: String?
+    public let state: String?
+    public let approvalId: String?
+    public let details: Details?
+
+    public var resolvedState: String? { state ?? details?.state }
+    public var resolvedReason: String? { details?.reason }
+
+    public init(
+        error: String,
+        message: String? = nil,
+        state: String? = nil,
+        approvalId: String? = nil,
+        details: Details? = nil
+    ) {
+        self.error = error
+        self.message = message
+        self.state = state
+        self.approvalId = approvalId
+        self.details = details
     }
 }
 

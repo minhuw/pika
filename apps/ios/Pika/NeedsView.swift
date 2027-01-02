@@ -1,31 +1,49 @@
 import SwiftUI
 
+enum NeedsRoute: Hashable {
+    case approvalSummary(itemId: String)
+    case approvalReview(itemId: String)
+}
+
 struct NeedsView: View {
     let model: NeedsModel
+
     @Environment(AppModel.self) private var app
     @State private var showAccount = false
+    @State private var path: [NeedsRoute]
     @ScaledMetric(relativeTo: .body) private var sheetHeight: CGFloat = 150
     private let theme = PikaTheme.current
 
+    init(model: NeedsModel, initialRoutes: [NeedsRoute] = []) {
+        self.model = model
+        self._path = State(initialValue: initialRoutes)
+    }
+
     var body: some View {
-        ZStack(alignment: .top) {
-            theme.paper.ignoresSafeArea()
-            if model.isFullScreenState {
-                centeredContent
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .ignoresSafeArea()
-                header
-            } else {
-                VStack(spacing: 0) {
+        NavigationStack(path: $path) {
+            ZStack(alignment: .top) {
+                theme.paper.ignoresSafeArea()
+                if model.isFullScreenState {
+                    centeredContent
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .ignoresSafeArea()
                     header
-                    if let banner = model.banner {
-                        bannerView(banner)
+                } else {
+                    VStack(spacing: 0) {
+                        header
+                        if let banner = model.banner {
+                            bannerView(banner)
+                        }
+                        if let draftError = model.draftError {
+                            draftErrorView(draftError)
+                        }
+                        listView
                     }
-                    if let draftError = model.draftError {
-                        draftErrorView(draftError)
-                    }
-                    listView
                 }
+            }
+            .toolbar(.hidden, for: .navigationBar)
+            .navigationDestination(for: NeedsRoute.self) { route in
+                destinationView(for: route)
             }
         }
         .task {
@@ -45,6 +63,62 @@ struct NeedsView: View {
             .presentationDragIndicator(.visible)
             .presentationCornerRadius(20)
             .presentationBackground(theme.sheet)
+        }
+    }
+
+    @ViewBuilder
+    private func destinationView(for route: NeedsRoute) -> some View {
+        switch route {
+        case .approvalSummary(let itemId):
+            if let approval = model.approvalModel(forID: itemId) {
+                ApprovalSummaryView(
+                    model: approval,
+                    isOffline: model.isOffline,
+                    onBack: { popRoute() },
+                    onReview: { path.append(.approvalReview(itemId: itemId)) }
+                )
+            } else {
+                missingApprovalView
+            }
+        case .approvalReview(let itemId):
+            if let approval = model.approvalModel(forID: itemId) {
+                ApprovalReviewView(
+                    model: approval,
+                    isOffline: model.isOffline,
+                    onBack: { popRoute() },
+                    initialShowDetails: app.demoReviewShowDetails,
+                    initialExpandLongArgs: app.demoReviewExpandLongArgs,
+                    scrollToBottomOnAppear: app.demoReviewScrollToBottom
+                )
+            } else {
+                missingApprovalView
+            }
+        }
+    }
+
+    private var missingApprovalView: some View {
+        VStack(spacing: 0) {
+            HStack {
+                CircleBackButton(action: { popRoute() })
+                Spacer()
+            }
+            .padding(.horizontal, 16)
+            .padding(.top, 4)
+            .padding(.bottom, 8)
+            Spacer()
+            Text("This item is gone")
+                .font(.body)
+                .foregroundStyle(theme.muted)
+            Spacer()
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(theme.paper.ignoresSafeArea())
+        .toolbar(.hidden, for: .navigationBar)
+    }
+
+    private func popRoute() {
+        if !path.isEmpty {
+            path.removeLast()
         }
     }
 
@@ -160,7 +234,8 @@ struct NeedsView: View {
 
     @ViewBuilder
     private var listView: some View {
-        if model.items.isEmpty {
+        let entries = model.displayEntries
+        if entries.isEmpty {
             GeometryReader { proxy in
                 ScrollView {
                     Text("Nothing needs you")
@@ -169,34 +244,54 @@ struct NeedsView: View {
                         .frame(maxWidth: .infinity, minHeight: proxy.size.height, alignment: .center)
                 }
                 .refreshable {
-                    await model.refresh()
+                    await model.pullToRefresh()
                 }
             }
         } else {
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 0) {
-                    ForEach(Array(model.items.enumerated()), id: \.element.itemId) { index, item in
-                        if index > 0 {
-                            Rectangle()
-                                .fill(theme.line)
-                                .frame(height: 1)
-                                .padding(.leading, 58)
-                                .padding(.trailing, 20)
-                        }
-                        NeedsRowView(
-                            item: item,
-                            nowMs: model.nowMs,
-                            draft: model.drafts[item.itemId],
-                            disabled: model.isOffline
-                        ) { option in
-                            model.choose(option: option, for: item)
+                    ForEach(Array(entries.enumerated()), id: \.element.id) { index, entry in
+                        switch entry {
+                        case .open(let item):
+                            if index > 0, case .open = entries[index - 1] {
+                                Rectangle()
+                                    .fill(theme.line)
+                                    .frame(height: 1)
+                                    .padding(.leading, 58)
+                                    .padding(.trailing, 20)
+                            }
+                            NeedsRowView(
+                                item: item,
+                                nowMs: model.nowMs,
+                                draft: model.drafts[item.itemId],
+                                disabled: model.isOffline,
+                                onChoose: { option in
+                                    model.choose(option: option, for: item)
+                                },
+                                onOpen: item.kind == AttentionKind.hostApproval
+                                    ? { path.append(.approvalSummary(itemId: item.itemId)) }
+                                    : nil
+                            )
+                        case .outcome(let record):
+                            NeedsOutcomeCardView(
+                                record: record,
+                                isChecking: model.checkingOutcomeIDs.contains(record.item.itemId),
+                                isOffline: model.isOffline,
+                                onCheckAgain: {
+                                    Task { await model.checkAgain(itemId: record.item.itemId) }
+                                },
+                                onOpen: record.item.kind == AttentionKind.hostApproval && !record.outcome.isTerminal
+                                    ? { path.append(.approvalReview(itemId: record.item.itemId)) }
+                                    : nil
+                            )
                         }
                     }
                 }
+                .padding(.top, entries.first.map { if case .outcome = $0 { return 6 } else { return 0 } } ?? 0)
                 .padding(.bottom, 24)
             }
             .refreshable {
-                await model.refresh()
+                await model.pullToRefresh()
             }
         }
     }

@@ -34,7 +34,7 @@ final class FixtureTests: XCTestCase {
                 XCTAssertFalse(decoded.items.isEmpty || decoded.attentionSeq == 0, "\(name)")
                 seen.insert(name)
             } else if name.hasPrefix("item-") {
-                let decoded = try JSONDecoder().decode(ItemDetailEnvelope.self, from: data)
+                let decoded = try JSONDecoder().decode(AttentionItemDetailResponse.self, from: data)
                 XCTAssertFalse(decoded.item.itemId.isEmpty, "\(name)")
                 XCTAssertFalse(decoded.item.kind.isEmpty, "\(name)")
                 seen.insert(name)
@@ -56,6 +56,7 @@ final class FixtureTests: XCTestCase {
             } else if name == "error-phone-cannot-approve" {
                 let decoded = try JSONDecoder().decode(PhoneErrorReply.self, from: data)
                 XCTAssertEqual(decoded.error, "phone_cannot_approve")
+                XCTAssertEqual(decoded.resolvedReason, "tool_not_allowed")
                 seen.insert(name)
             } else {
                 XCTFail("No type registered for fixture \(name)")
@@ -66,6 +67,8 @@ final class FixtureTests: XCTestCase {
             "attention-list-page",
             "item-question",
             "item-approval-open",
+            "item-approval-remote",
+            "item-approval-too-large",
             "deny",
             "answer",
             "approve-completed",
@@ -101,13 +104,28 @@ final class FixtureTests: XCTestCase {
                 var item = try XCTUnwrap(root["item"] as? [String: Any])
                 item["futureItemField"] = "ignored"
                 root["item"] = item
+                if var call = root["call"] as? [String: Any] {
+                    call["futureCallField"] = "ignored"
+                    call["result"] = ["secret": "NEVER_DECODED"]
+                    if var destination = call["destination"] as? [String: Any] {
+                        destination["digest"] = "deadbeef"
+                        call["destination"] = destination
+                    }
+                    root["call"] = call
+                }
+                if var phoneApprove = root["phoneApprove"] as? [String: Any] {
+                    phoneApprove["futureFlag"] = true
+                    root["phoneApprove"] = phoneApprove
+                }
                 rewritten = try JSONSerialization.data(withJSONObject: root)
-                let decoded = try JSONDecoder().decode(ItemDetailEnvelope.self, from: rewritten)
+                let decoded = try JSONDecoder().decode(AttentionItemDetailResponse.self, from: rewritten)
                 let plain = try JSONDecoder().decode(
-                    ItemDetailEnvelope.self,
+                    AttentionItemDetailResponse.self,
                     from: Data(contentsOf: url)
                 )
-                XCTAssertEqual(decoded.item, plain.item, "\(name)")
+                XCTAssertEqual(decoded, plain, "\(name)")
+                XCTAssertFalse(String(describing: decoded).contains("NEVER_DECODED"))
+                XCTAssertFalse(String(describing: decoded).contains("deadbeef"))
             } else if name == "deny" {
                 rewritten = try JSONSerialization.data(withJSONObject: root)
                 let decoded = try JSONDecoder().decode(DenyReply.self, from: rewritten)
@@ -122,10 +140,12 @@ final class FixtureTests: XCTestCase {
                 let plain = try JSONDecoder().decode(AnswerReply.self, from: Data(contentsOf: url))
                 XCTAssertEqual(decoded, plain, "\(name)")
             } else if name.hasPrefix("approve-") {
+                root["result"] = ["secret": "NEVER_DECODED"]
                 rewritten = try JSONSerialization.data(withJSONObject: root)
                 let decoded = try JSONDecoder().decode(ApproveReply.self, from: rewritten)
                 let plain = try JSONDecoder().decode(ApproveReply.self, from: Data(contentsOf: url))
                 XCTAssertEqual(decoded, plain, "\(name)")
+                XCTAssertFalse(String(describing: decoded).contains("NEVER_DECODED"))
             } else if name == "error-phone-cannot-approve" {
                 rewritten = try JSONSerialization.data(withJSONObject: root)
                 let decoded = try JSONDecoder().decode(PhoneErrorReply.self, from: rewritten)
@@ -139,21 +159,65 @@ final class FixtureTests: XCTestCase {
 
     func testItemFixturesCarryTheQuestionBodyAndApproval() throws {
         let question = try JSONDecoder().decode(
-            ItemDetailEnvelope.self,
+            AttentionItemDetailResponse.self,
             from: Data(contentsOf: fixturesDirectory.appendingPathComponent("item-question.json"))
         )
         XCTAssertEqual(question.item.kind, "bot_question")
         XCTAssertEqual(question.item.title, "Which inbox should I clean?")
         XCTAssertEqual(question.item.body, "Two inboxes match your rule.")
         XCTAssertEqual(question.item.options, ["Work", "Personal"])
+        XCTAssertNil(question.call)
+        XCTAssertFalse(question.phoneApprove.allowed)
+        XCTAssertEqual(question.phoneApprove.code, "approval_check_unavailable")
 
         let approval = try JSONDecoder().decode(
-            ItemDetailEnvelope.self,
+            AttentionItemDetailResponse.self,
             from: Data(contentsOf: fixturesDirectory.appendingPathComponent("item-approval-open.json"))
         )
         XCTAssertEqual(approval.item.kind, "host_approval")
         XCTAssertEqual(approval.item.title, "Call remote MCP github/create_issue")
         XCTAssertEqual(approval.item.body, "Create an issue in acme/web.")
+        XCTAssertEqual(approval.call?.destination?.serverId, "github")
+        XCTAssertEqual(approval.call?.destination?.url, "https://mcp.example.com/github")
+        XCTAssertEqual(approval.call?.destination?.query, false)
+        XCTAssertEqual(approval.call?.complete, true)
+        XCTAssertTrue(approval.phoneApprove.allowed)
+        XCTAssertNil(approval.phoneApprove.code)
+
+        let remote = try JSONDecoder().decode(
+            AttentionItemDetailResponse.self,
+            from: Data(contentsOf: fixturesDirectory.appendingPathComponent("item-approval-remote.json"))
+        )
+        XCTAssertNil(remote.call?.destination)
+        XCTAssertFalse(remote.phoneApprove.allowed)
+        XCTAssertEqual(remote.phoneApprove.code, "destination_not_recorded")
+
+        let tooLarge = try JSONDecoder().decode(
+            AttentionItemDetailResponse.self,
+            from: Data(contentsOf: fixturesDirectory.appendingPathComponent("item-approval-too-large.json"))
+        )
+        XCTAssertEqual(tooLarge.call?.complete, false)
+        XCTAssertEqual(tooLarge.call?.argsBytes, 262_145)
+        XCTAssertNil(tooLarge.call?.args)
+        XCTAssertEqual(tooLarge.phoneApprove.code, "call_too_large")
+    }
+
+    func testMissingCompleteCountsAsFalse() throws {
+        let raw = """
+        {
+          "approvalId": "apr_missing",
+          "conversationId": "cc_1",
+          "toolName": "document_edit",
+          "state": "open",
+          "createdAt": 1,
+          "updatedAt": 2,
+          "expiresAt": 3,
+          "argsBytes": 2,
+          "args": {}
+        }
+        """
+        let decoded = try JSONDecoder().decode(ApprovalCall.self, from: Data(raw.utf8))
+        XCTAssertFalse(decoded.complete)
     }
 
     func testAttentionListMatchesTheDrawnList() throws {
@@ -220,39 +284,10 @@ final class FixtureTests: XCTestCase {
     }
 }
 
-private struct ItemDetailEnvelope: Decodable {
-    let item: AttentionItem
-}
-
-private struct DenyReply: Decodable, Equatable {
-    let ok: Bool
-    let command: String
-    let approvalId: String
-    let state: String
-    let projRev: Int
-    let transitioned: Bool
-}
-
 private struct AnswerReply: Decodable, Equatable {
     let ok: Bool
     let attentionSeq: Int64
     let item: AttentionItem
-}
-
-private struct ApproveReply: Decodable, Equatable {
-    let ok: Bool
-    let approvalId: String
-    let state: String
-    let outcome: String?
-}
-
-private struct PhoneErrorReply: Decodable, Equatable {
-    let error: String
-    let details: PhoneErrorDetails?
-}
-
-private struct PhoneErrorDetails: Decodable, Equatable {
-    let reason: String?
 }
 
 private enum JSONDecoderFixtures {
