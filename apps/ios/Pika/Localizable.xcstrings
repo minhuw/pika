@@ -31,12 +31,32 @@
         }
       }
     },
+    "Answer" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Answer"
+          }
+        }
+      }
+    },
     "Answer draft: %@" : {
       "localizations" : {
         "en" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "Answer draft: %@"
+          }
+        }
+      }
+    },
+    "Answer, listening. Tap to stop and edit." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Answer, listening. Tap to stop and edit."
           }
         }
       }
@@ -141,6 +161,16 @@
         }
       }
     },
+    "Cancel" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Cancel"
+          }
+        }
+      }
+    },
     "Cancelled" : {
       "localizations" : {
         "en" : {
@@ -157,6 +187,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Check again"
+          }
+        }
+      }
+    },
+    "Chinese speech is not downloaded" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Chinese speech is not downloaded"
           }
         }
       }
@@ -187,6 +227,26 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Could not confirm sign-in. Check Connected apps in Settings on the web before trying again."
+          }
+        }
+      }
+    },
+    "Could not download" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Could not download"
+          }
+        }
+      }
+    },
+    "Could not hear you" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Could not hear you"
           }
         }
       }
@@ -351,6 +411,66 @@
         }
       }
     },
+    "Download" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Download"
+          }
+        }
+      }
+    },
+    "Downloading Chinese speech, %lld%%" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Downloading Chinese speech, %lld%%"
+          }
+        }
+      }
+    },
+    "Downloading English speech, %lld%%" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Downloading English speech, %lld%%"
+          }
+        }
+      }
+    },
+    "Downloading speech" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Downloading speech"
+          }
+        }
+      }
+    },
+    "English" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "English"
+          }
+        }
+      }
+    },
+    "English speech is not downloaded" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "English speech is not downloaded"
+          }
+        }
+      }
+    },
     "Enter a server address" : {
       "localizations" : {
         "en" : {
@@ -381,6 +501,16 @@
         }
       }
     },
+    "Finishing" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Finishing"
+          }
+        }
+      }
+    },
     "Hide details" : {
       "localizations" : {
         "en" : {
@@ -407,6 +537,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Loading call details…"
+          }
+        }
+      }
+    },
+    "Microphone access is off" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Microphone access is off"
           }
         }
       }
@@ -471,6 +611,16 @@
         }
       }
     },
+    "Offline. Could not download" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Offline. Could not download"
+          }
+        }
+      }
+    },
     "Offline. Could not load call details." : {
       "localizations" : {
         "en" : {
@@ -487,6 +637,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Offline. Updated at %@"
+          }
+        }
+      }
+    },
+    "Open Settings" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Open Settings"
           }
         }
       }
@@ -681,6 +841,66 @@
         }
       }
     },
+    "Speak your answer" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Speak your answer"
+          }
+        }
+      }
+    },
+    "Speak your answer, download needed" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Speak your answer, download needed"
+          }
+        }
+      }
+    },
+    "Speak your answer, microphone access is off" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Speak your answer, microphone access is off"
+          }
+        }
+      }
+    },
+    "Speak your answer, speech recognition is off" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Speak your answer, speech recognition is off"
+          }
+        }
+      }
+    },
+    "Speech recognition is off" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Speech recognition is off"
+          }
+        }
+      }
+    },
+    "Stop listening" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Stop listening"
+          }
+        }
+      }
+    },
     "The server address must use https" : {
       "localizations" : {
         "en" : {
@@ -761,6 +981,16 @@
         }
       }
     },
+    "Undo" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Undo"
+          }
+        }
+      }
+    },
     "Valid until" : {
       "localizations" : {
         "en" : {
@@ -781,12 +1011,32 @@
         }
       }
     },
+    "Write your answer" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Write your answer"
+          }
+        }
+      }
+    },
     "https://pika.example.com" : {
       "localizations" : {
         "en" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "https://pika.example.com"
+          }
+        }
+      }
+    },
+    "中文" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "中文"
           }
         }
       }

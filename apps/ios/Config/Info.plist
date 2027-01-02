@@ -22,6 +22,10 @@
 	<string>$(CURRENT_PROJECT_VERSION)</string>
 	<key>NSFaceIDUsageDescription</key>
 	<string>Pika uses Face ID to confirm before approving a call.</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>Pika turns your speech into the text of your answer, on this iPhone. The sound is not stored and not sent.</string>
+	<key>NSSpeechRecognitionUsageDescription</key>
+	<string>Pika recognises your speech on this iPhone to write your answer. The sound is not sent to Apple or to your server.</string>
 	<key>UILaunchScreen</key>
 	<dict/>
 	<key>UIRequiresFullScreen</key>

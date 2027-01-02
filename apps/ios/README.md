@@ -6,10 +6,11 @@ Needs you, shows the exact call behind an approval, and approves or denies it. B
 
 ## Layout
 
-- `Pika/` — SwiftUI app (`SignIn`, `Needs`, `ApprovalSummary`, `ApprovalReview`, `Account`, strings
-  in `Localizable.xcstrings`).
+- `Pika/` — SwiftUI app (`SignIn`, `Needs`, `ApprovalSummary`, `ApprovalReview`, `Account`,
+  `Speech/` on-device voice button and live source, strings in `Localizable.xcstrings`).
 - `PikaKit/` — Swift package without UI: JSON types, API, inbox loader, review formatting, hidden
-  character escaping, approval outcomes, Face ID / passcode gate, token store, drafts.
+  character escaping, approval outcomes, Face ID / passcode gate, on-device speech draft/language/
+  context-words/state machine, token store, drafts.
   The app target compiles `PikaKit/Sources/PikaKit` through a synchronized folder, so Xcode
   builds without package resolution; `Package.swift` provides the module for the tests.
 - `PikaKit/Tests/` — Mac tests (`swift test`, no signing).
@@ -70,8 +71,10 @@ Delete `/tmp/pika-ios-dd` when you are done with it.
 - Sign out: `DELETE <base>/api/v1/auth/clients/self`, then delete the token and drafts.
 
 `PikaKit/Tests/SignInTests.swift` runs the sign-in flow against a local stand-in; `FixtureTests.swift`,
-`InboxLoaderTests.swift`, `ReviewTests.swift`, `OutcomeTests.swift`, and `ApprovalModelTests.swift`
-cover fixtures, pagination, hidden/bidi characters, outcomes, and 3 s / 90 s polling.
+`InboxLoaderTests.swift`, `ReviewTests.swift`, `OutcomeTests.swift`, `ApprovalModelTests.swift`,
+`SpokenDraftTests.swift`, `SpeechLanguageTests.swift`, `ContextWordsTests.swift`, and
+`SpeechMachineTests.swift` cover fixtures, pagination, hidden/bidi characters, outcomes, 3 s / 90 s
+polling, and on-device voice input.
 
 ## Simulator demo states (Debug)
 
@@ -80,7 +83,10 @@ For screenshots and visual checks, the Debug app accepts `SIMCTL_CHILD_PIKA_IOS_
 `question-body`, `failed-save`, `failed-draft`, `approval-summary`, `approval-review-allowed`,
 `approval-review-fixture`, `approval-review-refused`, `approval-review-hidden`,
 `approval-review-too-large`, `approval-review-no-passcode`, `approval-review-outcome`,
-`approval-review-long-hash`, `approval-review-show-all`, and `outcomes`. It reads
+`approval-review-long-hash`, `approval-review-show-all`, `outcomes`, `speech-idle`,
+`speech-listening`, `speech-listening-long`, `speech-provisional`, `speech-finishing`,
+`speech-downloading`, `speech-download-failed`, `speech-permission-refused`, `speech-no-model`,
+`speech-failed`, and `speech-undo`. It reads
 `SIMCTL_CHILD_PIKA_IOS_FIXTURE_PATH` for the fixture file, plus optional
 `SIMCTL_CHILD_PIKA_IOS_DEMO_SHOW_DETAILS=1`, `SIMCTL_CHILD_PIKA_IOS_DEMO_EXPAND_ALL=1`, and
 `SIMCTL_CHILD_PIKA_IOS_DEMO_SCROLL_BOTTOM=1`.

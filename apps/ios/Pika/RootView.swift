@@ -17,6 +17,12 @@ struct RootView: View {
                 if let needs = app.needs {
                     NeedsView(model: needs, initialRoutes: app.initialNeedsRoutes)
                 }
+            case .speechDemo:
+                #if DEBUG
+                if let machine = app.speechDemoMachine {
+                    SpeechDemoView(machine: machine)
+                }
+                #endif
             }
             if showsPrivacyCover {
                 PrivacyCoverView()

@@ -19,11 +19,13 @@ final class AppModel {
         case launching
         case signIn
         case needs
+        case speechDemo
     }
 
     var phase: Phase = .launching
     var signIn = SignInModel()
     var needs: NeedsModel?
+    var speechDemoMachine: SpeechMachine?
     var initialNeedsRoutes: [NeedsRoute] = []
     var demoReviewShowDetails: Bool = false
     var demoReviewExpandLongArgs: Bool = false
@@ -268,6 +270,10 @@ final class AppModel {
             configureApprovalDemo(demo, address: address)
         case .outcomes:
             configureOutcomesDemo(address: address)
+        case .speechIdle, .speechListening, .speechListeningLong, .speechProvisional, .speechFinishing,
+             .speechDownloading, .speechDownloadFailed, .speechPermissionRefused, .speechNoModel,
+             .speechFailed, .speechUndo:
+            configureSpeechDemo(demo.state)
         case .list, .empty, .failed, .offline, .account, .emptyOffline, .questionBody, .failedDraft:
             let items: [AttentionItem]
             switch demo.state {
@@ -472,6 +478,102 @@ final class AppModel {
         phase = .needs
     }
 
+    private func configureSpeechDemo(_ state: DemoConfiguration.State) {
+        let machine = SpeechMachine(
+            source: DemoSpeechSource(),
+            question: SpeechQuestionContext(
+                botName: "Ops Bot",
+                title: "预览环境的保留时间，要不要从 14 天改成 7 天？",
+                body: "现在有 23 个预览环境，preview-rfc-008 再留一个月。"
+            ),
+            inboxBotNames: ["Release Bot", "文档助手"]
+        )
+        switch state {
+        case .speechIdle:
+            machine.seedDemo(
+                selectedLanguage: .chinese,
+                state: .ready,
+                draftText: "可以，从下周一开始。\npreview-rfc-008 再留一个月，\n我还要用。"
+            )
+        case .speechListening:
+            machine.seedDemo(
+                selectedLanguage: .chinese,
+                state: .listening,
+                draftText: "",
+                spokenDraft: SpokenDraft(before: "")
+            )
+        case .speechListeningLong:
+            let longExisting = (1...10).map { "第 \($0) 行：preview-rfc-008 需要继续保留，用于核对回调与回归测试。" }.joined(separator: "\n")
+            var spoken = SpokenDraft(before: longExisting + "\n")
+            spoken.apply(start: 0.0, end: 1.4, text: "其他环境改成 7 天自动清理", finalThrough: 0.0)
+            machine.seedDemo(
+                selectedLanguage: .chinese,
+                state: .listening,
+                draftText: spoken.text,
+                spokenDraft: spoken
+            )
+        case .speechProvisional:
+            var spoken = SpokenDraft(before: "可以，从下周一开始，\n")
+            spoken.apply(start: 0.0, end: 1.4, text: "preview-rfc-008 再留一个月", finalThrough: 0.0)
+            machine.seedDemo(
+                selectedLanguage: .chinese,
+                state: .listening,
+                draftText: spoken.text,
+                spokenDraft: spoken
+            )
+        case .speechFinishing:
+            var spoken = SpokenDraft(before: "可以，从下周一开始，\n")
+            spoken.apply(start: 0.0, end: 1.4, text: "preview-rfc-008 再留一个月", finalThrough: 0.0)
+            machine.seedDemo(
+                selectedLanguage: .chinese,
+                state: .finishing,
+                draftText: spoken.text,
+                spokenDraft: spoken
+            )
+        case .speechDownloading:
+            machine.seedDemo(
+                selectedLanguage: .chinese,
+                state: .downloading(.chinese, progress: 0.4),
+                draftText: "可以，从下周一开始。"
+            )
+        case .speechDownloadFailed:
+            machine.seedDemo(
+                selectedLanguage: .chinese,
+                state: .downloadFailed(.chinese, offline: true),
+                draftText: "可以，从下周一开始。"
+            )
+        case .speechPermissionRefused:
+            machine.seedDemo(
+                selectedLanguage: .chinese,
+                state: .noPermission(.microphone),
+                draftText: "可以，从下周一开始。"
+            )
+        case .speechNoModel:
+            machine.seedDemo(
+                selectedLanguage: .chinese,
+                state: .needsDownload(.chinese),
+                draftText: "可以，从下周一开始。"
+            )
+        case .speechFailed:
+            machine.seedDemo(
+                selectedLanguage: .chinese,
+                state: .failed,
+                draftText: "可以，从下周一开始。"
+            )
+        case .speechUndo:
+            machine.seedDemo(
+                selectedLanguage: .chinese,
+                state: .ready,
+                draftText: "可以，从下周一开始，preview-rfc-008 再留一个月。",
+                canUndo: true
+            )
+        default:
+            return
+        }
+        speechDemoMachine = machine
+        phase = .speechDemo
+    }
+
     private func demoNowMs(items: [AttentionItem]) -> Int64 {
         let newest = items.map(\.createdAt).max() ?? 1_767_364_320_000
         return newest + 6 * 60_000
@@ -502,6 +604,17 @@ struct DemoConfiguration: Sendable {
         case approvalReviewLongHash = "approval-review-long-hash"
         case approvalReviewShowAll = "approval-review-show-all"
         case outcomes
+        case speechIdle = "speech-idle"
+        case speechListening = "speech-listening"
+        case speechListeningLong = "speech-listening-long"
+        case speechProvisional = "speech-provisional"
+        case speechFinishing = "speech-finishing"
+        case speechDownloading = "speech-downloading"
+        case speechDownloadFailed = "speech-download-failed"
+        case speechPermissionRefused = "speech-permission-refused"
+        case speechNoModel = "speech-no-model"
+        case speechFailed = "speech-failed"
+        case speechUndo = "speech-undo"
     }
 
     let state: State
@@ -1049,6 +1162,20 @@ private struct DemoOwnerAuthenticator: OwnerAuthenticating {
     func availability() -> OwnerAuthAvailability { availabilityState }
     func authenticate(reason: String) async -> OwnerAuthResult {
         availabilityState.isAvailable ? .authenticated : .noPasscode
+    }
+}
+
+private struct DemoSpeechSource: SpeechSource {
+    func hasMicrophoneHardware() -> Bool { true }
+    func supportedLocales() async -> [Locale] { [Locale(identifier: "zh-CN"), Locale(identifier: "en-US")] }
+    func modelStatus(for locale: Locale) async -> SpeechModelStatus { .installed }
+    func requestPermission() async -> SpeechPermissionResult { .granted }
+    func downloadModel(for locale: Locale, onProgress: @escaping @Sendable (Double) -> Void) async throws {
+        onProgress(1.0)
+    }
+    func cancelDownload() async {}
+    func startRecognition(locale: Locale, contextWords: [String]) async throws -> any SpeechRecognitionSession {
+        throw SpeechStartError.failed
     }
 }
 

@@ -29,6 +29,7 @@ struct PikaTheme {
     let amberSoft: Color
     let blue: Color
     let blueGlyph: Color
+    let onBlue: Color
     let green: Color
     let greenGlyph: Color
     let red: Color
@@ -65,6 +66,7 @@ struct PikaTheme {
         ),
         blue: .pika(light: 0x1D4ED8, dark: 0x93C5FD),
         blueGlyph: .pika(light: 0x2563EB, dark: 0x60A5FA),
+        onBlue: .pika(light: 0xFFFFFF, dark: 0x0B0B0A),
         green: .pika(light: 0x11592B, dark: 0x86EFAC),
         greenGlyph: .pika(light: 0x15803D, dark: 0x4ADE80),
         red: .pika(light: 0x991F18, dark: 0xFFB4B4),
