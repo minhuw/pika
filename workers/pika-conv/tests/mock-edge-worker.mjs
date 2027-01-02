@@ -149,7 +149,10 @@ export default {
 		if (url.pathname.endsWith("/__internal/cloud-conv/ingest/batch")) {
 			const next =
 				state.ingestBatchResponses.length > 0 ? state.ingestBatchResponses.shift() : state.ingestBatchDefault;
-			if (next) return makeResponse(next, 200);
+			if (next) {
+				if (typeof next.delayMs === "number") await new Promise((r) => setTimeout(r, next.delayMs));
+				return makeResponse(next, 200);
+			}
 			const parsed = JSON.parse(body || "{}");
 			const streams = {};
 			for (const s of parsed.streams ?? []) {

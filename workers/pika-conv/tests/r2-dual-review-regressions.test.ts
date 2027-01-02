@@ -1588,4 +1588,55 @@ describe("R2 Dual-Review P1/P2 Regressions (Opus + Astra)", () => {
 		expect(remainingTables.alarm).toBeNull();
 		expect(remainingTables.tableCount).toBe(0);
 	});
+
+	it("waits for the purge when a caller joins an in-flight outbox flush (P2-03 join)", async () => {
+		const uid = "alice";
+		const convId = "cc_r2_purge410_join";
+		const nonce = "nonce-p203-join";
+		await initConv(uid, convId, { nonce });
+
+		const stub = typedEnv.CONVERSATION_DO.getByName(await deriveDoName(uid, convId));
+		await runInDurableObject(stub, async (_i, state) => {
+			const line = '{"type":"session","id":"sess-purge-join"}';
+			const w = utf8ByteLength(line) + 1;
+			state.storage.sql.exec(
+				`INSERT INTO host_archive_outbox (byte_offset, wire_bytes, line_utf8) VALUES (0, ?, ?)`,
+				w,
+				line,
+			);
+			state.storage.sql.exec(
+				`UPDATE host_archive_watermarks SET acked_offset = 0, next_byte_offset = ?, outbox_bytes = ? WHERE singleton = 1`,
+				w,
+				w,
+			);
+			state.storage.sql.exec(
+				`UPDATE host_meta SET state = 'active', init_check_at = NULL, archive_state = 'pending', next_archive_retry_at = NULL WHERE singleton = 1`,
+			);
+			await state.storage.setAlarm(Date.now() + 1_000);
+		});
+
+		await configureMockEdge({
+			ingestBatchResponses: [
+				{
+					status: 410,
+					delayMs: 250,
+					body: { error: "conversation_deleted", conversationId: convId, initNonce: nonce },
+				},
+			],
+		});
+
+		// A background flush is in flight; a second caller (the alarm) joins it and must also wait for the purge.
+		const creator = runInDurableObject(stub, async (instance: ConversationDO) => instance._runFlushForTest());
+		for (let i = 0; i < 100; i++) {
+			const reqs = (await (await typedEnv.PIKA_EDGE.fetch("https://pika-edge.internal/__test/requests")).json()) as {
+				requests: Array<{ url: string }>;
+			};
+			if (reqs.requests.some((r) => r.url.includes("/__internal/cloud-conv/ingest/batch"))) break;
+			await new Promise((r) => setTimeout(r, 5));
+		}
+		const joined = await runInDurableObject(stub, async (instance: ConversationDO) => instance._runFlushForTest());
+		expect(joined).toBe(true);
+		expect(await creator).toBe(true);
+		expect((await signedFetch(uid, convId, "GET", "/status")).status).toBe(404);
+	});
 });

@@ -561,6 +561,8 @@ export class ConversationDO extends DurableObject<Env> {
 	#pendingObservedTimes = new Map<number, number>();
 	#projectInFlight: Promise<void> | undefined;
 	#flushInFlight: Promise<void> | undefined;
+	/** The current flush plus the purge it confirms, so a caller joining a flush also waits for the purge. */
+	#flushOp: Promise<void> | undefined;
 	#sealInFlight = false;
 	#sealPendingCount = 0;
 	#sseHub: CloudSseHub | undefined;
@@ -983,6 +985,12 @@ export class ConversationDO extends DurableObject<Env> {
 			this.#historyAttempts = 0;
 			this.#historyNextAt = null;
 		}
+	}
+
+	/** Test helper: run one archive flush (and any purge it confirms) to completion; true if the object is purged. */
+	async _runFlushForTest(): Promise<boolean> {
+		await this.#runFlushSerialized(this.#lifecycleGen, this.#currentServiceBindingBudget());
+		return this.#purged;
 	}
 
 	/** Test helper: start one history pass in the background. */
@@ -4446,12 +4454,12 @@ export class ConversationDO extends DurableObject<Env> {
 	}
 
 	async #runFlushSerialized(gen: number, budget: ServiceBindingBudget): Promise<void> {
-		if (this.#flushInFlight) {
-			await this.#flushInFlight;
+		if (this.#flushOp) {
+			await this.#flushOp;
 			return;
 		}
 		let purgeConfirmed: PurgeConfirmedIdentity | undefined;
-		this.#flushInFlight = (async () => {
+		const flushInFlight = (async () => {
 			if (this.#purged || this.#lifecycleGen !== gen) return;
 			const db = this.#ensureDb();
 			const res = await flushArchiveOutbox({
@@ -4471,13 +4479,21 @@ export class ConversationDO extends DurableObject<Env> {
 			});
 			purgeConfirmed = res.purgeConfirmed;
 		})().finally(() => {
-			this.#flushInFlight = undefined;
+			if (this.#flushInFlight === flushInFlight) this.#flushInFlight = undefined;
 		});
-		await this.#flushInFlight;
-		// Execute purge AFTER `#flushInFlight` settles so `#executePurge()` NEVER self-waits on `#flushInFlight` (Astra P2-03)!
-		if (purgeConfirmed && !this.#purged && this.#lifecycleGen === gen) {
-			await this.#executePurge();
-		}
+		this.#flushInFlight = flushInFlight;
+		let op!: Promise<void>;
+		op = (async () => {
+			await flushInFlight;
+			// Execute purge AFTER `#flushInFlight` settles so `#executePurge()` NEVER self-waits on `#flushInFlight` (Astra P2-03)!
+			if (purgeConfirmed && !this.#purged && this.#lifecycleGen === gen) {
+				await this.#executePurge();
+			}
+		})().finally(() => {
+			if (this.#flushOp === op) this.#flushOp = undefined;
+		});
+		this.#flushOp = op;
+		await op;
 	}
 
 	/**
