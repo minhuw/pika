@@ -1507,6 +1507,7 @@ async fn phase_b_p1_6_chained_room_bot_agent_hops_propagate_and_hard_stop_at_4()
             "summary": "Agent A1 finished",
         }),
     );
+    h.clock.advance(catalog::AGENT_RESULT_WINDOW_MS);
     let wake_a1 = h
         .meta
         .read(|r| list_pending_cloud_agent_wakes(r, h.clock.now_ms(), 10))
@@ -2655,8 +2656,8 @@ async fn wait_retry_rotates_backs_off_and_arms_an_idle_alarm() {
                 "INSERT INTO cloud_agent_inbox (\
                     node_id, session_id, controller_gen, event_seq, conversation_id, bot_id, bot_epoch, \
                     human_hinted, handed_off, summary, payload_json, catalog_status, wake_status, \
-                    occurrence_id, usage_recorded, created_at, updated_at, last_attempt_at\
-                 ) VALUES ('node_rot','sess_rot',1,1,?1,?2,1,0,0,'done','{}','applied','pending','agent_ev:node_rot:sess_rot:1:1',0,?3,?3,NULL)",
+                    occurrence_id, usage_recorded, created_at, updated_at, last_attempt_at, event_type\
+                 ) VALUES ('node_rot','sess_rot',1,1,?1,?2,1,0,0,'done','{}','applied','pending','agent_ev:node_rot:sess_rot:1:1',0,?3,?3,NULL,'turn_failed')",
                 &[SqlVal::Text(conv_id.clone()), SqlVal::Text(bot_id.clone()), SqlVal::Int(wake_at)],
             )?;
             Ok(())

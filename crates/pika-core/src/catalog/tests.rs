@@ -1527,12 +1527,15 @@ fn cloud_agent_turn_bindings_and_three_sink_inbox_invariants() {
         assert_eq!(ledger.usd_micros, 2000);
         assert_eq!(ledger.tokens, 500);
 
-        // 4. Wake lifecycle transitions: pending -> wake_in_flight -> delivered
-        let pending = list_pending_cloud_agent_wakes(tx, 2_300, 10)?;
+        // 4. Wake lifecycle transitions: pending -> wake_in_flight -> delivered.
+        // A normal result waits until the oldest untried result of its chat is 15 s old.
+        assert!(list_pending_cloud_agent_wakes(tx, 2_300, 10)?.is_empty());
+        let due = 2_000 + AGENT_RESULT_WINDOW_MS;
+        let pending = list_pending_cloud_agent_wakes(tx, due, 10)?;
         assert_eq!(pending.len(), 1);
         assert_eq!(pending[0].event_seq, 2);
-        assert!(mark_cloud_agent_wake_in_flight_tx(tx, "node_auth", "sess_1", 1, 2, 2_300)?);
-        assert!(settle_cloud_agent_wake_tx(tx, "node_auth", "sess_1", 1, 2, "delivered", 2_400)?);
+        assert!(mark_cloud_agent_wake_in_flight_tx(tx, "node_auth", "sess_1", 1, 2, due)?);
+        assert!(settle_cloud_agent_wake_tx(tx, "node_auth", "sess_1", 1, 2, "delivered", due + 100)?);
         assert!(list_pending_cloud_agent_wakes(tx, 2_400, 10)?.is_empty());
 
         // 5. Pause drain status additively exposes acked_node_ids & known_node_ids

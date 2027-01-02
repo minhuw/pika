@@ -4163,10 +4163,20 @@ fn late_callback_after_begin_release_skips_wake_and_delete_allows_budget_record(
         .unwrap()
         .expect("replayed callback recorded");
     assert_eq!(replayed_row.wake_status, "pending");
-    assert_eq!(
+    assert!(
         meta.read(|r| catalog::list_pending_cloud_agent_wakes(r, clock.now_ms(), 10))
             .unwrap()
-            .len(),
+            .is_empty(),
+        "a normal result waits for the 15 s window"
+    );
+    assert_eq!(
+        meta.read(|r| catalog::list_pending_cloud_agent_wakes(
+            r,
+            clock.now_ms() + catalog::AGENT_RESULT_WINDOW_MS,
+            10
+        ))
+        .unwrap()
+        .len(),
         1
     );
     meta.tx(|tx| {
@@ -4655,9 +4665,13 @@ fn dropped_abort_release_barrier_self_heals_via_repair_alarm_and_resumes_callbac
     assert!(event.wake_enqueued);
     assert_eq!(event.row.wake_status, "pending");
     assert_eq!(
-        meta.read(|r| catalog::list_pending_cloud_agent_wakes(r, clock.now_ms(), 10))
-            .unwrap()
-            .len(),
+        meta.read(|r| catalog::list_pending_cloud_agent_wakes(
+            r,
+            clock.now_ms() + catalog::AGENT_RESULT_WINDOW_MS,
+            10
+        ))
+        .unwrap()
+        .len(),
         1
     );
 }

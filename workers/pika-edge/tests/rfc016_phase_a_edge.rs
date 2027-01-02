@@ -2299,8 +2299,8 @@ async fn scheduled_release_backoff_and_wake_guard() {
     assert!(!blocked_plan.scheduled_releases_due);
     assert_eq!(
         blocked_plan.next_alarm_ms,
-        Some(now_ms.saturating_add(catalog::CLOUD_SCHEDULED_RELEASE_BUSY_BACKOFF_MS)),
-        "guarded due row must arm a bounded 60s retry alarm, not every 5s tick"
+        Some(now_ms.saturating_add(catalog::AGENT_RESULT_WINDOW_MS)),
+        "the held Agent wake window (15s) is the earliest bounded retry, not every 5s tick"
     );
 
     // Once the wake settles, the AA row is due again.

@@ -46,7 +46,7 @@ pub use bot_items::{
     list_closed_bot_items, list_open_bot_items, update_bot_item_tx,
 };
 pub use bots::{
-    ATTENTION_CLOSED_MAX_ROWS, ATTENTION_CLOSED_PRUNE_BATCH_LIMIT, ATTENTION_CLOSED_RETENTION_MS,
+    AGENT_RESULT_WINDOW_MS, AgentWakeGroup, ATTENTION_CLOSED_MAX_ROWS, ATTENTION_CLOSED_PRUNE_BATCH_LIMIT, ATTENTION_CLOSED_RETENTION_MS,
     ATTENTION_ITEM_KINDS,
     ATTENTION_ITEM_PRIORITIES, ATTENTION_ITEM_SOURCES, ATTENTION_ITEM_STATES, AttentionClosedRow,
     AttentionItemRow, AttentionListFilter, AttentionUpsertOutcome, AttentionUpsertResult,
@@ -97,7 +97,8 @@ pub use bots::{
     next_cloud_abort_retry_after, next_relay_cloud_delivery_retry_after,
     next_relay_cloud_delivery_retry_at, next_schedule_claim_expiry_ms, next_wait_deadline_ms,
     open_or_coalesce_incident_attention_tx, pause_bot_tx, prune_attention_closed_tx,
-    next_delivery_retry_after_ms, record_bot_usage_tx, record_cloud_abort_attempt_tx,
+    next_delivery_retry_after_ms, claim_agent_wake_group_tx,
+    record_bot_usage_tx, record_cloud_abort_attempt_tx,
     record_cloud_agent_turn_binding_tx, record_schedule_claim_attempt_tx, record_wait_attempt_tx,
     record_node_bot_epoch_ack_tx, register_wait_tx, rename_bot_slug_tx, resolve_active_bot_by_slug,
     resolve_local_attention_item_tx, resume_bot_tx, revoke_bot_automation, revoke_bot_project,

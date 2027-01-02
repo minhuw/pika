@@ -1077,6 +1077,14 @@ pub fn agent_result_text(row: &CloudAgentInboxRow) -> String {
     text
 }
 
+/// The text of a group of Agent results: one part for each Agent, parted by an empty line.
+pub fn agent_results_text(rows: &[CloudAgentInboxRow]) -> String {
+    rows.iter()
+        .map(agent_result_text)
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
 /// Builds the `ConversationDO POST /__internal/admit` body for a waking `cloud_agent_inbox` row
 /// (`RFC-015` §4.4, `InternalAdmissionInbox.tla`).
 pub fn build_cloud_agent_wake_admit_body(

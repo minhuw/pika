@@ -268,6 +268,30 @@ pub fn answer_resolve_alarm_times(action: &str, now_ms: i64) -> (Option<i64>, Op
 /// pre-transaction watchdog).
 pub const ANSWER_RESOLVE_PRE_TX_ALARM_LEAD_MS: i64 = 30_000;
 
+/// Settles every row of a claimed Agent wake group with one status.
+pub fn settle_cloud_agent_wake_group_status_tx<M: pika_core::traits::Meta>(
+    meta: &M,
+    rows: &[pika_core::catalog::CloudAgentInboxRow],
+    status: &str,
+    now_ms: i64,
+) -> anyhow::Result<bool> {
+    meta.tx(|tx| {
+        let mut settled = false;
+        for row in rows {
+            settled |= pika_core::catalog::settle_cloud_agent_wake_tx(
+                tx,
+                &row.node_id,
+                &row.session_id,
+                row.controller_gen,
+                row.event_seq,
+                status,
+                now_ms,
+            )?;
+        }
+        Ok(settled)
+    })
+}
+
 /// Settles an owner-answer wake after a `ConversationDO POST /__internal/admit` attempt:
 /// `Delivered` -> `"delivered"`; `TransientRetry` before one hour after the answer -> `"pending"`;
 /// otherwise `"dead_letter"` and one `bot_failure` notice in the same transaction.
@@ -2025,14 +2049,14 @@ mod wasm_do {
         do_doc_batch_admit_resolve, do_doc_batch_recipient_resolve,
         find_persistent_schedule_conversation,
         format_cloud_agent_res_for_rpc, format_owner_assign_response,
-        alarm_after_ws_message, mailbox_alarm_ms, next_control_plane_retry_alarm_ms,
+        mailbox_alarm_ms, next_control_plane_retry_alarm_ms,
         plan_alarm_with_ws, prepare_cloud_agent_wake_admit_body,
         prepare_room_delivery_admit_body,
         prepare_wait_fired_admit_body, prepare_webhook_outbox_admit_body,
         request_search_busy_flush, resolve_room_logical_project_id,
         resolve_webhook_display_name, resolve_webhook_outbox_project_id,
-        retry_lagging_bot_epoch_syncs,
-        settle_cloud_agent_wake_after_admit_tx, settle_owner_answer_after_admit_tx,
+        retry_lagging_bot_epoch_syncs, should_arm_control_plane_alarm,
+        settle_cloud_agent_wake_group_status_tx, settle_owner_answer_after_admit_tx,
         settle_room_delivery_after_admit_tx_with_ws,
         settle_schedule_after_admit_tx_with_ws, settle_wait_after_admit_tx,
         settle_webhook_outbox_after_admit_tx_with_ws, validate_js_date_ms,
@@ -4558,39 +4582,58 @@ mod wasm_do {
                     .unwrap_or(true);
             }
 
-            // Drain pending `cloud_agent_inbox` wakes (`kind: "agent_event"`, `producer: "cloud_agent"`)
+            // Drain due `cloud_agent_inbox` wake groups (`kind: "agent_event"`, `producer: "cloud_agent"`)
             // into `ConversationDO POST /__internal/admit` (`RFC-015` §4.4, `InternalAdmissionInbox.tla`).
             let mut remaining_cloud_agent_wakes_due = counted_meta
                 .read(|r| Ok(!catalog::list_pending_cloud_agent_wakes(r, clock.now_ms(), 1)?.is_empty()))
                 .unwrap_or(false);
             if remaining_cloud_agent_wakes_due && cloud_conv_dispatch_available {
-                let pending_wakes = counted_meta
-                    .read(|r| catalog::list_pending_cloud_agent_wakes(r, clock.now_ms(), 16))
-                    .unwrap_or_default();
-                for wake_row in pending_wakes {
+                let mut groups = Vec::new();
+                for _ in 0..16 {
+                    let group = match counted_meta
+                        .tx(|tx| catalog::claim_agent_wake_group_tx(tx, clock.now_ms()))
+                    {
+                        Ok(group) => group,
+                        Err(e) => {
+                            console_warn!(
+                                "claim_agent_wake_group failed for uid={uid}: {e:#}"
+                            );
+                            None
+                        }
+                    };
+                    match group {
+                        Some(group) => groups.push(group),
+                        None => break,
+                    }
+                }
+                for group in groups {
+                    let wake_row = &group.rows[0];
                     let prep = counted_meta
-                        .read(|r| prepare_cloud_agent_wake_admit_body(r, &wake_row))
+                        .read(|r| prepare_cloud_agent_wake_admit_body(r, wake_row))
                         .unwrap_or(CloudAgentWakePrep::DeadLetter);
                     match prep {
                         CloudAgentWakePrep::SkipStaleOrPaused => {
-                            let _ = counted_meta.tx(|tx| {
-                                catalog::settle_cloud_agent_wake_tx(
-                                    tx,
-                                    &wake_row.node_id,
-                                    &wake_row.session_id,
-                                    wake_row.controller_gen,
-                                    wake_row.event_seq,
+                            if wake_row.node_id == catalog::OWNER_ANSWER_NODE {
+                                let _ = settle_cloud_agent_wake_group_status_tx(
+                                    &counted_meta,
+                                    &group.rows,
                                     "skipped",
                                     clock.now_ms(),
-                                )
-                            });
-                            if wake_row.node_id == catalog::OWNER_ANSWER_NODE
-                                && let Ok(Some(question)) = counted_meta
+                                );
+                                if let Ok(Some(question)) = counted_meta
                                     .read(|r| catalog::get_attention_item(r, &wake_row.session_id))
-                            {
-                                pika_backend::ws_hub::broadcast_attention_item(
-                                    &ws_transport,
-                                    &question,
+                                {
+                                    pika_backend::ws_hub::broadcast_attention_item(
+                                        &ws_transport,
+                                        &question,
+                                    );
+                                }
+                            } else {
+                                let _ = settle_cloud_agent_wake_group_status_tx(
+                                    &counted_meta,
+                                    &group.rows,
+                                    "skipped",
+                                    clock.now_ms(),
                                 );
                             }
                         }
@@ -4599,35 +4642,25 @@ mod wasm_do {
                                 let _ = settle_owner_answer_after_admit_tx(
                                     &counted_meta,
                                     Some(&ws_transport),
-                                    &wake_row,
+                                    wake_row,
                                     crate::cloud_edge::InternalAdmitSendOutcome::PermanentReject,
                                     clock.now_ms(),
                                 );
                             } else {
-                                let _ = counted_meta.tx(|tx| {
-                                    catalog::settle_cloud_agent_wake_tx(
-                                        tx,
-                                        &wake_row.node_id,
-                                        &wake_row.session_id,
-                                        wake_row.controller_gen,
-                                        wake_row.event_seq,
-                                        "dead_letter",
-                                        clock.now_ms(),
-                                    )
-                                });
+                                let _ = settle_cloud_agent_wake_group_status_tx(
+                                    &counted_meta,
+                                    &group.rows,
+                                    "dead_letter",
+                                    clock.now_ms(),
+                                );
                             }
                         }
-                        CloudAgentWakePrep::Ready { conv_id, body } => {
-                            let _ = counted_meta.tx(|tx| {
-                                catalog::mark_cloud_agent_wake_in_flight_tx(
-                                    tx,
-                                    &wake_row.node_id,
-                                    &wake_row.session_id,
-                                    wake_row.controller_gen,
-                                    wake_row.event_seq,
-                                    clock.now_ms(),
-                                )
-                            });
+                        CloudAgentWakePrep::Ready { conv_id, mut body } => {
+                            if group.rows.len() > 1 {
+                                body["content"] = serde_json::Value::String(
+                                    crate::cloud_edge::agent_results_text(&group.rows),
+                                );
+                            }
                             let outcome = crate::cloud_edge::wasm::send_internal_admit_to_conv(
                                 &self.env,
                                 &worker_cfg,
@@ -4641,15 +4674,26 @@ mod wasm_do {
                                 let _ = settle_owner_answer_after_admit_tx(
                                     &counted_meta,
                                     Some(&ws_transport),
-                                    &wake_row,
+                                    wake_row,
                                     outcome,
                                     clock.now_ms(),
                                 );
                             } else {
-                                let _ = settle_cloud_agent_wake_after_admit_tx(
+                                let status = match outcome {
+                                    crate::cloud_edge::InternalAdmitSendOutcome::Delivered => {
+                                        "delivered"
+                                    }
+                                    crate::cloud_edge::InternalAdmitSendOutcome::PermanentReject => {
+                                        "dead_letter"
+                                    }
+                                    crate::cloud_edge::InternalAdmitSendOutcome::TransientRetry => {
+                                        "pending"
+                                    }
+                                };
+                                let _ = settle_cloud_agent_wake_group_status_tx(
                                     &counted_meta,
-                                    &wake_row,
-                                    outcome,
+                                    &group.rows,
+                                    status,
                                     clock.now_ms(),
                                 );
                             }
@@ -5270,16 +5314,29 @@ mod wasm_do {
 
             // Arm immediate alarm when `cloud_agent.event` commits a pending wake, when `hello`
             // wakes a `node_online` Wait, when a `#room` `send` enqueues a Bot delivery, or the
-            // oldest mailbox message's expiry for a relay send.
+            // oldest mailbox message's expiry for a relay send. A held Agent result (15 s window)
+            // uses the next control-plane retry alarm instead of now.
             let alarm_at = counted_meta
-                .read(|r| {
-                    alarm_after_ws_message(
+                .read(|r| -> anyhow::Result<Option<i64>> {
+                    let now = clock.now_ms();
+                    if should_arm_control_plane_alarm(
                         r,
-                        clock.now_ms(),
+                        now,
                         is_cloud_agent_event,
                         is_node_hello,
                         is_relay_send,
-                    )
+                    )? {
+                        return Ok(Some(now));
+                    }
+                    if is_cloud_agent_event
+                        && let Some(at) = next_control_plane_retry_alarm_ms(r, now)?
+                    {
+                        return Ok(Some(at));
+                    }
+                    if is_relay_send {
+                        return pika_backend::ws_hub::next_relay_mailbox_expiry_ms(r);
+                    }
+                    Ok(None)
                 })
                 .ok()
                 .flatten();

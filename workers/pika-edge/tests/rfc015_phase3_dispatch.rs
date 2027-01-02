@@ -969,6 +969,8 @@ async fn ws_cloud_agent_event_three_sinks_ack_watermark_stale_epoch_and_wake_adm
     assert_eq!(ledger.tokens, 500);
 
     // 4. Prepare wake admit body for fresh seq=2 & test settlement transitions.
+    // A normal result waits until the oldest untried result of its chat is 15 s old.
+    h.clock.advance(catalog::AGENT_RESULT_WINDOW_MS);
     let pending = h
         .meta
         .read(|r| catalog::list_pending_cloud_agent_wakes(r, h.clock.now_ms(), 10))

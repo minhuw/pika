@@ -1547,6 +1547,51 @@ fn audit_19_v011_control_plane_query_plans() {
         );
     }
 
+    // 4b. Agent wake queue reads/claims use the partial wake index, never a full scan.
+    h.meta
+        .tx(|tx| {
+            tx.execute(
+                "INSERT INTO cloud_agent_inbox ( \
+                    node_id, session_id, controller_gen, event_seq, conversation_id, bot_id, bot_epoch, \
+                    human_hinted, handed_off, summary, payload_json, catalog_status, wake_status, \
+                    occurrence_id, usage_recorded, created_at, updated_at, last_attempt_at, event_type \
+                 ) VALUES ('node_plan','sess_plan',1,1,'cc_plan_wake','bot_1',1,0,0,'done','{}', \
+                    'applied','pending','agent_ev:node_plan:sess_plan:1:1',0,?1,?1,NULL,'turn_settled')",
+                &[SqlVal::Int(NOW_MS - 20_000)],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    rec.read(|r| {
+        let _ = catalog::list_pending_cloud_agent_wakes(r, NOW_MS, 16)?;
+        let _ = catalog::next_delivery_retry_after_ms(r, NOW_MS)?;
+        Ok(())
+    })
+    .unwrap();
+    rec.tx(|tx| {
+        let _ = catalog::claim_agent_wake_group_tx(tx, NOW_MS)?;
+        Ok(())
+    })
+    .unwrap();
+    let wake_reads = case(
+        "agent wake queue partial-index reads and claims",
+        rec.take(),
+        &[],
+        &[&[
+            allow(
+                "WHERE conversation_id IS ?1 AND wake_status IN ('pending', 'wake_in_flight')",
+                "USE TEMP B-TREE FOR ORDER BY",
+                "orders one conversation's waiting results by created_at after the conversation wake index",
+            ),
+            allow(
+                "FROM cloud_agent_inbox WHERE wake_status IN ('pending', 'wake_in_flight') AND (CASE",
+                "USE TEMP B-TREE FOR ORDER BY",
+                "orders due wakes by last_attempt_at, created_at over the partial wake index",
+            ),
+        ]],
+    );
+    wake_reads.check(&h.meta);
+
     // 5. Unified `attention_items` & `attention_closed` monotonic cursor queries (`RFC-016` Phase C).
     h.meta
         .tx(|tx| {

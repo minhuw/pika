@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::sql_params;
 use crate::traits::{MAX_SQL_INT, MetaRead, MetaReadExt, MetaTx, SqlVal};
+use crate::util::sha256_hex;
 
 use super::assert_row_bound;
 use super::cloud::{
@@ -854,6 +855,8 @@ pub fn compute_bot_pause_drain_status(
 pub const OWNER_ANSWER_NODE: &str = "@owner";
 /// An owner-answer wake still undelivered after this long is given up as `dead_letter`.
 pub const OWNER_ANSWER_GIVE_UP_MS: i64 = 3_600_000;
+/// A normal Agent result waits until the oldest untried result of its chat is this old.
+pub const AGENT_RESULT_WINDOW_MS: i64 = 15_000;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1305,6 +1308,14 @@ pub fn next_delivery_retry_after_ms(r: &dyn MetaRead, now_ms: i64) -> Result<Opt
     let wait_retry = retry_at_sql("updated_at");
     let wake_retry = retry_at_sql("created_at");
     let claim_retry = retry_at_sql("created_at");
+    let wake_window = format!(
+        "SELECT MIN(created_at) + {AGENT_RESULT_WINDOW_MS} FROM cloud_agent_inbox \
+         WHERE wake_status IN ('pending', 'wake_in_flight') AND last_attempt_at IS NULL \
+           AND conversation_id IS NOT NULL \
+           AND node_id != '{OWNER_ANSWER_NODE}' \
+           AND COALESCE(event_type, '') NOT IN ('turn_failed', 'handed_off', 'question_asked') \
+           AND created_at + {AGENT_RESULT_WINDOW_MS} > ?1"
+    );
     let queries = [
         format!(
             "SELECT MIN({wait_retry}) FROM waits \
@@ -1321,6 +1332,7 @@ pub fn next_delivery_retry_after_ms(r: &dyn MetaRead, now_ms: i64) -> Result<Opt
              WHERE status = 'dispatched' \
                AND last_attempt_at IS NOT NULL AND {claim_retry} > ?1"
         ),
+        wake_window,
     ];
     let mut earliest: Option<i64> = None;
     for sql in queries {
@@ -4406,12 +4418,32 @@ pub fn ingest_cloud_agent_event_tx(
     })
 }
 
+fn agent_wake_due_sql() -> String {
+    format!(
+        "(CASE \
+           WHEN last_attempt_at IS NOT NULL THEN last_attempt_at + {retry} <= ?1 \
+           WHEN conversation_id IS NULL OR node_id = ?3 \
+                OR COALESCE(event_type, '') IN ('turn_failed', 'handed_off', 'question_asked') \
+             THEN 1 \
+           ELSE EXISTS ( \
+             SELECT 1 FROM cloud_agent_inbox older \
+              WHERE older.conversation_id = cloud_agent_inbox.conversation_id \
+                AND older.wake_status IN ('pending', 'wake_in_flight') \
+                AND older.last_attempt_at IS NULL \
+                AND older.created_at + {window} <= ?1 \
+           ) \
+         END)",
+        retry = retry_delay_sql("created_at"),
+        window = AGENT_RESULT_WINDOW_MS,
+    )
+}
+
 pub fn list_pending_cloud_agent_wakes(
     r: &dyn MetaRead,
     now_ms: i64,
     limit: usize,
 ) -> Result<Vec<CloudAgentInboxRow>> {
-    let due = retry_due_sql("created_at");
+    let due = agent_wake_due_sql();
     r.query_map(
         &format!(
             "SELECT {} FROM {} \
@@ -4421,9 +4453,264 @@ pub fn list_pending_cloud_agent_wakes(
             CloudAgentInboxRow::COLS,
             CloudAgentInboxRow::TABLE,
         ),
-        sql_params!(now_ms, limit.clamp(1, 128) as i64),
+        sql_params!(now_ms, limit.clamp(1, 128) as i64, OWNER_ANSWER_NODE),
         CloudAgentInboxRow::from_row,
     )
+}
+
+/// A frozen group of `cloud_agent_inbox` wakes sent as one admission.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AgentWakeGroup {
+    pub occurrence_id: String,
+    pub rows: Vec<CloudAgentInboxRow>,
+}
+
+fn agent_wake_occurrence_id(row: &CloudAgentInboxRow) -> String {
+    row.occurrence_id.clone().unwrap_or_else(|| {
+        format!(
+            "agent_ev:{}:{}:{}:{}",
+            row.node_id, row.session_id, row.controller_gen, row.event_seq
+        )
+    })
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct AgentWakeGroupKey {
+    conversation_id: Option<String>,
+    trigger_kind: String,
+    target_doc_id: Option<String>,
+    target_room: Option<String>,
+    parent_hops: i64,
+    epoch: i64,
+}
+
+fn agent_wake_group_key(r: &dyn MetaRead, row: &CloudAgentInboxRow) -> Result<AgentWakeGroupKey> {
+    let binding = match get_cloud_agent_turn_binding(
+        r,
+        &row.node_id,
+        &row.session_id,
+        row.controller_gen,
+    )? {
+        Some(b) => Some(b),
+        None => get_latest_cloud_agent_turn_binding(
+            r,
+            &row.node_id,
+            &row.session_id,
+            row.controller_gen,
+        )?,
+    };
+    let (trigger_kind, target_doc_id, target_room, parent_hops, binding_epoch) = match binding {
+        Some(b) => (
+            b.trigger_kind,
+            b.target_doc_id,
+            b.target_room,
+            b.parent_hops,
+            b.bot_epoch,
+        ),
+        None => (String::new(), None, None, 0, None),
+    };
+    Ok(AgentWakeGroupKey {
+        conversation_id: row.conversation_id.clone(),
+        trigger_kind,
+        target_doc_id,
+        target_room,
+        parent_hops,
+        epoch: row.bot_epoch.or(binding_epoch).unwrap_or(0),
+    })
+}
+
+fn mark_cloud_agent_wake_in_flight_row_tx(
+    tx: &mut dyn MetaTx,
+    row: &CloudAgentInboxRow,
+    now_ms: i64,
+) -> Result<()> {
+    tx.execute(
+        "UPDATE cloud_agent_inbox \
+         SET wake_status = 'wake_in_flight', last_attempt_at = ?5, updated_at = ?5 \
+         WHERE node_id = ?1 AND session_id = ?2 AND controller_gen = ?3 AND event_seq = ?4 \
+           AND wake_status IN ('pending', 'wake_in_flight')",
+        sql_params!(
+            &row.node_id,
+            &row.session_id,
+            row.controller_gen,
+            row.event_seq,
+            now_ms,
+        ),
+    )?;
+    Ok(())
+}
+
+/// Claims the first due wake (or its whole frozen group) in one transaction: retries take every
+/// row with the group id; a never-held-back failure or hand-off takes the waiting results of its
+/// group (up to 8) along; owner answers and `question_asked` go alone; every other untried result
+/// joins its group (up to 8) once the oldest untried result of its chat is 15 s old. The group is
+/// frozen with `agent_group:<hash of the sorted old ids>` before the first send.
+pub fn claim_agent_wake_group_tx(
+    tx: &mut dyn MetaTx,
+    now_ms: i64,
+) -> Result<Option<AgentWakeGroup>> {
+    let Some(first) = list_pending_cloud_agent_wakes(tx, now_ms, 1)?
+        .into_iter()
+        .next()
+    else {
+        return Ok(None);
+    };
+    let first_occ = agent_wake_occurrence_id(&first);
+
+    // A retry of a frozen group takes all rows with this id.
+    if first_occ.starts_with("agent_group:") {
+        let rows: Vec<CloudAgentInboxRow> = tx.query_map(
+            &format!(
+                "SELECT {} FROM {} \
+                 WHERE occurrence_id = ?1 AND wake_status IN ('pending', 'wake_in_flight') \
+                 ORDER BY created_at ASC, node_id ASC, session_id ASC, \
+                          controller_gen ASC, event_seq ASC",
+                CloudAgentInboxRow::COLS,
+                CloudAgentInboxRow::TABLE,
+            ),
+            sql_params!(&first_occ),
+            CloudAgentInboxRow::from_row,
+        )?;
+        if rows.is_empty() {
+            return Ok(None);
+        }
+        for row in &rows {
+            tx.execute(
+                "UPDATE cloud_agent_inbox \
+                 SET wake_status = 'wake_in_flight', last_attempt_at = ?5, updated_at = ?5 \
+                 WHERE node_id = ?1 AND session_id = ?2 AND controller_gen = ?3 AND event_seq = ?4",
+                sql_params!(
+                    &row.node_id,
+                    &row.session_id,
+                    row.controller_gen,
+                    row.event_seq,
+                    now_ms,
+                ),
+            )?;
+        }
+        let mut updated = rows;
+        for row in &mut updated {
+            row.wake_status = "wake_in_flight".to_owned();
+            row.last_attempt_at = Some(now_ms);
+            row.updated_at = now_ms;
+        }
+        return Ok(Some(AgentWakeGroup {
+            occurrence_id: first_occ,
+            rows: updated,
+        }));
+    }
+
+    // A row that was tried before keeps its id and goes alone.
+    if first.last_attempt_at.is_some() {
+        mark_cloud_agent_wake_in_flight_row_tx(tx, &first, now_ms)?;
+        let mut row = first;
+        row.wake_status = "wake_in_flight".to_owned();
+        row.last_attempt_at = Some(now_ms);
+        row.updated_at = now_ms;
+        return Ok(Some(AgentWakeGroup {
+            occurrence_id: first_occ,
+            rows: vec![row],
+        }));
+    }
+
+    // Untried row: owner answers and question_asked go alone; failures and hand-offs take the
+    // waiting results of their group along; normal results join up to 8 waiting rows of the group.
+    let event_type = first.event_type.as_deref().unwrap_or("");
+    let goes_alone = first.node_id == OWNER_ANSWER_NODE || event_type == "question_asked";
+    let mut rows = if goes_alone {
+        vec![first.clone()]
+    } else {
+        let first_key = agent_wake_group_key(tx, &first)?;
+        let candidates: Vec<CloudAgentInboxRow> = tx.query_map(
+            &format!(
+                "SELECT {} FROM {} \
+                 WHERE conversation_id IS ?1 AND wake_status IN ('pending', 'wake_in_flight') \
+                   AND last_attempt_at IS NULL AND node_id != ?2 \
+                 ORDER BY created_at ASC, node_id ASC, session_id ASC, \
+                          controller_gen ASC, event_seq ASC",
+                CloudAgentInboxRow::COLS,
+                CloudAgentInboxRow::TABLE,
+            ),
+            sql_params!(first.conversation_id.clone(), OWNER_ANSWER_NODE),
+            CloudAgentInboxRow::from_row,
+        )?;
+        let mut selected = vec![first.clone()];
+        for candidate in candidates {
+            if selected.len() >= 8 {
+                break;
+            }
+            if candidate.node_id == first.node_id
+                && candidate.session_id == first.session_id
+                && candidate.controller_gen == first.controller_gen
+                && candidate.event_seq == first.event_seq
+            {
+                continue;
+            }
+            if candidate.event_type.as_deref() == Some("question_asked") {
+                continue;
+            }
+            if agent_wake_group_key(tx, &candidate)? != first_key {
+                continue;
+            }
+            selected.push(candidate);
+        }
+        selected.sort_by(|a, b| {
+            (
+                a.created_at,
+                &a.node_id,
+                &a.session_id,
+                a.controller_gen,
+                a.event_seq,
+            )
+                .cmp(&(
+                    b.created_at,
+                    &b.node_id,
+                    &b.session_id,
+                    b.controller_gen,
+                    b.event_seq,
+                ))
+        });
+        selected
+    };
+
+    let group_occurrence = if rows.len() > 1 {
+        let mut old_ids: Vec<String> = rows.iter().map(agent_wake_occurrence_id).collect();
+        old_ids.sort();
+        Some(format!(
+            "agent_group:{}",
+            sha256_hex(old_ids.join("\n").as_bytes())
+        ))
+    } else {
+        None
+    };
+    for row in &mut rows {
+        let occurrence = group_occurrence
+            .clone()
+            .unwrap_or_else(|| agent_wake_occurrence_id(row));
+        tx.execute(
+            "UPDATE cloud_agent_inbox \
+             SET occurrence_id = ?5, wake_status = 'wake_in_flight', \
+                 last_attempt_at = ?6, updated_at = ?6 \
+             WHERE node_id = ?1 AND session_id = ?2 AND controller_gen = ?3 AND event_seq = ?4",
+            sql_params!(
+                &row.node_id,
+                &row.session_id,
+                row.controller_gen,
+                row.event_seq,
+                &occurrence,
+                now_ms,
+            ),
+        )?;
+        row.occurrence_id = Some(occurrence);
+        row.wake_status = "wake_in_flight".to_owned();
+        row.last_attempt_at = Some(now_ms);
+        row.updated_at = now_ms;
+    }
+    let occurrence_id = group_occurrence.unwrap_or_else(|| agent_wake_occurrence_id(&rows[0]));
+    Ok(Some(AgentWakeGroup {
+        occurrence_id,
+        rows,
+    }))
 }
 
 pub fn mark_cloud_agent_wake_in_flight_tx(
