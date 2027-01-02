@@ -523,8 +523,56 @@ function openAttention(now: number): AttentionItem[] {
 			convId: "cc_ci_probe",
 			title: "Rotate SQLite snapshots weekly instead of nightly?",
 			body: "Snapshot directory grew to 18.4 GB on /var/lib/pika/backups overnight. Weekly rotation keeps three days of headroom.",
+			questions: [
+				{
+					question: "Rotate SQLite snapshots weekly instead of nightly?",
+					options: [
+						{ label: "Rotate weekly", detail: "Keeps three days of disk headroom without touching retention." },
+						{ label: "Raise disk limit to 32 GB", detail: "Keep nightly snapshots on the current volume." },
+						{ label: "Move backups to R2", detail: "Stream compressed snapshots off the host." },
+						{ label: "Keep nightly, alert at 90 %", detail: "No change unless disk usage climbs further." },
+					],
+				},
+			],
 		}),
-		item(13, 2 * MINUTE + 40 * SECOND, {
+		item(13, 6 * MINUTE, {
+			itemId: "att-dev-release-questions",
+			kind: "bot_question",
+			priority: "high",
+			botId: PIKA_DEV,
+			convId: HOME_CHAT,
+			title: "wrangler 4.61 导致异步测试时钟前进，先怎么处理？",
+			questions: [
+				{
+					question: "wrangler 4.61 导致异步测试时钟前进，先怎么处理？",
+					options: [
+						{ label: "固定在 4.60", detail: "先恢复 main 绿灯，下周再适配新时钟行为。" },
+						{ label: "升级到 4.61 并放宽窗口", detail: "把重放窗口测试放宽 5 秒，保留最新依赖。" },
+						{ label: "仅在 worker 测试使用假时钟", detail: "不改生产窗口，重写三条超时单测。" },
+						{ label: "暂缓升级并开追踪项", detail: "维持现状，等上游修复后再评估。" },
+					],
+				},
+				{
+					question: "Should the replay-window fix ship in rc2 or wait for 0.12.1?",
+					options: [
+						{ label: "Include in rc2", detail: "One-line margin fix, already tested on mac-studio." },
+						{ label: "Hold for 0.12.1", detail: "Keep rc2 frozen while desktop QA finishes." },
+						{ label: "Cut rc3 tonight", detail: "Bundle replay fix with Windows first-paint trace." },
+						{ label: "Cherry-pick to main only", detail: "Do not re-tag the release candidate." },
+					],
+				},
+				{
+					question: "已知问题文档发给桌面端 QA 之前，需要附带 Windows 首屏剖析日志吗？",
+					options: [
+						{ label: "附带脱敏摘要", detail: "只贴耗时分布和帧率，不包含本机路径。" },
+						{ label: "只发发布说明链接", detail: "等 gpu-dev 恢复后再补完整日志。" },
+						{ label: "附带完整 trace 文件", detail: "方便 QA 复现首屏卡顿位置。" },
+						{ label: "暂不发送，等今晚汇总", detail: "与压测报告一起发到群组。" },
+					],
+				},
+			],
+		}),
+		item(14, 2 * MINUTE + 40 * SECOND, {
 			itemId: "att-dev-release-notes",
 			kind: "doc_proposal",
 			source: "docs",

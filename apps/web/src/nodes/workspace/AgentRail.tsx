@@ -51,7 +51,7 @@ import { tip } from "../chrome/Tooltips";
 import { agentLabel, homePath, type NodeView } from "../client";
 import { type AgentInfo, type AttentionItem, type AttentionResolveRequest, type Checkout, sanitize, type TerminalInfo } from "../contract";
 import type { ActionId, PageCommands } from "../keys";
-import { countOpenAttention, isOpenAttentionItem } from "../useAttention";
+import { countOpenAttention, isOpenAttentionItem, type LostAttentionItem } from "../useAttention";
 import { AgentHoverCard } from "./AgentHoverCard";
 
 export { AgentHoverCard } from "./AgentHoverCard";
@@ -338,8 +338,11 @@ export interface AgentRailProps {
 	onPrefetchAgent?: (nodeId: string, agentId: string) => void;
 	telemetrySource?: AgentTelemetrySource | undefined;
 	attentionItems?: readonly AttentionItem[];
+	/** Closed items kept after a 409 conflict (lost answer or cancelled approval) until dismissed. */
+	lostAttention?: readonly LostAttentionItem[];
 	attentionLink?: { itemId: string; onReveal: () => void } | undefined;
 	onResolveAttention?: (itemId: string, req: AttentionResolveRequest) => unknown;
+	onForgetAttention?: (itemId: string) => void;
 	onAckAttention?: (attentionSeq: number) => unknown;
 	onOpenAttentionDocument?: (docId: string) => void;
 	onOpenAttentionBot?: (botId: string) => void;
@@ -1021,9 +1024,19 @@ export function AgentRail(props: AgentRailProps) {
 	const allAgents = useMemo(() => [...agents.values()], [agents]);
 	const botNameOf = useMemo(() => createBotNameLookup(props.bots), [props.bots]);
 	const [expandedAttentionId, setExpandedAttentionId] = useState<string | null>(null);
-	const { attentionLink, attentionItems } = props;
+	const { attentionLink, attentionItems, lostAttention } = props;
 	const openAttentionCount = useMemo(() => countOpenAttention(attentionItems ?? []), [attentionItems]);
 	const needsCount = inbox.layout.needs.length + inbox.layout.failed.length + openAttentionCount;
+	const prevLostIdsRef = useRef<ReadonlySet<string>>(new Set());
+	useEffect(() => {
+		const next = lostAttention ?? [];
+		const added = next.find((entry) => !prevLostIdsRef.current.has(entry.item.itemId));
+		prevLostIdsRef.current = new Set(next.map((entry) => entry.item.itemId));
+		if (added) {
+			setNeedsOpen(true);
+			setExpandedAttentionId(added.item.itemId);
+		}
+	}, [lostAttention]);
 	const recentsNeeds = prefs.view === "recents" && needsCount > 0;
 	const scrollRailTop = useCallback(() => {
 		if (list.current) list.current.scrollTop = 0;
@@ -1078,10 +1091,23 @@ export function AgentRail(props: AgentRailProps) {
 	useEffect(() => {
 		if (trimmedFilter) setQuietOpen(true);
 	}, [trimmedFilter]);
-	const visibleAttentionItems = useMemo(
-		() =>
-			(attentionItems ?? []).filter((item) => isOpenAttentionItem(item) && (!trimmedFilter || attentionMatchesFilter(item, trimmedFilter))),
-		[attentionItems, trimmedFilter],
+	const lostAttentionById = useMemo(
+		() => new Map((lostAttention ?? []).map((entry) => [entry.item.itemId, entry])),
+		[lostAttention],
+	);
+	const visibleAttentionItems = useMemo(() => {
+		const open = (attentionItems ?? []).filter(
+			(item) => isOpenAttentionItem(item) && (!trimmedFilter || attentionMatchesFilter(item, trimmedFilter)),
+		);
+		const openIds = new Set(open.map((item) => item.itemId));
+		const lostExtra = (lostAttention ?? [])
+			.filter((entry) => !openIds.has(entry.item.itemId) && (!trimmedFilter || attentionMatchesFilter(entry.item, trimmedFilter)))
+			.map((entry) => entry.item);
+		return [...open, ...lostExtra];
+	}, [attentionItems, lostAttention, trimmedFilter]);
+	const hasVisibleLost = useMemo(
+		() => visibleAttentionItems.some((item) => lostAttentionById.has(item.itemId) && !isOpenAttentionItem(item)),
+		[visibleAttentionItems, lostAttentionById],
 	);
 	const quietAgents = useMemo(
 		() =>
@@ -1117,6 +1143,7 @@ export function AgentRail(props: AgentRailProps) {
 			<AttentionSidebarRow
 				key={`attention:${item.itemId}`}
 				item={item}
+				lost={lostAttentionById.get(item.itemId)}
 				now={inbox.now}
 				expanded={expandedAttentionId === item.itemId}
 				onToggle={() => setExpandedAttentionId((cur) => (cur === item.itemId ? null : item.itemId))}
@@ -1124,6 +1151,7 @@ export function AgentRail(props: AgentRailProps) {
 					parent,
 					onReveal: attentionLink?.itemId === item.itemId ? attentionLink.onReveal : undefined,
 					onResolve: props.onResolveAttention,
+					onForget: props.onForgetAttention,
 					onAck: props.onAckAttention,
 					onOpenDocument: props.onOpenAttentionDocument,
 					onOpenBot: props.onOpenAttentionBot,
@@ -1272,7 +1300,7 @@ export function AgentRail(props: AgentRailProps) {
 					onSidebarBackgroundMenu(menuAtPointer(event));
 				}}
 			>
-				{needsOpen && (recentsNeeds ? null : needsCount > 0 ? <PinnedNeedsYou {...viewProps} /> : <NeedsYouEmpty />)}
+				{needsOpen && (recentsNeeds ? null : needsCount > 0 || hasVisibleLost ? <PinnedNeedsYou {...viewProps} /> : <NeedsYouEmpty />)}
 				{prefs.view === "workspace" ? (
 					<WorkspaceGroupView {...viewProps} />
 				) : prefs.view === "machine" ? (
@@ -1802,6 +1830,7 @@ function NeedsSection(
 	const open = Boolean(filter) || !prefs.collapsed.includes("needs");
 	const id = "section:needs";
 	const hasAttention = visibleAttentionItems.length > 0;
+	const openUnifiedCount = needs.length + visibleAttentionItems.filter(isOpenAttentionItem).length;
 	return (
 		<section aria-label={SECTION_LABELS.needs} data-rail-section="needs" className={cn("overflow-hidden ws-card", NEEDS_GROUND)}>
 			<Pressable
@@ -1814,7 +1843,7 @@ function NeedsSection(
 			>
 				<Chevron open={open} />
 				<span className="flex-1 truncate text-muted">{SECTION_LABELS.needs}</span>
-				<NeedsCount count={unified.length} />
+				{openUnifiedCount > 0 && <NeedsCount count={openUnifiedCount} />}
 			</Pressable>
 			{open && (
 				<div className="p-1">
@@ -1940,11 +1969,12 @@ function PinnedNeedsYou(props: ViewProps) {
 	const { shown, more } = useNeedsFold(unified, props.activeNeedKey);
 	if (unified.length === 0) return null;
 	const hasAttention = visibleAttentionItems.length > 0;
+	const openUnifiedCount = needs.length + visibleAttentionItems.filter(isOpenAttentionItem).length;
 	return (
 		<section aria-label="Needs you" className={NEEDS_GROUND} data-pinned-needs-you="">
 			<div className="flex h-7 items-center justify-between gap-2 px-2">
 				<span className="text-meta font-medium text-muted">Needs you</span>
-				<NeedsCount count={unified.length} />
+				{openUnifiedCount > 0 && <NeedsCount count={openUnifiedCount} />}
 			</div>
 			<ul id={more?.listId} className="mt-0.5 space-y-0.5">
 				{shown.map((entry) => {

@@ -31,6 +31,7 @@ import { formatMonoCountdown, isPairErrorCode, setMemoryPendingPair } from "../.
 import { AgentRail, type AgentRailProps, type RailAgent, type useInbox } from "../../nodes/workspace/AgentRail";
 import { BotsSidebar } from "../../nodes/workspace/BotsView";
 import { BrowserModeSidebar } from "../../nodes/workspace/BrowserModeSidebar";
+import type { LostAttentionItem } from "../../nodes/useAttention";
 import type { BotAttentionFeed } from "../../nodes/workspace/bots/botActivity";
 import { ConversationsSidebar } from "../../nodes/workspace/ConversationsView";
 import { DesktopModeSidebar, type DesktopSidebarNode } from "../../nodes/workspace/DesktopModeSidebar";
@@ -98,10 +99,12 @@ export interface WorkspaceSidebarProps {
 	onKillAgentOrTerminal: (key: string, confirm: boolean) => void;
 	onOpenWorkspaceChatroom: (workspace: WorkspaceSummary) => void;
 	attentionItems?: readonly AttentionItem[];
+	lostAttention?: readonly LostAttentionItem[];
 	/** The live feed itself, for the counts of the Bots. */
 	attention?: BotAttentionFeed;
 	attentionLink?: AgentRailProps["attentionLink"];
 	onResolveAttention?: (itemId: string, req: AttentionResolveRequest) => unknown;
+	onForgetAttention?: (itemId: string) => void;
 	onAckAttention?: (attentionSeq: number) => unknown;
 	onOpenAttentionDocument?: (docId: string) => void;
 	onOpenAttentionBot?: (botId: string) => void;
@@ -323,8 +326,10 @@ export function WorkspaceSidebar(props: WorkspaceSidebarProps) {
 					{...(props.onNeedsOpenSignalHandled ? { onNeedsOpenSignalHandled: props.onNeedsOpenSignalHandled } : {})}
 					telemetrySource={telemetrySource}
 					{...(props.attentionItems ? { attentionItems: props.attentionItems } : {})}
+					{...(props.lostAttention ? { lostAttention: props.lostAttention } : {})}
 					attentionLink={props.attentionLink}
 					{...(props.onResolveAttention ? { onResolveAttention: props.onResolveAttention } : {})}
+					{...(props.onForgetAttention ? { onForgetAttention: props.onForgetAttention } : {})}
 					{...(props.onAckAttention ? { onAckAttention: props.onAckAttention } : {})}
 					{...(props.onOpenAttentionDocument ? { onOpenAttentionDocument: thenClose(props.onOpenAttentionDocument) } : {})}
 					{...(props.onOpenAttentionBot ? { onOpenAttentionBot: thenClose(props.onOpenAttentionBot) } : {})}

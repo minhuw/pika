@@ -32,7 +32,13 @@ import type { AttentionResolveAction, AttentionResolveRequest, BotNeedRecord, Bo
 import type { UseAttentionResult } from "../../nodes/useAttention";
 import type { BotChatSpawnInput, BotDetailData, BotViewRecord } from "../../nodes/workspace/BotsView";
 import { resolveBotChatModelSelection } from "../../nodes/workspace/bots/BotChatTab";
-import { type BotSettingsTarget, canRunByHand, resolveHomeConversation, selectBotNeeds } from "../../nodes/workspace/bots/botActivity";
+import {
+	type BotSettingsTarget,
+	canRunByHand,
+	type NeedResolvePayload,
+	resolveHomeConversation,
+	selectBotNeeds,
+} from "../../nodes/workspace/bots/botActivity";
 import { normalizeBotRecord } from "../../nodes/workspace/bots/types";
 import type { ShellDomain } from "../../nodes/workspace/majorMode";
 import { type HarnessModelProvider, isThinkingLevel } from "../../nodes/workspace/modelPreferences";
@@ -136,8 +142,11 @@ type BotSelection = { kind: "home" } | { kind: "conversation"; convId: string } 
 const HOME: BotSelection = { kind: "home" };
 
 /** The words of the owner go where the action keeps them. */
-function resolveRequest(action: AttentionResolveAction, text: string | undefined): AttentionResolveRequest {
-	const words = text?.trim();
+function resolveRequest(action: AttentionResolveAction, payload: NeedResolvePayload | undefined): AttentionResolveRequest {
+	if (payload && typeof payload === "object") {
+		return { action, answers: [...payload.answers], from: payload.from };
+	}
+	const words = payload?.trim();
 	if (!words) return { action };
 	if (action === "deny") return { action, reason: words };
 	if (action === "answer") return { action, answers: [words], from: "bot_home" };
@@ -746,9 +755,9 @@ export function useBotsWorkspace({
 	);
 
 	const handleResolveNeed = useCallback(
-		async (botId: string, itemId: string, action: AttentionResolveAction, text?: string) => {
+		async (botId: string, itemId: string, action: AttentionResolveAction, payload?: NeedResolvePayload) => {
 			setError(null);
-			const request = resolveRequest(action, text);
+			const request = resolveRequest(action, payload);
 			const feed = attentionRef.current;
 			const known = detailsRef.current[botId]?.needs.find((need) => need.id === itemId);
 			const res = feed ? await feed.resolve(itemId, request) : await api.resolveAttention(itemId, request);
@@ -756,20 +765,27 @@ export function useBotsWorkspace({
 			const state =
 				item?.state ?? (action === "dismiss" ? "dismissed" : action === "deny" ? "denied" : action === "approve" ? "approved" : "resolved");
 			if (state === "open") return;
+			const answersText = item?.answers && item.answers.length > 0 ? item.answers.join(" · ") : undefined;
 			// A row of today's server has `state` beside `status`, and both have to say the same.
 			const closed = {
 				state,
 				status: state === "dismissed" || state === "denied" ? ("dismissed" as const) : ("resolved" as const),
-				resolution: item?.resolution ?? request.resolution ?? request.reason ?? known?.resolution ?? null,
+				resolution: answersText ?? item?.resolution ?? request.resolution ?? request.reason ?? known?.resolution ?? null,
 				...(item?.questions ? { questions: item.questions } : {}),
 				...(item?.answers ? { answers: item.answers } : {}),
 				...(item?.answeredFrom ? { answeredFrom: item.answeredFrom } : {}),
+				...(item?.delivery ? { delivery: item.delivery } : {}),
 				resolvedAt: item?.resolvedAt ?? Date.now(),
 			};
-			patchDetail(botId, (prev) => ({
-				...prev,
-				needs: prev.needs.map((need) => (need.id === itemId ? { ...need, ...closed } : need)),
-			}));
+			patchDetail(botId, (prev) => {
+				const exists = prev.needs.some((need) => need.id === itemId);
+				const needs = exists
+					? prev.needs.map((need) => (need.id === itemId ? { ...need, ...closed } : need))
+					: item
+						? ([{ ...item, id: item.itemId, ...closed } as unknown as BotNeedRecord, ...prev.needs] as readonly BotNeedRecord[])
+						: prev.needs;
+				return { ...prev, needs };
+			});
 			// One item less, whatever part of them this page holds. The next answer of the server brings its own count.
 			setBots((list) =>
 				list.map((bot) => (bot.id === botId ? { ...bot, openNeedsCount: Math.max(0, (bot.openNeedsCount ?? 0) - 1) } : bot)),

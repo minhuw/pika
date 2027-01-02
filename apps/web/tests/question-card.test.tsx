@@ -67,7 +67,7 @@ describe("QuestionCard", () => {
 		expect(main.getAttribute("aria-checked")).toBe("true");
 		expect(main.hasAttribute("data-checked")).toBe(true);
 
-		const otherInput = container.querySelector<HTMLInputElement>("[data-ask-user-other-input='q1']")!;
+		const otherInput = container.querySelector<HTMLTextAreaElement>("[data-ask-user-other-input='q1']")!;
 		fireEvent.change(otherInput, { target: { value: "release-1" } });
 		expect(read()).toMatchObject({ selected: [], otherActive: true, otherText: "release-1" });
 		expect(main.getAttribute("aria-checked")).toBe("false");
@@ -121,7 +121,7 @@ describe("QuestionCard", () => {
 
 		const main = container.querySelector<HTMLElement>("[data-ask-user-option='main']")!;
 		const otherToggle = container.querySelector<HTMLElement>("[data-ask-user-other-toggle]")!;
-		const otherInput = container.querySelector<HTMLInputElement>("[data-ask-user-other-input='q1']")!;
+		const otherInput = container.querySelector<HTMLTextAreaElement>("[data-ask-user-other-input='q1']")!;
 
 		fireEvent.click(main);
 		expect(main.getAttribute("tabindex")).toBe("0");

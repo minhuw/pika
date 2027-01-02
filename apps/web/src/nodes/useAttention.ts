@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { ApiError, type AttentionAckResponse, type AttentionResolveResponse, type PikaApi } from "../lib/api";
+import { ApiError, type AttentionAckResponse, type AttentionResolveResponse, apiErrorCode, type PikaApi } from "../lib/api";
 import type { NodesClient } from "./client";
 import {
 	type AttentionItem,
@@ -237,10 +237,108 @@ export interface UseAttentionOptions {
 	kind?: AttentionItemKind;
 }
 
+export interface LostAttentionItem {
+	readonly item: AttentionItem;
+	/** Server error code (e.g. `already_answered`, `already_resolved`, `destination_changed`, `destination_not_recorded`). */
+	readonly code?: string;
+	/** Server message to display on the kept row (e.g. why a host approval was cancelled). */
+	readonly message?: string;
+}
+
+const LOST_APPROVAL_STATES: ReadonlySet<string> = new Set(["cancelled", "denied", "expired"]);
+const LOST_KINDS: ReadonlySet<string> = new Set(["bot_question", "agent_question", "host_approval"]);
+
+export function isLostApprovalState(state: string | undefined): boolean {
+	return Boolean(state && LOST_APPROVAL_STATES.has(state));
+}
+
+export function lostApprovalStateLabel(state: string | undefined): string {
+	switch (state) {
+		case "denied":
+			return "Denied";
+		case "expired":
+			return "Expired";
+		default:
+			return "Cancelled";
+	}
+}
+
+function conflictItemFromError(error: unknown): AttentionItem | null {
+	if (!(error instanceof ApiError) || error.status !== 409) return null;
+	const body = error.body && typeof error.body === "object" ? (error.body as Record<string, unknown>) : undefined;
+	const details = body?.details && typeof body.details === "object" ? (body.details as Record<string, unknown>) : undefined;
+	const rawItem = details?.item;
+	if (rawItem && typeof rawItem === "object" && typeof (rawItem as { itemId?: unknown }).itemId === "string") {
+		return rawItem as AttentionItem;
+	}
+	return null;
+}
+
+/**
+ * Extracts a `lost` entry from a `409` resolve failure:
+ * - Only questions (`bot_question`, `agent_question`) and `host_approval` enter `lost`.
+ * - For `action === "approve"`, every `409` whose state is `cancelled`, `denied`, or `expired` is kept with the server message.
+ */
+export function lostFromResolveError(
+	error: unknown,
+	previous: AttentionItem | undefined,
+	itemId: string,
+	action?: AttentionResolveRequest["action"],
+): LostAttentionItem | null {
+	if (!(error instanceof ApiError) || error.status !== 409) return null;
+	const code = apiErrorCode(error);
+	const body = error.body && typeof error.body === "object" ? (error.body as Record<string, unknown>) : undefined;
+	const details = body?.details && typeof body.details === "object" ? (body.details as Record<string, unknown>) : undefined;
+	const rawItem = conflictItemFromError(error);
+	const serverMessage = typeof body?.message === "string" && body.message.trim() ? body.message.trim() : error.message;
+	if (rawItem) {
+		if (!LOST_KINDS.has(rawItem.kind)) return null;
+		return {
+			item: rawItem,
+			...(code ? { code } : {}),
+			...(serverMessage ? { message: serverMessage } : {}),
+		};
+	}
+	const rawState =
+		typeof body?.state === "string" ? body.state : typeof details?.state === "string" ? details.state : undefined;
+	const isApproval = previous ? previous.kind === "host_approval" : action === "approve";
+	if (action === "approve" && isApproval && rawState && LOST_APPROVAL_STATES.has(rawState)) {
+		const now = Date.now();
+		const rawProjRev =
+			typeof body?.projRev === "number" ? body.projRev : typeof details?.projRev === "number" ? details.projRev : (previous?.projRev ?? 1);
+		const base: AttentionItem = previous ?? {
+			id: itemId,
+			itemId,
+			kind: "host_approval",
+			source: "conv",
+			state: rawState as AttentionItem["state"],
+			priority: "high",
+			attentionSeq: 0,
+			projRev: rawProjRev,
+			createdAt: now,
+			updatedAt: now,
+		};
+		return {
+			item: {
+				...base,
+				state: rawState as AttentionItem["state"],
+				projRev: Math.max(base.projRev, rawProjRev),
+				updatedAt: now,
+				resolvedAt: base.resolvedAt ?? now,
+			},
+			...(code ? { code } : {}),
+			...(serverMessage ? { message: serverMessage } : {}),
+		};
+	}
+	return null;
+}
+
 export interface UseAttentionResult {
 	items: readonly AttentionItem[];
 	openItems: readonly AttentionItem[];
 	openCount: number;
+	/** Closed items kept after a 409 conflict (lost answer or cancelled approval) until `forget(itemId)`. */
+	lost: readonly LostAttentionItem[];
 	attentionSeq: number;
 	ackedSeq: number;
 	loading: boolean;
@@ -249,6 +347,7 @@ export interface UseAttentionResult {
 	refresh: () => Promise<void>;
 	syncDelta: () => Promise<void>;
 	resolve: (itemId: string, req: AttentionResolveRequest) => Promise<AttentionResolveResponse>;
+	forget: (itemId: string) => void;
 	ack: (attentionSeq: number) => Promise<AttentionAckResponse>;
 }
 
@@ -270,12 +369,15 @@ function formatError(error: unknown): string {
  */
 export function useAttention({ api, client = null, enabled = true, botId, kind }: UseAttentionOptions): UseAttentionResult {
 	const [state, setState] = useState<AttentionStoreState>(emptyAttentionState);
+	const [lost, setLost] = useState<readonly LostAttentionItem[]>([]);
 	const [ackedSeq, setAckedSeq] = useState(0);
 	const [loading, setLoading] = useState(true);
 	const [unsupported, setUnsupported] = useState(false);
 	const [error, setError] = useState<string | null>(null);
 
 	const mountedRef = useRef(true);
+	const stateRef = useRef(state);
+	stateRef.current = state;
 	const generationRef = useRef(0);
 	const initializedRef = useRef(false);
 	const unsupportedRef = useRef(false);
@@ -513,22 +615,48 @@ export function useAttention({ api, client = null, enabled = true, botId, kind }
 		await runDeltaSync(generationRef.current);
 	}, [enabled, loadInitial, runDeltaSync]);
 
+	const forget = useCallback((itemId: string) => {
+		setLost((prev) => (prev.some((entry) => entry.item.itemId === itemId) ? prev.filter((entry) => entry.item.itemId !== itemId) : prev));
+	}, []);
+
 	const resolve = useCallback(async (itemId: string, req: AttentionResolveRequest): Promise<AttentionResolveResponse> => {
 		const currentApi = apiRef.current;
 		if (!currentApi) throw new Error("Attention API is unavailable");
-		const res = await currentApi.resolveAttention(itemId, req);
-		if (mountedRef.current) {
-			setState((prev) => applyAttentionResolveResult(prev, itemId, req, res));
-			if (res && typeof res === "object" && typeof res.attentionSeq === "number" && syncedCursorRef.current !== null) {
-				if (res.attentionSeq === syncedCursorRef.current + 1) {
-					syncedCursorRef.current = res.attentionSeq;
-				}
-				if (res.attentionSeq > targetSeqRef.current) {
-					targetSeqRef.current = res.attentionSeq;
+		const before = stateRef.current.items.find((item) => item.itemId === itemId);
+		try {
+			const res = await currentApi.resolveAttention(itemId, req);
+			if (mountedRef.current) {
+				setState((prev) => applyAttentionResolveResult(prev, itemId, req, res));
+				setLost((prev) => (prev.some((entry) => entry.item.itemId === itemId) ? prev.filter((entry) => entry.item.itemId !== itemId) : prev));
+				if (res && typeof res === "object" && typeof res.attentionSeq === "number" && syncedCursorRef.current !== null) {
+					if (res.attentionSeq === syncedCursorRef.current + 1) {
+						syncedCursorRef.current = res.attentionSeq;
+					}
+					if (res.attentionSeq > targetSeqRef.current) {
+						targetSeqRef.current = res.attentionSeq;
+					}
 				}
 			}
+			return res;
+		} catch (err) {
+			if (mountedRef.current) {
+				const entry = lostFromResolveError(err, before, itemId, req.action);
+				if (entry) {
+					setState((prev) =>
+						applyAttentionResolveResult(prev, itemId, req, { ok: true, attentionSeq: entry.item.attentionSeq, item: entry.item }),
+					);
+					setLost((prev) => [...prev.filter((existing) => existing.item.itemId !== entry.item.itemId), entry]);
+				} else {
+					const closed = conflictItemFromError(err);
+					if (closed) {
+						setState((prev) =>
+							applyAttentionResolveResult(prev, itemId, req, { ok: true, attentionSeq: closed.attentionSeq, item: closed }),
+						);
+					}
+				}
+			}
+			throw err;
 		}
-		return res;
 	}, []);
 
 	const ack = useCallback(async (attentionSeq: number): Promise<AttentionAckResponse> => {
@@ -547,6 +675,7 @@ export function useAttention({ api, client = null, enabled = true, botId, kind }
 		items: state.items,
 		openItems,
 		openCount: openItems.length,
+		lost,
 		attentionSeq: state.attentionSeq,
 		ackedSeq,
 		loading: enabled && !!api && loading,
@@ -555,6 +684,7 @@ export function useAttention({ api, client = null, enabled = true, botId, kind }
 		refresh,
 		syncDelta,
 		resolve,
+		forget,
 		ack,
 	};
 }

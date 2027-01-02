@@ -95,7 +95,7 @@ export function AskUserCard({ agentId, requestId, title, payload, busy = false, 
 	const composingWriteRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
 	const [heldModifier, setHeldModifier] = useState<"cmd" | "opt" | null>(null);
 	const cardRef = useRef<HTMLDivElement>(null);
-	const otherInputRef = useRef<HTMLInputElement>(null);
+	const otherInputRef = useRef<HTMLTextAreaElement>(null);
 
 	const write = useCallback(() => {
 		clearTimeout(composingWriteRef.current);

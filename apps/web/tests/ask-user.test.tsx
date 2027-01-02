@@ -107,7 +107,7 @@ describe("ask_user interactive UI card, normalization, and Worklog renderer", ()
 		expect(card.querySelector("[data-ask-user-prompt]")?.textContent).toBe("Pick extras");
 		fireEvent.keyDown(window, { code: "Digit1", key: "1", metaKey: true });
 		expect(card.querySelector("[data-ask-user-option='filter']")?.getAttribute("aria-checked")).toBe("true");
-		const otherInput = card.querySelector<HTMLInputElement>("[data-ask-user-other-input='features']")!;
+		const otherInput = card.querySelector<HTMLTextAreaElement>("[data-ask-user-other-input='features']")!;
 		fireEvent.change(otherInput, { target: { value: "Export CSV" } });
 
 		// All required questions (Q1 + Q2; Q3 is optional) are now answered.

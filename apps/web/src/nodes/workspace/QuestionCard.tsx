@@ -5,7 +5,7 @@
  */
 import { type KeyboardEvent, type ReactNode, type RefObject, useRef } from "react";
 import { Icon, uiIcon } from "../../components/icons";
-import { Checkbox, CheckboxIndicator, cn, Input, OptionRow, RadioGroup, RadioGroupItem, Textarea } from "../../components/ui";
+import { Checkbox, CheckboxIndicator, cn, OptionRow, RadioGroup, RadioGroupItem, Textarea } from "../../components/ui";
 import type { AskUserOption, AskUserQuestion } from "../contract";
 import type { AnswerToQuestion } from "../message-drafts";
 
@@ -64,7 +64,9 @@ export interface QuestionCardProps {
 	/** Trailing element of the own-answer row. */
 	otherEnd?: ReactNode;
 	/** Lets the caller focus the own-answer field after a keyboard shortcut. */
-	otherInputRef?: RefObject<HTMLInputElement | null>;
+	otherInputRef?: RefObject<HTMLTextAreaElement | null>;
+	/** Hides the visible prompt text when a parent header already displays it in full. */
+	hidePrompt?: boolean;
 	className?: string;
 	children?: ReactNode;
 }
@@ -77,10 +79,11 @@ export function QuestionCard({
 	optionEnd,
 	otherEnd,
 	otherInputRef,
+	hidePrompt = false,
 	className,
 	children,
 }: QuestionCardProps) {
-	const fallbackOtherRef = useRef<HTMLInputElement | null>(null);
+	const fallbackOtherRef = useRef<HTMLTextAreaElement | null>(null);
 	const otherRef = otherInputRef ?? fallbackOtherRef;
 	const kind = questionKind(question);
 	const options = question.options ?? [];
@@ -138,7 +141,7 @@ export function QuestionCard({
 			onClick={(event) => {
 				if (disabled) return;
 				const target = event.target instanceof Element ? event.target : null;
-				if (target?.closest("[data-ask-user-other-toggle]") || target?.closest("input")) return;
+				if (target?.closest("[data-ask-user-other-toggle]") || target?.closest("textarea")) return;
 				if (!draft.otherActive) onDraftChange(toggleOtherDraft(draft, kind));
 				otherRef.current?.focus();
 			}}
@@ -174,11 +177,13 @@ export function QuestionCard({
 				</Checkbox>
 			)}
 			<div className="min-w-0 flex-1">
-				<Input
+				<Textarea
 					ref={otherRef}
-					type="text"
+					rows={1}
+					autoGrow
 					value={draft.otherText}
 					disabled={disabled}
+					aria-label={question.prompt ? `Other answer for ${question.prompt}` : "Other answer"}
 					placeholder={question.placeholder ?? "Other — type a custom answer…"}
 					onClick={() => {
 						if (!draft.otherActive) onDraftChange(toggleOtherDraft(draft, kind));
@@ -187,13 +192,17 @@ export function QuestionCard({
 						event.stopPropagation();
 					}}
 					onKeyDown={(event) => {
+						if (event.nativeEvent.isComposing || event.keyCode === 229) {
+							if (event.key === "Enter") event.stopPropagation();
+							return;
+						}
 						if (event.key.startsWith("Arrow") || event.key === "Home" || event.key === "End") {
 							event.stopPropagation();
 						}
 					}}
 					onChange={(e) => changeOtherText(e.target.value)}
 					data-ask-user-other-input={question.id}
-					className="h-auto border-0 bg-transparent px-0 py-0 shadow-none focus:border-transparent focus:shadow-none disabled:bg-transparent"
+					className="block min-h-0 border-0 bg-transparent px-0 py-0 shadow-none focus:border-transparent focus:shadow-none disabled:bg-transparent"
 				/>
 			</div>
 			{otherEnd && (
@@ -204,27 +213,43 @@ export function QuestionCard({
 		</div>
 	);
 
+	const hasHeader = !hidePrompt || kind === "multi" || question.required === false;
+	const bodyTopClass = hasHeader || question.description ? "mt-2.5" : "mt-1";
+
 	return (
 		<div className={cn("bg-page px-3.5 py-3", className)} data-ask-user-question={question.id} data-question-card={question.id}>
-			<div className="flex flex-wrap items-baseline gap-2">
-				<p className="text-talk font-medium text-ink" data-ask-user-prompt="">
-					{question.prompt}
-				</p>
-				{kind === "multi" && <span className="rounded-xs bg-code px-1.5 py-px font-sans text-meta text-subtle">Multi-select</span>}
-				{question.required === false && <span className="rounded-xs bg-code px-1.5 py-px font-sans text-meta text-subtle">Optional</span>}
-			</div>
-			{question.description && <p className="mt-1 text-talk text-muted">{question.description}</p>}
+			{hasHeader && (
+				<div className="flex flex-wrap items-baseline gap-2">
+					{!hidePrompt && (
+						<p className="whitespace-pre-wrap text-talk font-medium text-ink [overflow-wrap:anywhere]" data-ask-user-prompt="">
+							{question.prompt}
+						</p>
+					)}
+					{kind === "multi" && <span className="rounded-xs bg-code px-1.5 py-px font-sans text-meta text-subtle">Multi-select</span>}
+					{question.required === false && <span className="rounded-xs bg-code px-1.5 py-px font-sans text-meta text-subtle">Optional</span>}
+				</div>
+			)}
+			{question.description && (
+				<p className="mt-1 whitespace-pre-wrap text-talk text-muted [overflow-wrap:anywhere]">{question.description}</p>
+			)}
 
 			{kind === "text" ? (
-				<div className="mt-2.5">
+				<div className={bodyTopClass}>
 					<Textarea
 						rows={2}
+						autoGrow
 						value={draft.otherText}
 						disabled={disabled}
+						aria-label={question.prompt ? `Answer ${question.prompt}` : "Your answer"}
 						placeholder={question.placeholder ?? "Type your response…"}
+						onKeyDown={(event) => {
+							if (event.nativeEvent.isComposing || event.keyCode === 229) {
+								if (event.key === "Enter") event.stopPropagation();
+							}
+						}}
 						onChange={(e) => changeOtherText(e.target.value)}
 						data-ask-user-text-input={question.id}
-						className="min-h-0 resize-y bg-page transition-colors"
+						className="min-h-0 bg-page transition-colors"
 					/>
 				</div>
 			) : kind === "single" ? (
@@ -249,7 +274,7 @@ export function QuestionCard({
 						}
 					}}
 					aria-label={question.prompt}
-					className="mt-2.5 gap-1.5"
+					className={cn(bodyTopClass, "gap-1.5")}
 				>
 					{options.map((opt, idx) => {
 						const itemValue = optionRadioValue(opt.id);
@@ -273,7 +298,7 @@ export function QuestionCard({
 					{otherRow}
 				</RadioGroup>
 			) : (
-				<div className="mt-2.5 space-y-1.5" role="group" aria-label={question.prompt}>
+				<div className={cn(bodyTopClass, "space-y-1.5")} role="group" aria-label={question.prompt}>
 					{options.map((opt, idx) => {
 						const checked = draft.selected.includes(opt.id);
 						return (

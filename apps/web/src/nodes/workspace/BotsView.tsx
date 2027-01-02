@@ -69,6 +69,7 @@ import {
 	botFaceSlots,
 	controlledAgents,
 	isWorkingConversation,
+	type NeedResolvePayload,
 	normalizeNeed,
 	resolveHomeConversation,
 	selectBotActivity,
@@ -352,7 +353,7 @@ export interface BotsCanvasProps {
 	onDeleteWebhook: (botId: string, hookId: string) => Promise<void>;
 	onRotateWebhook: (botId: string, hookId: string) => Promise<BotWebhookSecretResponse>;
 	onLoadDeliveries: (botId: string, hookId: string) => Promise<readonly CloudBotWebhookDelivery[]>;
-	onResolveNeed: (botId: string, itemId: string, action: AttentionResolveAction, text?: string) => Promise<void>;
+	onResolveNeed: (botId: string, itemId: string, action: AttentionResolveAction, payload?: NeedResolvePayload) => Promise<void>;
 	/** Retained optional for legacy caller/test compatibility; Cloud Bot chat runs via `CloudApiClient`. */
 	onSpawnBotChat?: (nodeId: string, botId: string, input: BotChatSpawnInput) => Promise<void>;
 	onAttachAgent?: (nodeId: string, agentId: string) => void;
@@ -891,7 +892,8 @@ export function BotsCanvas({
 			onOpenConversation={openConversation}
 			onOpenAgent={(nodeId, agentId) => openAgent?.(nodeId, agentId)}
 			{...(onOpenDocument ? { onOpenDocument } : {})}
-			onResolveNeed={(itemId, action, text) => onResolveNeed(bot.id, itemId, action, text)}
+			onResolveNeed={(itemId, action, payload) => onResolveNeed(bot.id, itemId, action, payload)}
+			{...(attention?.forget ? { onForgetNeed: attention.forget } : {})}
 			{...(onRunAutomation ? { onRunAutomation: (automationId: string) => onRunAutomation(bot.id, automationId) } : {})}
 			onOpenSettings={openSettings}
 			{...(canPause ? { onPause: handlePauseBot } : {})}

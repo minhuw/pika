@@ -1662,8 +1662,10 @@ function NodesWorkspaceContent({ routeView, documentsEnabled }: { routeView: Wor
 									}}
 									onOpenWorkspaceChatroom={cmd.handleOpenWorkspaceChatroom}
 									attentionItems={attentionCtrl.openItems}
+									lostAttention={attentionCtrl.lost}
 									attentionLink={attentionLink}
 									onResolveAttention={attentionCtrl.resolve}
+									onForgetAttention={attentionCtrl.forget}
 									onAckAttention={attentionCtrl.ack}
 									onOpenAttentionDocument={(docId) => navigate(documentWorkspaceUrl(docId))}
 									onOpenAttentionBot={(botId) => {

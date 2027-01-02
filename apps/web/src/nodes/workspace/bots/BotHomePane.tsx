@@ -57,6 +57,7 @@ import type { BotItemsFeed } from "../../../pages/workspace/useBotItems";
 import { agentLabel, type NodeView } from "../../client";
 import { type AttentionResolveAction, type BotRunRecord, sanitize } from "../../contract";
 import { PauseStatusLine } from "../AgentCollaboration";
+import { answeredFromLabel, deliveryMeta } from "../AttentionQuestion";
 import { BotFace } from "./BotFace";
 import { BotNeedList } from "./BotNeedRow";
 import {
@@ -69,6 +70,7 @@ import {
 	conversationGroup,
 	conversationTitle,
 	isWorkingConversation,
+	type NeedResolvePayload,
 	needTitle,
 	resolveHomeConversation,
 	webhookTimeLabel,
@@ -104,7 +106,8 @@ export interface BotHomePaneProps {
 	onOpenConversation: (id: string) => void;
 	onOpenAgent: (nodeId: string, agentId: string) => void;
 	onOpenDocument?: (docId: string) => void;
-	onResolveNeed: (itemId: string, action: AttentionResolveAction, text?: string) => Promise<void>;
+	onResolveNeed: (itemId: string, action: AttentionResolveAction, payload?: NeedResolvePayload) => Promise<void>;
+	onForgetNeed?: (itemId: string) => void;
 	onRunAutomation?: (automationId: string) => Promise<void>;
 	onOpenSettings: (target: BotSettingsTarget) => void;
 	/** A promise that fails is shown under the head. */
@@ -316,6 +319,7 @@ export function BotHomePane({
 	onOpenAgent,
 	onOpenDocument,
 	onResolveNeed,
+	onForgetNeed,
 	onRunAutomation,
 	onOpenSettings,
 	onPause,
@@ -387,6 +391,7 @@ export function BotHomePane({
 				now={now}
 				onRetry={onRetryNeeds}
 				onResolveNeed={onResolveNeed}
+				onForgetNeed={onForgetNeed}
 				onRunAutomation={onRunAutomation}
 				onOpenConversation={onOpenConversation}
 				onOpenDocument={onOpenDocument}
@@ -846,11 +851,12 @@ function NeedsGroup({
 	now,
 	onRetry,
 	onResolveNeed,
+	onForgetNeed,
 	onRunAutomation,
 	onOpenConversation,
 	onOpenDocument,
 	onAllDecided,
-}: Pick<BotHomePaneProps, "needs" | "resolvedNeeds" | "automations" | "onResolveNeed" | "onOpenConversation"> & {
+}: Pick<BotHomePaneProps, "needs" | "resolvedNeeds" | "automations" | "onResolveNeed" | "onForgetNeed" | "onOpenConversation"> & {
 	canRun: boolean;
 	now: number;
 	onRetry: (() => unknown) | undefined;
@@ -882,6 +888,7 @@ function NeedsGroup({
 						canRun={canRun}
 						now={now}
 						onResolveNeed={onResolveNeed}
+						onForgetNeed={onForgetNeed}
 						onRunAutomation={onRunAutomation}
 						onOpenConversation={onOpenConversation}
 						onOpenDocument={onOpenDocument}
@@ -909,17 +916,48 @@ function NeedsGroup({
 			{resolvedNeeds.length > 0 && (
 				<Disclosure label="View resolved" labelClassName="h-7 text-meta text-subtle max-sm:h-11" panelClassName="pl-0">
 					<ul data-bot-needs-resolved="">
-						{resolvedNeeds.map((need) => (
-							<li key={need.itemId}>
-								<Row
-									density="compact"
-									title={<span className="text-muted">{sanitize(needTitle(need, automations))}</span>}
-									description={need.state.charAt(0).toUpperCase() + need.state.slice(1)}
-									right={formatTimeAgo(need.resolvedAt ?? need.createdAt, now)}
-								/>
-								{need.resolution && <p className="pb-1 text-meta text-subtle [overflow-wrap:anywhere]">{sanitize(need.resolution)}</p>}
-							</li>
-						))}
+						{resolvedNeeds.map((need) => {
+							const isAnsweredQuestion =
+								(need.kind === "bot_question" || need.kind === "agent_question") && need.state === "resolved";
+							const place = isAnsweredQuestion
+								? need.answers && need.answers.length > 0
+									? answeredFromLabel(need.answeredFrom)
+									: answeredFromLabel(need.answeredFrom ?? "chat")
+								: null;
+							const delivery = isAnsweredQuestion ? deliveryMeta(need.delivery) : null;
+							const resolvedSummary =
+								need.answers && need.answers.length > 0
+									? need.answers.map((entry) => sanitize(entry)).join(" · ")
+									: need.resolution
+										? sanitize(need.resolution)
+										: "";
+							return (
+								<li key={need.itemId}>
+									<Row
+										density="compact"
+										title={<span className="text-muted">{sanitize(needTitle(need, automations))}</span>}
+										description={
+											place ? (
+												<span className="inline-flex flex-wrap items-center gap-1.5">
+													<span data-bot-need-resolved-place={need.itemId}>{place}</span>
+													{delivery && (
+														<StatusLabel tone={delivery.tone} data-bot-need-resolved-delivery={need.delivery}>
+															{delivery.text}
+														</StatusLabel>
+													)}
+												</span>
+											) : (
+												need.state.charAt(0).toUpperCase() + need.state.slice(1)
+											)
+										}
+										right={formatTimeAgo(need.resolvedAt ?? need.createdAt, now)}
+									/>
+									{resolvedSummary && (
+										<p className="pb-1 text-meta text-subtle [overflow-wrap:anywhere]">{resolvedSummary}</p>
+									)}
+								</li>
+							);
+						})}
 					</ul>
 				</Disclosure>
 			)}

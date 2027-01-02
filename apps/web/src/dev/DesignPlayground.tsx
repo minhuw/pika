@@ -46,10 +46,11 @@ import type {
 	SessionEntryRecord,
 	StopTaskTarget,
 } from "../nodes/contract";
+import { isOpenAttentionItem, type LostAttentionItem } from "../nodes/useAttention";
 import { AgentRail, type RailAgent, useInbox } from "../nodes/workspace/AgentRail";
 import { AgentThreadView } from "../nodes/workspace/AgentThreadView";
 import { type BotDetailData, BotsCanvas, BotsSidebar } from "../nodes/workspace/BotsView";
-import { type BotAttentionFeed, resolveHomeConversation, selectBotNeeds } from "../nodes/workspace/bots/botActivity";
+import { type BotAttentionFeed, type NeedResolvePayload, resolveHomeConversation, selectBotNeeds } from "../nodes/workspace/bots/botActivity";
 import { ConversationsSidebar } from "../nodes/workspace/ConversationsView";
 import type { FloatingHighlightsChangedFile } from "../nodes/workspace/FloatingHighlightsCard";
 import { MODEL_CATALOG_STORAGE_KEY, SEED_MODEL_CATALOG } from "../nodes/workspace/hud/modelCatalogClient";
@@ -890,6 +891,7 @@ export function DesignPlayground() {
 			domain: parseOption(params.get("domain"), STUDIO_DOMAINS, "agents"),
 			botId: params.get("bot") ?? undefined,
 			itemsState: params.get("itemsState") ?? undefined,
+			questionState: params.get("questionState") ?? undefined,
 			showControls: params.get("controls") !== "0",
 			manyAgents: params.get("rail") === "many",
 			darwinDesktop: params.get("darwin") === "1",
@@ -1139,9 +1141,21 @@ export function DesignPlayground() {
 		[botDetails],
 	);
 	const [botAttentionItems, setBotAttentionItems] = useState(initialBotsFixture.attention);
+	const [botAttentionLost, setBotAttentionLost] = useState<readonly LostAttentionItem[]>([]);
+	const forgetDemoAttention = useCallback((itemId: string) => {
+		setBotAttentionLost((prev) => prev.filter((entry) => entry.item.itemId !== itemId));
+	}, []);
 	const botAttention = useMemo<BotAttentionFeed>(
-		() => ({ items: botAttentionItems, loading: false, error: null, unsupported: false, refresh: noop }),
-		[botAttentionItems],
+		() => ({
+			items: botAttentionItems,
+			lost: botAttentionLost,
+			loading: false,
+			error: null,
+			unsupported: false,
+			refresh: noop,
+			forget: forgetDemoAttention,
+		}),
+		[botAttentionItems, botAttentionLost, forgetDemoAttention],
 	);
 	const activeBotItemsFeed = useMemo<BotItemsFeed>(() => {
 		if (initialParams.itemsState === "loading") {
@@ -1581,13 +1595,63 @@ export function DesignPlayground() {
 		[botDeliveries],
 	);
 
-	const handleDemoResolveNeed = useCallback(async (_botId: string, itemId: string, action: AttentionResolveAction, text?: string) => {
-		const now = Date.now();
-		const state = action === "dismiss" ? "dismissed" : action === "deny" ? "denied" : action === "approve" ? "approved" : "resolved";
-		setBotAttentionItems((prev) =>
-			prev.map((item) => (item.itemId === itemId ? { ...item, state, status: state, resolution: text ?? null, resolvedAt: now } : item)),
-		);
-	}, []);
+	const handleDemoResolveNeed = useCallback(
+		async (_botId: string, itemId: string, action: AttentionResolveAction, payload?: NeedResolvePayload) => {
+			const now = Date.now();
+			const existing = botAttentionItems.find((item) => item.itemId === itemId);
+			if (initialParams.questionState === "error" && existing?.kind === "bot_question" && action === "answer") {
+				throw new ApiError(503, "Could not reach the server. Try again.");
+			}
+			if (initialParams.questionState === "409" && existing?.kind === "bot_question" && action === "answer") {
+				const winner = {
+					...existing,
+					state: "resolved" as const,
+					status: "resolved" as const,
+					answers: ["固定在 4.60", "Include in rc2", "附带脱敏摘要"],
+					answeredFrom: "phone",
+					delivery: "held" as const,
+					resolvedAt: now,
+				};
+				setBotAttentionItems((prev) => prev.map((item) => (item.itemId === itemId ? winner : item)));
+				setBotAttentionLost((prev) => [...prev.filter((entry) => entry.item.itemId !== itemId), { item: winner, code: "already_answered" }]);
+				throw new ApiError(409, "attention item is already closed", { error: "already_answered", details: { item: winner } });
+			}
+			if (initialParams.questionState === "approval-cancelled" && existing?.kind === "host_approval" && action === "approve") {
+				const message =
+					"The settings of this tool changed after you were asked, so the approval was cancelled. The Bot may ask again.";
+				const cancelled = { ...existing, state: "cancelled" as const, status: "cancelled" as const, resolvedAt: now };
+				setBotAttentionItems((prev) => prev.map((item) => (item.itemId === itemId ? cancelled : item)));
+				setBotAttentionLost((prev) => [
+					...prev.filter((entry) => entry.item.itemId !== itemId),
+					{ item: cancelled, code: "destination_changed", message },
+				]);
+				throw new ApiError(409, message, { error: "destination_changed", message, state: "cancelled" });
+			}
+			const state = action === "dismiss" ? "dismissed" : action === "deny" ? "denied" : action === "approve" ? "approved" : "resolved";
+			const answers = payload && typeof payload === "object" ? [...payload.answers] : undefined;
+			const answeredFrom = payload && typeof payload === "object" ? payload.from : undefined;
+			const resolution = typeof payload === "string" ? payload : answers ? answers.join(" · ") : null;
+			const targetBot = existing?.botId ? botDetails[existing.botId]?.bot : undefined;
+			const delivery = existing?.kind === "bot_question" && action === "answer" ? (targetBot?.paused ? ("held" as const) : ("delivered" as const)) : undefined;
+			setBotAttentionItems((prev) =>
+				prev.map((item) =>
+					item.itemId === itemId
+						? {
+								...item,
+								state,
+								status: state,
+								resolution,
+								...(answers ? { answers } : {}),
+								...(answeredFrom ? { answeredFrom } : {}),
+								...(delivery ? { delivery } : {}),
+								resolvedAt: now,
+							}
+						: item,
+				),
+			);
+		},
+		[botAttentionItems, botDetails, initialParams.questionState],
+	);
 
 	const many = useMemo(
 		() => (initialParams.manyAgents ? buildManyAgents(nodeViews[0]!, agentWithRequests) : undefined),
@@ -1860,6 +1924,16 @@ export function DesignPlayground() {
 								onKill={noop}
 								onNewThread={noop}
 								canNewThread
+								attentionItems={botAttentionItems.filter(isOpenAttentionItem)}
+								lostAttention={botAttentionLost}
+								onResolveAttention={async (itemId, req) => {
+									const payload: NeedResolvePayload | undefined =
+										req.action === "answer" && req.answers && req.from
+											? { answers: req.answers, from: req.from }
+											: (req.reason ?? req.resolution);
+									await handleDemoResolveNeed("", itemId, req.action, payload);
+								}}
+								onForgetAttention={forgetDemoAttention}
 							/>
 						)
 					}

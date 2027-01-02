@@ -17,16 +17,24 @@ import {
 	TriangleAlert,
 	X,
 } from "lucide-react";
-import { type FormEvent, type ReactNode, useEffect, useRef, useState } from "react";
+import { type ReactNode, useEffect, useRef, useState } from "react";
 import { uiIcon } from "../../../components/icons";
 import { Button, IconButton } from "../../../components/ui/button";
 import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "../../../components/ui/collapsible";
 import { Input } from "../../../components/ui/input";
-import { Textarea } from "../../../components/ui/textarea";
+import { StatusLabel } from "../../../components/ui/status";
 import { cn } from "../../../components/ui/utils";
 import type { CloudBotAutomation } from "../../../lib/api";
-import { type AttentionResolveAction, sanitize } from "../../contract";
-import { type BotNeedItem, needTitle, runnableFailureAutomation, scheduledFailureAutomationId } from "./botActivity";
+import { type AttentionResolveAction, type AttentionResolveRequest, sanitize } from "../../contract";
+import { isLostApprovalState, lostApprovalStateLabel } from "../../useAttention";
+import { AttentionQuestion } from "../AttentionQuestion";
+import {
+	type BotNeedItem,
+	type NeedResolvePayload,
+	needTitle,
+	runnableFailureAutomation,
+	scheduledFailureAutomationId,
+} from "./botActivity";
 import { errorText, formatTimeAgo, isSafeHttpUrl, needKindLabel } from "./types";
 
 type NeedMode = "approval" | "question" | "need" | "memory" | "document" | "schedule" | "failure" | "notice";
@@ -100,7 +108,9 @@ export interface BotNeedRowProps {
 	error?: string | undefined;
 	/** Missing when it cannot run by hand: it is gone or a `look_around`, the Bot is paused, or the run has already started. */
 	onRunAgain?: (() => void) | undefined;
-	onAct: (action: AttentionResolveAction, text?: string) => void;
+	onAct: (action: AttentionResolveAction, payload?: NeedResolvePayload) => void;
+	onResolveQuestion?: ((itemId: string, req: AttentionResolveRequest) => Promise<void>) | undefined;
+	onForget?: ((itemId: string) => void) | undefined;
 	onOpenConversation: (convId: string) => void;
 	onOpenDocument?: ((docId: string) => void) | undefined;
 	triggerRef: (element: HTMLElement | null) => void;
@@ -118,14 +128,20 @@ export function BotNeedRow({
 	error,
 	onRunAgain,
 	onAct,
+	onResolveQuestion,
+	onForget,
 	onOpenConversation,
 	onOpenDocument,
 	triggerRef,
 }: BotNeedRowProps) {
 	const mode = needMode(need);
-	const { icon: Icon, tone } = NEED_ICON[mode];
-	const quick = !open && hasQuickAction(mode);
+	const lostApproval = mode === "approval" && Boolean(need.lost) && isLostApprovalState(need.state);
+	const { icon: Icon, tone } = lostApproval ? NEED_ICON.failure : NEED_ICON[mode];
+	const quick = !open && !need.lost && hasQuickAction(mode);
 	const text = draft.trim();
+	const firstQuestion = mode === "question" ? sanitize(need.questions?.[0]?.question).trim() : "";
+	const openTitle =
+		open && firstQuestion && firstQuestion.replace(/\s+/g, " ") === title.replace(/\s+/g, " ") ? firstQuestion : title;
 
 	return (
 		<Collapsible
@@ -148,7 +164,9 @@ export function BotNeedRow({
 					<span className="flex h-5 w-6 shrink-0 items-center justify-center">
 						<Icon {...uiIcon(14)} className={tone} aria-hidden="true" />
 					</span>
-					<span className={cn("min-w-0 flex-1", open ? "font-medium [overflow-wrap:anywhere]" : "truncate")}>{title}</span>
+					<span className={cn("min-w-0 flex-1", open ? "whitespace-pre-wrap font-medium [overflow-wrap:anywhere]" : "truncate")}>
+						{openTitle}
+					</span>
 					<span className="sr-only">{needKindLabel(need.kind)}</span>
 					<span
 						className={cn(
@@ -192,24 +210,39 @@ export function BotNeedRow({
 				)}
 			</div>
 			<CollapsiblePanel>
-				<div className="space-y-2 pr-2 pb-2.5 pl-10" data-bot-need-body={need.itemId}>
-					<NeedText need={need} title={title} />
-					<NeedActions
-						mode={mode}
-						need={need}
-						title={title}
-						draft={draft}
-						text={text}
-						busy={busy}
-						onDraftChange={onDraftChange}
-						onRunAgain={onRunAgain}
-						onAct={onAct}
-						onOpenConversation={onOpenConversation}
-						onOpenDocument={onOpenDocument}
-					/>
-				</div>
+				{mode === "question" ? (
+					<div className="px-2.5 pb-2.5" data-bot-need-body={need.itemId}>
+						<AttentionQuestion
+							item={need}
+							from="bot_home"
+							compact
+							lost={Boolean(need.lost)}
+							shownTitle={title}
+							onResolve={onResolveQuestion}
+							onForget={onForget}
+						/>
+					</div>
+				) : (
+					<div className="space-y-2 pr-2 pb-2.5 pl-10" data-bot-need-body={need.itemId}>
+						<NeedText need={need} title={title} />
+						<NeedActions
+							mode={mode}
+							need={need}
+							title={title}
+							draft={draft}
+							text={text}
+							busy={busy}
+							onDraftChange={onDraftChange}
+							onRunAgain={onRunAgain}
+							onAct={onAct}
+							onForget={onForget}
+							onOpenConversation={onOpenConversation}
+							onOpenDocument={onOpenDocument}
+						/>
+					</div>
+				)}
 			</CollapsiblePanel>
-			{error && (
+			{error && !need.lost && mode !== "question" && (
 				<p role="alert" className="pr-2 pb-2 pl-10 text-meta text-red [overflow-wrap:anywhere]" data-bot-need-error={need.itemId}>
 					{error}
 				</p>
@@ -283,11 +316,12 @@ function NeedActions({
 	onDraftChange,
 	onRunAgain,
 	onAct,
+	onForget,
 	onOpenConversation,
 	onOpenDocument,
 }: Pick<
 	BotNeedRowProps,
-	"need" | "title" | "draft" | "busy" | "onDraftChange" | "onRunAgain" | "onAct" | "onOpenConversation" | "onOpenDocument"
+	"need" | "title" | "draft" | "busy" | "onDraftChange" | "onRunAgain" | "onAct" | "onForget" | "onOpenConversation" | "onOpenDocument"
 > & {
 	mode: NeedMode;
 	text: string;
@@ -309,6 +343,24 @@ function NeedActions({
 
 	switch (mode) {
 		case "approval":
+			if (need.lost) {
+				return (
+					<div className="space-y-1.5" data-bot-need-lost-approval={need.itemId}>
+						<StatusLabel tone="red">{lostApprovalStateLabel(need.state)}</StatusLabel>
+						{need.lostMessage && (
+							<p role="alert" className="text-meta text-red [overflow-wrap:anywhere]" data-bot-need-lost={need.itemId}>
+								{need.lostMessage}
+							</p>
+						)}
+						{row(
+							<>
+								{button("Dismiss", () => onForget?.(need.itemId))}
+								{openRun}
+							</>,
+						)}
+					</div>
+				);
+			}
 			return row(
 				<>
 					<Button type="button" size="xs" className={ACTION} disabled={busy} onClick={() => onAct("approve")}>
@@ -319,38 +371,8 @@ function NeedActions({
 					{openRun}
 				</>,
 			);
-		case "question": {
-			const submit = (event: FormEvent) => {
-				event.preventDefault();
-				if (text && !busy) onAct("answer", text);
-			};
-			return (
-				<form onSubmit={submit} className="space-y-2">
-					<Textarea
-						rows={2}
-						autoGrow
-						value={draft}
-						onChange={(event) => onDraftChange(event.target.value)}
-						onKeyDown={(event) => {
-							if (event.key !== "Enter" || !(event.metaKey || event.ctrlKey) || event.nativeEvent.isComposing) return;
-							submit(event);
-						}}
-						placeholder="Your answer"
-						aria-label={`Answer ${title}`}
-						readOnly={busy}
-						data-bot-need-draft={need.itemId}
-					/>
-					{row(
-						<>
-							<Button type="submit" variant="outline" size="xs" className={ACTION} disabled={busy || !text}>
-								Send answer
-							</Button>
-							{dismiss}
-						</>,
-					)}
-				</form>
-			);
-		}
+		case "question":
+			return null;
 		case "need":
 			return (
 				<div className="space-y-2">
@@ -417,7 +439,8 @@ export interface BotNeedListProps {
 	/** A paused or disabled Bot runs nothing. */
 	canRun: boolean;
 	now: number;
-	onResolveNeed: (itemId: string, action: AttentionResolveAction, text?: string) => Promise<void>;
+	onResolveNeed: (itemId: string, action: AttentionResolveAction, payload?: NeedResolvePayload) => Promise<void>;
+	onForgetNeed?: ((itemId: string) => void) | undefined;
 	onRunAutomation?: ((automationId: string) => Promise<void>) | undefined;
 	onOpenConversation: (convId: string) => void;
 	onOpenDocument?: ((docId: string) => void) | undefined;
@@ -431,6 +454,7 @@ export function BotNeedList({
 	canRun,
 	now,
 	onResolveNeed,
+	onForgetNeed,
 	onRunAutomation,
 	onOpenConversation,
 	onOpenDocument,
@@ -446,6 +470,7 @@ export function BotNeedList({
 	const [focused, setFocused] = useState(false);
 	const triggers = useRef(new Map<string, HTMLElement>());
 	const inFlight = useRef(new Set<string>());
+	const prevLostIdsRef = useRef<ReadonlySet<string>>(new Set());
 
 	// Rows keep their places under the pointer, the focus and an unsent text. New ones come last until then.
 	const [order, setOrder] = useState<readonly string[]>(() => items.map((need) => need.itemId));
@@ -462,7 +487,14 @@ export function BotNeedList({
 		const present = new Set(items.map((need) => need.itemId));
 		setErrors((prev) => (Object.keys(prev).every((id) => present.has(id)) ? prev : keepPresent(prev, present)));
 		setStartedIds((prev) => ([...prev].every((id) => present.has(id)) ? prev : new Set([...prev].filter((id) => present.has(id)))));
-		setOpenId((prev) => (prev && !present.has(prev) && !unsentTexts.has(prev) ? null : prev));
+		setOpenId((prev) => (prev && !present.has(prev) && !unsentTexts.has(prev) && !inFlight.current.has(prev) ? null : prev));
+
+		const lostItems = items.filter((need) => need.lost);
+		const newlyLost = lostItems.find((need) => !prevLostIdsRef.current.has(need.itemId));
+		prevLostIdsRef.current = new Set(lostItems.map((need) => need.itemId));
+		if (newlyLost) {
+			setOpenId(newlyLost.itemId);
+		}
 	}, [items]);
 
 	const setDraft = (id: string, text: string) => {
@@ -514,6 +546,35 @@ export function BotNeedList({
 			}
 		});
 
+	const resolveQuestion = async (id: string, req: AttentionResolveRequest) => {
+		if (inFlight.current.has(id)) throw new Error("Already sending");
+		inFlight.current.add(id);
+		setBusyIds(new Set(inFlight.current));
+		const at = nextOrder.indexOf(id);
+		const candidates = [...nextOrder.slice(at + 1), ...nextOrder.slice(0, at).reverse()];
+		const payload: NeedResolvePayload | undefined =
+			req.action === "answer" && req.answers && req.from
+				? { answers: req.answers, from: req.from }
+				: (req.reason ?? req.resolution);
+		try {
+			await onResolveNeed(id, req.action, payload);
+			setOpenId((prev) => (prev === id ? null : prev));
+			focusAfter(id, candidates);
+		} finally {
+			inFlight.current.delete(id);
+			setBusyIds(new Set(inFlight.current));
+		}
+	};
+
+	const forget = (id: string) => {
+		const at = nextOrder.indexOf(id);
+		const candidates = [...nextOrder.slice(at + 1), ...nextOrder.slice(0, at).reverse()];
+		setErrors((prev) => without(prev, id));
+		setOpenId((prev) => (prev === id ? null : prev));
+		onForgetNeed?.(id);
+		focusAfter(id, candidates);
+	};
+
 	return (
 		<ul
 			onPointerEnter={() => setHovered(true)}
@@ -540,7 +601,9 @@ export function BotNeedList({
 							busy={busyIds.has(id)}
 							error={errors[id]}
 							onRunAgain={runnable && onRunAutomation ? () => void runAgain(id, runnable.id, onRunAutomation) : undefined}
-							onAct={(action, text) => void decide(id, () => onResolveNeed(id, action, text))}
+							onAct={(action, payload) => void decide(id, () => onResolveNeed(id, action, payload))}
+							onResolveQuestion={(itemId, req) => resolveQuestion(itemId, req)}
+							onForget={forget}
 							onOpenConversation={onOpenConversation}
 							onOpenDocument={onOpenDocument}
 							triggerRef={(element) => {

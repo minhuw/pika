@@ -8,6 +8,7 @@ import type {
 	AttentionItem,
 	AttentionItemKind,
 	AttentionListResponse,
+	AttentionResolveRequest,
 	AttentionUpdated,
 } from "../src/nodes/contract";
 import {
@@ -17,12 +18,12 @@ import {
 	emptyAttentionState,
 	isOpenAttentionItem,
 	isTerminalAttentionState,
+	type LostAttentionItem,
 	mergeAttentionDelta,
 	sortAttentionItems,
 	useAttention,
 } from "../src/nodes/useAttention";
 import { AgentRail, RAIL_KEY, railAgents, useInbox } from "../src/nodes/workspace/AgentRail";
-import { AttentionFeed } from "../src/nodes/workspace/AttentionFeed";
 import { gitCheckout, rail } from "./support/checkouts";
 import { DEFAULT_REPO, jsonResponse, makeAgent, makeNodeView } from "./support/workspace";
 
@@ -599,190 +600,29 @@ describe("useAttention hook (HTTP initial load, WS welcome/attention_updated del
 	});
 });
 
-describe("AttentionFeed UI across every AttentionItem kind", () => {
-	it("renders and resolves host_approval (Approve & Deny)", async () => {
-		const onResolve = vi.fn().mockResolvedValue({ ok: true });
-		const onOpenConversation = vi.fn();
-		const item = makeAttentionItem("apr_ui", "host_approval", {
-			toolName: "git_push",
-			targetSummary: "origin/main (3 commits)",
-			title: "Push commits to main",
-			convId: "conv_push",
-		});
-
-		const { container } = render(<AttentionFeed items={[item]} onResolve={onResolve} onOpenConversation={onOpenConversation} />);
-
-		expect(container.querySelector('[data-attention-tool="apr_ui"]')?.textContent).toBe("Git push");
-		// One solid primary CTA per card: Approve is solid, Deny is quiet soft-fill.
-		const solidButtons = [...container.querySelectorAll("button")].filter((b) => b.className.includes("bg-accent"));
-		expect(solidButtons.map((b) => b.getAttribute("data-attention-action"))).toEqual(["approve"]);
-		// Flat surface with a left accent — no amber flood, no nested gray box.
-		expect(container.querySelector('[data-attention-feed="cards"]')?.className).not.toContain("bg-yellow-soft");
-		expect(container.querySelector('[data-attention-card="apr_ui"]')?.className).toContain("border-l-2");
-		expect(container.textContent).toContain("origin/main (3 commits)");
-
-		fireEvent.click(container.querySelector<HTMLButtonElement>('[data-attention-action="approve"]')!);
-		await waitFor(() => expect(onResolve).toHaveBeenCalledWith("apr_ui", { action: "approve" }));
-
-		fireEvent.click(container.querySelector<HTMLButtonElement>('[data-attention-action="deny"]')!);
-		await waitFor(() => expect(onResolve).toHaveBeenCalledWith("apr_ui", { action: "deny" }));
-
-		fireEvent.click(container.querySelector<HTMLButtonElement>('[data-attention-jump="conversation"]')!);
-		expect(onOpenConversation).toHaveBeenCalledWith("conv_push");
-	});
-
-	it("renders bot_question with inline answer form and Dismiss", async () => {
-		const onResolve = vi.fn().mockResolvedValue({ ok: true });
-		const item = makeAttentionItem("q_1", "bot_question", {
-			title: "Should I cut v0.12 today?",
-			body: "All release checks passed on staging.",
-			botId: "bot_rel",
-		});
-
-		const { container } = render(<AttentionFeed items={[item]} onResolve={onResolve} />);
-		const input = container.querySelector<HTMLInputElement>('[data-attention-answer-input="q_1"]')!;
-		const submitBtn = container.querySelector<HTMLButtonElement>('[data-attention-action="answer"]')!;
-		expect(submitBtn.disabled).toBe(true);
-
-		fireEvent.change(input, { target: { value: "Yes, ship after noon" } });
-		expect(submitBtn.disabled).toBe(false);
-		fireEvent.click(submitBtn);
-		await waitFor(() =>
-			expect(onResolve).toHaveBeenCalledWith("q_1", { action: "answer", answers: ["Yes, ship after noon"], from: "needs_you" }),
-		);
-
-		fireEvent.click(container.querySelector<HTMLButtonElement>('[data-attention-action="dismiss"]')!);
-		await waitFor(() => expect(onResolve).toHaveBeenCalledWith("q_1", { action: "dismiss" }));
-	});
-
-	it("renders bot_memory_proposal preview (title, hook, body) with Accept into memory & Dismiss", async () => {
-		const onResolve = vi.fn().mockResolvedValue({ ok: true, noteId: "note_9" });
-		const item = makeAttentionItem("mem_ui", "bot_memory_proposal", {
-			botId: "bot_mem",
-			title: "Staging deploy window",
-			metadata: {
-				title: "Staging deploy window",
-				hook: "Always check maintenance window before staging deploys",
-				category: "ops",
-				body: "Deployments run Mondays and Thursdays at 14:00 UTC.",
-			},
-		});
-
-		const { container } = render(<AttentionFeed items={[item]} onResolve={onResolve} />);
-		expect(container.querySelector('[data-attention-memory-hook="mem_ui"]')?.textContent).toContain("Always check maintenance window");
-		expect(container.querySelector('[data-attention-memory-body="mem_ui"]')?.textContent).toContain("Mondays and Thursdays");
-
-		fireEvent.click(container.querySelector<HTMLButtonElement>('[data-attention-action="approve"]')!);
-		await waitFor(() => expect(onResolve).toHaveBeenCalledWith("mem_ui", { action: "approve" }));
-
-		fireEvent.click(container.querySelector<HTMLButtonElement>('[data-attention-action="dismiss"]')!);
-		await waitFor(() => expect(onResolve).toHaveBeenCalledWith("mem_ui", { action: "dismiss" }));
-	});
-
-	it("renders doc_proposal and doc_mention with Review/Open document jump and Dismiss", async () => {
-		const onResolve = vi.fn().mockResolvedValue({ ok: true });
-		const onOpenDocument = vi.fn();
-		const proposal = makeAttentionItem("doc_p1", "doc_proposal", {
-			docId: "doc_rfc",
-			title: "Proposed edits to RFC-016",
-			targetSummary: "3 hunks in section 4",
-			createdAt: 1_000,
-		});
-		const mention = makeAttentionItem("doc_m1", "doc_mention", {
-			docId: "doc_notes",
-			title: "Mentioned in Launch Notes",
-			body: "@owner please confirm rollout timing",
-			createdAt: 2_000,
-		});
-
-		const { container } = render(<AttentionFeed items={[proposal, mention]} onResolve={onResolve} onOpenDocument={onOpenDocument} />);
-
-		const propCard = container.querySelector('[data-attention-card="doc_p1"]')!;
-		fireEvent.click(propCard.querySelector<HTMLButtonElement>('[data-attention-action="open-document"]')!);
-		expect(onOpenDocument).toHaveBeenCalledWith("doc_rfc");
-		fireEvent.click(propCard.querySelector<HTMLButtonElement>('[data-attention-action="dismiss"]')!);
-		await waitFor(() => expect(onResolve).toHaveBeenCalledWith("doc_p1", { action: "dismiss" }));
-
-		const mentionCard = container.querySelector('[data-attention-card="doc_m1"]')!;
-		fireEvent.click(mentionCard.querySelector<HTMLButtonElement>('[data-attention-action="open-document"]')!);
-		expect(onOpenDocument).toHaveBeenCalledWith("doc_notes");
-	});
-
-	it.each([
-		["bot_paused", "Bot paused due to budget cap", 21],
-		["bot_failure", "Nightly sweep failed 3 times", 22],
-		["node_offline", "Mac Studio went offline", 23],
-		["isolated_quota_full", "Isolated workspace quota reached", 24],
-		["bot_need", "Review PR #412", 25],
-	] as const)("renders %s with Ack, Resolve, Dismiss, and bot/conversation jumps", async (kind, title, seq) => {
-		const onResolve = vi.fn().mockResolvedValue({ ok: true });
-		const onAck = vi.fn().mockResolvedValue({ ok: true, ackedSeq: seq });
-		const onOpenBot = vi.fn();
-		const onOpenConversation = vi.fn();
-		const item = makeAttentionItem(`inc_${kind}`, kind, {
-			attentionSeq: seq,
-			title,
-			body: `Details for ${kind}`,
-			botId: "bot_ops",
-			convId: "conv_ops",
-		});
-
-		const { container } = render(
-			<AttentionFeed items={[item]} onResolve={onResolve} onAck={onAck} onOpenBot={onOpenBot} onOpenConversation={onOpenConversation} />,
-		);
-
-		expect(container.textContent).toContain(title);
-		fireEvent.click(container.querySelector<HTMLButtonElement>('[data-attention-action="ack"]')!);
-		await waitFor(() => expect(onAck).toHaveBeenCalledWith(seq));
-
-		fireEvent.click(container.querySelector<HTMLButtonElement>('[data-attention-action="resolve"]')!);
-		await waitFor(() => expect(onResolve).toHaveBeenCalledWith(`inc_${kind}`, { action: "resolve" }));
-
-		fireEvent.click(container.querySelector<HTMLButtonElement>('[data-attention-action="dismiss"]')!);
-		await waitFor(() => expect(onResolve).toHaveBeenCalledWith(`inc_${kind}`, { action: "dismiss" }));
-
-		fireEvent.click(container.querySelector<HTMLButtonElement>('[data-attention-jump="bot"]')!);
-		expect(onOpenBot).toHaveBeenCalledWith("bot_ops");
-
-		fireEvent.click(container.querySelector<HTMLButtonElement>('[data-attention-jump="conversation"]')!);
-		expect(onOpenConversation).toHaveBeenCalledWith("conv_ops");
-	});
-
-	it("shows inline role='alert' error when resolve or ack fails (never silently swallows)", async () => {
-		const onResolve = vi.fn().mockRejectedValue(new Error("Approval already expired"));
-		const item = makeAttentionItem("apr_err", "host_approval", {
-			toolName: "deploy",
-			title: "Deploy prod",
-		});
-
-		const { container } = render(<AttentionFeed items={[item]} onResolve={onResolve} />);
-		fireEvent.click(container.querySelector<HTMLButtonElement>('[data-attention-action="approve"]')!);
-
-		const alert = await waitFor(() => {
-			const el = container.querySelector('[role="alert"]');
-			expect(el).not.toBeNull();
-			return el!;
-		});
-		expect(alert.textContent).toContain("Approval already expired");
-	});
-});
-
 const TEST_REPO = gitCheckout("a", DEFAULT_REPO);
 const TEST_RAIL = rail("mac", [TEST_REPO]);
 
 function UnifiedRailHarness({
 	waitingAgents,
 	attentionItems,
+	lostAttention,
 	onResolveAttention,
+	onForgetAttention,
 	onAckAttention,
+	onOpenAttentionDocument,
+	onOpenAttentionBot,
+	onOpenAttentionConversation,
 }: {
 	waitingAgents: ReturnType<typeof makeAgent>[];
 	attentionItems: AttentionItem[];
-	onResolveAttention?: (
-		itemId: string,
-		req: { action: "approve" | "deny" | "resolve" | "dismiss" | "answer"; answer?: string },
-	) => Promise<unknown>;
+	lostAttention?: readonly LostAttentionItem[];
+	onResolveAttention?: (itemId: string, req: AttentionResolveRequest) => Promise<unknown>;
+	onForgetAttention?: (itemId: string) => void;
 	onAckAttention?: (seq: number) => Promise<unknown>;
+	onOpenAttentionDocument?: (docId: string) => void;
+	onOpenAttentionBot?: (botId: string) => void;
+	onOpenAttentionConversation?: (convId: string) => void;
 }) {
 	const nodes = [makeNodeView("mac", waitingAgents)];
 	const agents = railAgents(nodes, () => "other");
@@ -804,12 +644,225 @@ function UnifiedRailHarness({
 				onClosePane={() => {}}
 				onKill={() => {}}
 				attentionItems={attentionItems}
+				{...(lostAttention ? { lostAttention } : {})}
 				{...(onResolveAttention ? { onResolveAttention } : {})}
+				{...(onForgetAttention ? { onForgetAttention } : {})}
 				{...(onAckAttention ? { onAckAttention } : {})}
+				{...(onOpenAttentionDocument ? { onOpenAttentionDocument } : {})}
+				{...(onOpenAttentionBot ? { onOpenAttentionBot } : {})}
+				{...(onOpenAttentionConversation ? { onOpenAttentionConversation } : {})}
 			/>
 		</div>
 	);
 }
+
+function expandRailAttentionRow(container: HTMLElement, itemId: string): HTMLElement {
+	const bell = container.querySelector<HTMLButtonElement>("[data-rail-needs-filter]");
+	if (bell && bell.getAttribute("aria-pressed") === "false") fireEvent.click(bell);
+	const row = container.querySelector<HTMLButtonElement>(`[data-pinned-attention-row="${itemId}"]`)!;
+	expect(row).not.toBeNull();
+	if (row.getAttribute("aria-expanded") !== "true") fireEvent.click(row);
+	const panel = container.querySelector<HTMLElement>(`[data-attention-inline-panel="${itemId}"]`)!;
+	expect(panel).not.toBeNull();
+	return panel;
+}
+
+describe("AgentRail Needs you sidebar rows across every AttentionItem kind", () => {
+	it("renders and resolves host_approval (Approve & Deny)", async () => {
+		localStorage.setItem(RAIL_KEY, JSON.stringify({ view: "project" }));
+		const onResolve = vi.fn().mockResolvedValue({ ok: true });
+		const onOpenConversation = vi.fn();
+		const item = makeAttentionItem("apr_ui", "host_approval", {
+			toolName: "git_push",
+			targetSummary: "origin/main (3 commits)",
+			title: "Push commits to main",
+			convId: "conv_push",
+		});
+
+		const { container } = render(
+			<UnifiedRailHarness
+				waitingAgents={[]}
+				attentionItems={[item]}
+				onResolveAttention={onResolve}
+				onOpenAttentionConversation={onOpenConversation}
+			/>,
+		);
+		const panel = expandRailAttentionRow(container, "apr_ui");
+
+		expect(panel.querySelector('[data-attention-tool="apr_ui"]')?.textContent).toBe("Git push");
+		const solidButtons = [...panel.querySelectorAll("button")].filter((b) => b.className.includes("bg-accent"));
+		expect(solidButtons.map((b) => b.getAttribute("data-attention-action"))).toEqual(["approve"]);
+		expect(panel.className).toContain("border-l-2");
+		expect(panel.textContent).toContain("origin/main (3 commits)");
+
+		fireEvent.click(panel.querySelector<HTMLButtonElement>('[data-attention-action="approve"]')!);
+		await waitFor(() => expect(onResolve).toHaveBeenCalledWith("apr_ui", { action: "approve" }));
+
+		fireEvent.click(panel.querySelector<HTMLButtonElement>('[data-attention-action="deny"]')!);
+		await waitFor(() => expect(onResolve).toHaveBeenCalledWith("apr_ui", { action: "deny" }));
+
+		fireEvent.click(panel.querySelector<HTMLButtonElement>('[data-attention-jump="conversation"]')!);
+		expect(onOpenConversation).toHaveBeenCalledWith("conv_push");
+	});
+
+	it("renders bot_question with inline answer form and Dismiss", async () => {
+		localStorage.setItem(RAIL_KEY, JSON.stringify({ view: "project" }));
+		const onResolve = vi.fn().mockResolvedValue({ ok: true });
+		const item = makeAttentionItem("q_1", "bot_question", {
+			title: "Should I cut v0.12 today?",
+			body: "All release checks passed on staging.",
+			botId: "bot_rel",
+		});
+
+		const { container } = render(<UnifiedRailHarness waitingAgents={[]} attentionItems={[item]} onResolveAttention={onResolve} />);
+		const panel = expandRailAttentionRow(container, "q_1");
+		const input = panel.querySelector<HTMLTextAreaElement>('[data-ask-user-text-input="0"]')!;
+		const submitBtn = panel.querySelector<HTMLButtonElement>('[data-attention-action="answer"]')!;
+		expect(submitBtn.disabled).toBe(true);
+
+		fireEvent.change(input, { target: { value: "Yes, ship after noon" } });
+		expect(submitBtn.disabled).toBe(false);
+		fireEvent.click(submitBtn);
+		await waitFor(() =>
+			expect(onResolve).toHaveBeenCalledWith("q_1", { action: "answer", answers: ["Yes, ship after noon"], from: "needs_you" }),
+		);
+
+		fireEvent.click(panel.querySelector<HTMLButtonElement>('[data-attention-action="dismiss"]')!);
+		await waitFor(() => expect(onResolve).toHaveBeenCalledWith("q_1", { action: "dismiss" }));
+	});
+
+	it("renders bot_memory_proposal preview (title, hook, body) with Accept into memory & Dismiss", async () => {
+		localStorage.setItem(RAIL_KEY, JSON.stringify({ view: "project" }));
+		const onResolve = vi.fn().mockResolvedValue({ ok: true, noteId: "note_9" });
+		const item = makeAttentionItem("mem_ui", "bot_memory_proposal", {
+			botId: "bot_mem",
+			title: "Staging deploy window",
+			metadata: {
+				title: "Staging deploy window",
+				hook: "Always check maintenance window before staging deploys",
+				category: "ops",
+				body: "Deployments run Mondays and Thursdays at 14:00 UTC.",
+			},
+		});
+
+		const { container } = render(<UnifiedRailHarness waitingAgents={[]} attentionItems={[item]} onResolveAttention={onResolve} />);
+		const panel = expandRailAttentionRow(container, "mem_ui");
+		expect(panel.querySelector('[data-attention-memory-hook="mem_ui"]')?.textContent).toContain("Always check maintenance window");
+		expect(panel.querySelector('[data-attention-memory-body="mem_ui"]')?.textContent).toContain("Mondays and Thursdays");
+
+		fireEvent.click(panel.querySelector<HTMLButtonElement>('[data-attention-action="approve"]')!);
+		await waitFor(() => expect(onResolve).toHaveBeenCalledWith("mem_ui", { action: "approve" }));
+
+		fireEvent.click(panel.querySelector<HTMLButtonElement>('[data-attention-action="dismiss"]')!);
+		await waitFor(() => expect(onResolve).toHaveBeenCalledWith("mem_ui", { action: "dismiss" }));
+	});
+
+	it("renders doc_proposal and doc_mention with Review/Open document jump and Dismiss", async () => {
+		localStorage.setItem(RAIL_KEY, JSON.stringify({ view: "project" }));
+		const onResolve = vi.fn().mockResolvedValue({ ok: true });
+		const onOpenDocument = vi.fn();
+		const proposal = makeAttentionItem("doc_p1", "doc_proposal", {
+			docId: "doc_rfc",
+			title: "Proposed edits to RFC-016",
+			targetSummary: "3 hunks in section 4",
+			createdAt: 1_000,
+		});
+		const mention = makeAttentionItem("doc_m1", "doc_mention", {
+			docId: "doc_notes",
+			title: "Mentioned in Launch Notes",
+			body: "@owner please confirm rollout timing",
+			createdAt: 2_000,
+		});
+
+		const { container } = render(
+			<UnifiedRailHarness
+				waitingAgents={[]}
+				attentionItems={[proposal, mention]}
+				onResolveAttention={onResolve}
+				onOpenAttentionDocument={onOpenDocument}
+			/>,
+		);
+
+		const propPanel = expandRailAttentionRow(container, "doc_p1");
+		fireEvent.click(propPanel.querySelector<HTMLButtonElement>('[data-attention-action="open-document"]')!);
+		expect(onOpenDocument).toHaveBeenCalledWith("doc_rfc");
+		fireEvent.click(propPanel.querySelector<HTMLButtonElement>('[data-attention-action="dismiss"]')!);
+		await waitFor(() => expect(onResolve).toHaveBeenCalledWith("doc_p1", { action: "dismiss" }));
+
+		const mentionPanel = expandRailAttentionRow(container, "doc_m1");
+		fireEvent.click(mentionPanel.querySelector<HTMLButtonElement>('[data-attention-action="open-document"]')!);
+		expect(onOpenDocument).toHaveBeenCalledWith("doc_notes");
+	});
+
+	it.each([
+		["bot_paused", "Bot paused due to budget cap", 21],
+		["bot_failure", "Nightly sweep failed 3 times", 22],
+		["node_offline", "Mac Studio went offline", 23],
+		["isolated_quota_full", "Isolated workspace quota reached", 24],
+		["bot_need", "Review PR #412", 25],
+	] as const)("renders %s with Ack, Resolve, Dismiss, and bot/conversation jumps", async (kind, title, seq) => {
+		localStorage.setItem(RAIL_KEY, JSON.stringify({ view: "project" }));
+		const onResolve = vi.fn().mockResolvedValue({ ok: true });
+		const onAck = vi.fn().mockResolvedValue({ ok: true, ackedSeq: seq });
+		const onOpenBot = vi.fn();
+		const onOpenConversation = vi.fn();
+		const item = makeAttentionItem(`inc_${kind}`, kind, {
+			attentionSeq: seq,
+			title,
+			body: `Details for ${kind}`,
+			botId: "bot_ops",
+			convId: "conv_ops",
+		});
+
+		const { container } = render(
+			<UnifiedRailHarness
+				waitingAgents={[]}
+				attentionItems={[item]}
+				onResolveAttention={onResolve}
+				onAckAttention={onAck}
+				onOpenAttentionBot={onOpenBot}
+				onOpenAttentionConversation={onOpenConversation}
+			/>,
+		);
+		const panel = expandRailAttentionRow(container, `inc_${kind}`);
+
+		expect(container.textContent).toContain(title);
+		fireEvent.click(panel.querySelector<HTMLButtonElement>('[data-attention-action="ack"]')!);
+		await waitFor(() => expect(onAck).toHaveBeenCalledWith(seq));
+
+		fireEvent.click(panel.querySelector<HTMLButtonElement>('[data-attention-action="resolve"]')!);
+		await waitFor(() => expect(onResolve).toHaveBeenCalledWith(`inc_${kind}`, { action: "resolve" }));
+
+		fireEvent.click(panel.querySelector<HTMLButtonElement>('[data-attention-action="dismiss"]')!);
+		await waitFor(() => expect(onResolve).toHaveBeenCalledWith(`inc_${kind}`, { action: "dismiss" }));
+
+		fireEvent.click(panel.querySelector<HTMLButtonElement>('[data-attention-jump="bot"]')!);
+		expect(onOpenBot).toHaveBeenCalledWith("bot_ops");
+
+		fireEvent.click(panel.querySelector<HTMLButtonElement>('[data-attention-jump="conversation"]')!);
+		expect(onOpenConversation).toHaveBeenCalledWith("conv_ops");
+	});
+
+	it("shows inline role='alert' error when resolve or ack fails (never silently swallows)", async () => {
+		localStorage.setItem(RAIL_KEY, JSON.stringify({ view: "project" }));
+		const onResolve = vi.fn().mockRejectedValue(new Error("Approval already expired"));
+		const item = makeAttentionItem("apr_err", "host_approval", {
+			toolName: "deploy",
+			title: "Deploy prod",
+		});
+
+		const { container } = render(<UnifiedRailHarness waitingAgents={[]} attentionItems={[item]} onResolveAttention={onResolve} />);
+		const panel = expandRailAttentionRow(container, "apr_err");
+		fireEvent.click(panel.querySelector<HTMLButtonElement>('[data-attention-action="approve"]')!);
+
+		const alert = await waitFor(() => {
+			const el = panel.querySelector('[role="alert"]');
+			expect(el).not.toBeNull();
+			return el!;
+		});
+		expect(alert.textContent).toContain("Approval already expired");
+	});
+});
 
 describe("Unified AgentRail Needs you & ActivityRail attention badge", () => {
 	it("unifies local agents and Cloud AttentionItems under Needs you (longest wait first, 5-row cap, inline expand & resolve)", async () => {
@@ -981,6 +1034,7 @@ describe("Multi-tab AttentionAlerts deduplication", () => {
 
 describe("conversation storage attention label", () => {
 	it("distinguishes conversation storage full from the generic quota label", () => {
+		localStorage.setItem(RAIL_KEY, JSON.stringify({ view: "project" }));
 		const storage = makeAttentionItem("inc_storage", "isolated_quota_full", {
 			title: "Conversation storage full",
 			convId: "conv_1",
@@ -990,12 +1044,14 @@ describe("conversation storage attention label", () => {
 			title: "Isolated workspace quota reached",
 			metadata: {},
 		});
-		const { container } = render(<AttentionFeed items={[storage, generic]} />);
-		const storageCard = container.querySelector('[data-attention-card="inc_storage"]');
-		const genericCard = container.querySelector('[data-attention-card="inc_quota"]');
-		expect(storageCard?.textContent).toContain("Storage full");
-		expect(storageCard?.textContent).not.toContain("Quota reached");
-		expect(genericCard?.textContent).toContain("Quota reached");
-		expect(genericCard?.textContent).not.toContain("Storage full");
+		const { container } = render(<UnifiedRailHarness waitingAgents={[]} attentionItems={[storage, generic]} />);
+		const bell = container.querySelector<HTMLButtonElement>("[data-rail-needs-filter]")!;
+		if (bell.getAttribute("aria-pressed") === "false") fireEvent.click(bell);
+		const storageRow = container.querySelector('[data-pinned-attention-row="inc_storage"]');
+		const genericRow = container.querySelector('[data-pinned-attention-row="inc_quota"]');
+		expect(storageRow?.textContent).toContain("Storage full");
+		expect(storageRow?.textContent).not.toContain("Quota reached");
+		expect(genericRow?.textContent).toContain("Quota reached");
+		expect(genericRow?.textContent).not.toContain("Storage full");
 	});
 });

@@ -18,7 +18,7 @@ export function ConfirmDialog({
 	onCancel,
 }: {
 	title: string;
-	children: ReactNode;
+	children?: ReactNode;
 	confirmLabel: string;
 	busy?: boolean;
 	locked?: boolean;
@@ -46,7 +46,7 @@ export function ConfirmDialog({
 		>
 			<DialogContent aria-labelledby={titleId} data-dialog={label} initialFocus={cancelRef}>
 				<DialogTitle id={titleId}>{title}</DialogTitle>
-				<div className="mt-2 text-ui text-muted">{children}</div>
+				{children ? <div className="mt-2 text-ui text-muted">{children}</div> : null}
 				<DialogFooter>
 					<Button ref={cancelRef} type="button" variant="secondary" size="md" onClick={onCancel} disabled={locked}>
 						Cancel

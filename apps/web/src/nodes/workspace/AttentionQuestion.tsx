@@ -1,0 +1,639 @@
+/**
+ * Shared question card for `bot_question` (and `agent_question`) across Needs you, Bot Home, the chat and the item drawer.
+ * Questions stack vertically; each has option rows (the first marked `Recommended`) and an own-answer row. A tap selects
+ * and never sends. Drafts live in `useMessageDrafts().answers` under `("attention", itemId)` across places and reloads.
+ */
+import { type KeyboardEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Button, ConfirmDialog, cn, SkeletonLines, StatusLabel } from "../../components/ui";
+import { ApiError, apiErrorCode } from "../../lib/api";
+import {
+	type AskUserQuestion,
+	type AttentionItem,
+	type AttentionResolveRequest,
+	type Question,
+	type QuestionAgent,
+	type QuestionDelivery,
+	type QuestionItem,
+	type QuestionUnused,
+	sanitize,
+} from "../contract";
+import { type AnswerToQuestion, isWriting, type TypedAnswers, useMessageDrafts } from "../message-drafts";
+import { EMPTY_QUESTION_DRAFT, QuestionCard } from "./QuestionCard";
+
+const ATTENTION_DRAFT_SCOPE = "attention";
+const NO_ANSWERS: TypedAnswers = { answers: {}, note: "", noteOpen: false };
+const COMPOSING_WRITE_MS = 300;
+const COPIED_RESET_MS = 1_500;
+
+export type QuestionPlace = "chat" | "needs_you" | "bot_home" | "item";
+
+export interface QuestionRecord {
+	itemId: string;
+	kind: string;
+	state: string;
+	title?: string | null | undefined;
+	body?: string | null | undefined;
+	resolution?: string | null | undefined;
+	questions?: readonly Question[] | undefined;
+	answers?: readonly string[] | undefined;
+	answeredFrom?: string | undefined;
+	delivery?: QuestionDelivery | undefined;
+	item?: QuestionItem | undefined;
+	agent?: QuestionAgent | undefined;
+	unused?: QuestionUnused | undefined;
+}
+
+export interface AttentionQuestionProps {
+	item: QuestionRecord;
+	from: QuestionPlace;
+	onResolve?: ((itemId: string, req: AttentionResolveRequest) => Promise<unknown> | unknown) | undefined;
+	/** True when the card displays a lost 409 conflict kept in `useAttention().lost`. */
+	lost?: boolean;
+	/** Called when dismissing a lost card: removes it from `lost` locally without a request. */
+	onForget?: ((itemId: string) => void) | undefined;
+	/** Compact layout inside narrow panes (sidebar `Needs you`, `BotHomePane`). */
+	compact?: boolean;
+	/** Three-line loading skeleton (e.g. a closed question read from the server in the chat). */
+	loading?: boolean;
+	/** Error from loading the question, shown with `Retry`. */
+	loadError?: string | null | undefined;
+	onRetry?: (() => void) | undefined;
+	/** Title already displayed in full by a parent header; hides a matching first question prompt so it is printed once. */
+	shownTitle?: string | undefined;
+	/** Fires when the owner has or clears unsent typed words (for drawer discard guards). */
+	onDirtyChange?: ((dirty: boolean) => void) | undefined;
+	className?: string;
+}
+
+const collapseLine = (text: string | null | undefined): string => text?.replace(/\s+/g, " ").trim() ?? "";
+
+export function questionsOfItem(item: Pick<QuestionRecord, "questions" | "body" | "title">): readonly Question[] {
+	if (item.questions && item.questions.length > 0) return item.questions;
+	const text = sanitize(item.body).trim() || sanitize(item.title).trim();
+	return [{ question: text, options: [] }];
+}
+
+function toAskUserQuestion(question: Question, index: number): AskUserQuestion {
+	const hasOptions = question.options.length > 0;
+	return {
+		id: String(index),
+		prompt: sanitize(question.question).trim(),
+		kind: hasOptions ? "single" : "text",
+		required: true,
+		allowOther: hasOptions,
+		placeholder: hasOptions ? "Other answer…" : "Your answer",
+		options: question.options.map((opt, optIdx) => ({
+			id: String(optIdx),
+			label: sanitize(opt.label),
+			...(opt.detail ? { description: sanitize(opt.detail) } : {}),
+			...(optIdx === 0 ? { recommended: true } : {}),
+		})),
+	};
+}
+
+function answerForQuestion(question: Question, draft: AnswerToQuestion | undefined): string {
+	if (!draft) return "";
+	if (question.options.length === 0) return draft.otherText.trim();
+	if (draft.otherActive) return draft.otherText.trim();
+	if (draft.selected.length > 0) {
+		const idx = Number(draft.selected[0]);
+		const opt = Number.isInteger(idx) ? question.options[idx] : undefined;
+		return opt ? sanitize(opt.label).trim() : "";
+	}
+	return "";
+}
+
+export function answeredFromLabel(from: string | null | undefined): string {
+	switch (from) {
+		case "chat":
+			return "Answered in the chat";
+		case "needs_you":
+			return "Answered in Needs you";
+		case "bot_home":
+			return "Answered in Bot Home";
+		case "item":
+			return "Answered on the item";
+		case "agent":
+			return "Answered at the Agent";
+		case "bot":
+			return "Answered by the Bot";
+		case "phone":
+			return "Answered on the phone";
+		default:
+			return "Answered";
+	}
+}
+
+export function deliveryMeta(delivery: QuestionDelivery | string | null | undefined): { text: string; tone: "blue" | "yellow" | "red" } | null {
+	switch (delivery) {
+		case "pending":
+			return { text: "Sending", tone: "blue" };
+		case "held":
+			return { text: "Bot is paused", tone: "yellow" };
+		case "failed":
+			return { text: "Not delivered", tone: "red" };
+		default:
+			return null;
+	}
+}
+
+function extractConflictItem(error: unknown): AttentionItem | null {
+	if (!(error instanceof ApiError) || error.status !== 409) return null;
+	const body = error.body && typeof error.body === "object" ? (error.body as { details?: unknown }) : undefined;
+	const details = body?.details && typeof body.details === "object" ? (body.details as { item?: unknown }) : undefined;
+	const candidate = details?.item;
+	if (!candidate || typeof candidate !== "object" || typeof (candidate as { itemId?: unknown }).itemId !== "string") return null;
+	return candidate as AttentionItem;
+}
+
+function formatResolveError(error: unknown): string {
+	const code = apiErrorCode(error);
+	if (code === "answer_too_large") return "Your answer is too long.";
+	return error instanceof Error ? error.message : String(error);
+}
+
+function formatOwnAnswersForCopy(questions: readonly Question[], answers: readonly string[]): string {
+	if (questions.length <= 1) return answers[0] ?? "";
+	const parts: string[] = [];
+	for (let i = 0; i < questions.length; i += 1) {
+		const ans = answers[i]?.trim();
+		if (!ans) continue;
+		const prompt = sanitize(questions[i]?.question).trim();
+		parts.push(prompt ? `${prompt}\n${ans}` : ans);
+	}
+	return parts.join("\n\n");
+}
+
+function QuestionAnswersList({
+	questions,
+	answers,
+	compact,
+	hideFirstPrompt = false,
+}: {
+	questions: readonly Question[];
+	answers?: readonly string[] | undefined;
+	compact: boolean;
+	hideFirstPrompt?: boolean;
+}) {
+	return (
+		<div className={cn(compact ? "space-y-1.5" : "space-y-2")}>
+			{questions.map((q, idx) => {
+				const prompt = idx === 0 && hideFirstPrompt ? "" : sanitize(q.question).trim();
+				const answer = answers?.[idx] ? sanitize(answers[idx]).trim() : "";
+				return (
+					<div key={idx} className="space-y-0.5">
+						{prompt && <p className="whitespace-pre-wrap text-meta text-muted [overflow-wrap:anywhere]">{prompt}</p>}
+						{answer && (
+							<p className="whitespace-pre-wrap text-ui font-medium text-ink [overflow-wrap:anywhere]" data-question-answer={String(idx)}>
+								{answer}
+							</p>
+						)}
+					</div>
+				);
+			})}
+		</div>
+	);
+}
+
+export function AttentionQuestion({
+	item,
+	from,
+	onResolve,
+	lost = false,
+	onForget,
+	compact = false,
+	loading = false,
+	loadError = null,
+	onRetry,
+	shownTitle,
+	onDirtyChange,
+	className,
+}: AttentionQuestionProps) {
+	const kept = useMessageDrafts()?.answers;
+	const [typed, setTyped] = useState<TypedAnswers>(() => kept?.read(ATTENTION_DRAFT_SCOPE, item.itemId) ?? NO_ANSWERS);
+	const [busyAction, setBusyAction] = useState<"answer" | "dismiss" | null>(null);
+	const [actionError, setActionError] = useState<string | null>(null);
+	const [lastAction, setLastAction] = useState<"answer" | "dismiss" | null>(null);
+	const [confirmDismiss, setConfirmDismiss] = useState(false);
+	const [localLostItem, setLocalLostItem] = useState<AttentionItem | null>(null);
+	const [submittedOwnAnswers, setSubmittedOwnAnswers] = useState<readonly string[] | null>(null);
+	const [copied, setCopied] = useState(false);
+
+	const cardRef = useRef<HTMLDivElement>(null);
+	const typedRef = useRef(typed);
+	const composingRef = useRef(false);
+	const composingWriteRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+	const copiedTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+	const itemIdRef = useRef(item.itemId);
+
+	useEffect(() => {
+		if (itemIdRef.current === item.itemId) return;
+		itemIdRef.current = item.itemId;
+		const next = kept?.read(ATTENTION_DRAFT_SCOPE, item.itemId) ?? NO_ANSWERS;
+		typedRef.current = next;
+		setTyped(next);
+		setBusyAction(null);
+		setActionError(null);
+		setLastAction(null);
+		setConfirmDismiss(false);
+		setLocalLostItem(null);
+		setSubmittedOwnAnswers(null);
+		setCopied(false);
+	}, [item.itemId, kept]);
+
+	const writeDraft = useCallback(() => {
+		clearTimeout(composingWriteRef.current);
+		composingWriteRef.current = undefined;
+		kept?.write(ATTENTION_DRAFT_SCOPE, item.itemId, typedRef.current);
+	}, [item.itemId, kept]);
+
+	const changeDraft = useCallback(
+		(next: TypedAnswers) => {
+			typedRef.current = next;
+			setTyped(next);
+			if (!composingRef.current) writeDraft();
+			else composingWriteRef.current ??= setTimeout(writeDraft, COMPOSING_WRITE_MS);
+		},
+		[writeDraft],
+	);
+
+	const follow = useCallback(() => {
+		const stored = kept?.read(ATTENTION_DRAFT_SCOPE, item.itemId) ?? NO_ANSWERS;
+		if (composingRef.current || isWriting(cardRef.current) || JSON.stringify(stored) === JSON.stringify(typedRef.current)) return;
+		typedRef.current = stored;
+		setTyped(stored);
+	}, [item.itemId, kept]);
+
+	useEffect(() => {
+		if (!kept) return;
+		const stop = kept.all.subscribe(follow);
+		return () => {
+			stop();
+			if (composingWriteRef.current !== undefined) writeDraft();
+		};
+	}, [follow, kept, writeDraft]);
+
+	useEffect(() => () => clearTimeout(copiedTimerRef.current), []);
+
+	const shownItem = localLostItem ?? item;
+	const isLost = lost || localLostItem !== null;
+	const wasLostRef = useRef(isLost);
+	useEffect(() => {
+		const wasLost = wasLostRef.current;
+		wasLostRef.current = isLost;
+		if (!wasLost && isLost && typeof cardRef.current?.scrollIntoView === "function") {
+			cardRef.current.scrollIntoView({ block: "nearest" });
+		}
+	}, [isLost]);
+	const questions = useMemo(() => questionsOfItem(shownItem), [shownItem]);
+	const askQuestions = useMemo(() => questions.map(toAskUserQuestion), [questions]);
+	const hideFirstPrompt = useMemo(
+		() => Boolean(shownTitle && questions[0] && collapseLine(sanitize(questions[0].question)) === collapseLine(sanitize(shownTitle))),
+		[questions, shownTitle],
+	);
+
+	const currentAnswers = useMemo(
+		() => questions.map((q, idx) => answerForQuestion(q, typed.answers[String(idx)])),
+		[questions, typed.answers],
+	);
+	const hasTypedWords = useMemo(
+		() => Object.values(typed.answers).some((entry) => entry.otherText.trim().length > 0),
+		[typed.answers],
+	);
+	const isOpen = !isLost && shownItem.state === "open";
+	const dirty = isOpen && hasTypedWords;
+
+	useEffect(() => {
+		onDirtyChange?.(dirty);
+	}, [dirty, onDirtyChange]);
+
+	useEffect(
+		() => () => {
+			onDirtyChange?.(false);
+		},
+		[onDirtyChange],
+	);
+
+	if (loading) {
+		return (
+			<div className={cn("py-1", className)} data-attention-question={item.itemId} data-question-state="loading">
+				<SkeletonLines lines={3} />
+			</div>
+		);
+	}
+
+	if (loadError) {
+		return (
+			<div
+				role="alert"
+				className={cn("flex flex-wrap items-center justify-between gap-2 text-meta text-red", className)}
+				data-attention-question={item.itemId}
+				data-question-state="error"
+			>
+				<span className="min-w-0 [overflow-wrap:anywhere]">{loadError}</span>
+				{onRetry && (
+					<Button type="button" variant="ghost" size="xs" onClick={onRetry} data-question-retry="">
+						Retry
+					</Button>
+				)}
+			</div>
+		);
+	}
+
+	const busy = busyAction !== null;
+	const canSubmit = Boolean(onResolve) && !busy && currentAnswers.length === questions.length && currentAnswers.every((a) => a.length > 0);
+	const btnSize = compact ? "xs" : "sm";
+
+	const clearDraft = () => {
+		clearTimeout(composingWriteRef.current);
+		composingWriteRef.current = undefined;
+		typedRef.current = NO_ANSWERS;
+		setTyped(NO_ANSWERS);
+		kept?.remove(ATTENTION_DRAFT_SCOPE, item.itemId);
+	};
+
+	const submitAnswer = async () => {
+		if (!onResolve || busy) return;
+		const answers = questions.map((q, idx) => answerForQuestion(q, typedRef.current.answers[String(idx)]));
+		if (answers.length !== questions.length || answers.some((a) => !a)) return;
+		setBusyAction("answer");
+		setActionError(null);
+		setLastAction("answer");
+		setSubmittedOwnAnswers(answers);
+		try {
+			await onResolve(item.itemId, { action: "answer", answers, from });
+			clearDraft();
+			setSubmittedOwnAnswers(null);
+		} catch (error) {
+			const winner = extractConflictItem(error);
+			if (winner) {
+				setLocalLostItem(winner);
+				setActionError(null);
+			} else {
+				setActionError(formatResolveError(error));
+			}
+		} finally {
+			setBusyAction(null);
+		}
+	};
+
+	const performDismiss = async () => {
+		if (!onResolve || busy) return;
+		setConfirmDismiss(false);
+		setBusyAction("dismiss");
+		setActionError(null);
+		setLastAction("dismiss");
+		try {
+			await onResolve(item.itemId, { action: "dismiss" });
+			clearDraft();
+			setSubmittedOwnAnswers(null);
+		} catch (error) {
+			const winner = extractConflictItem(error);
+			if (winner) {
+				setLocalLostItem(winner);
+				setActionError(null);
+			} else {
+				setActionError(formatResolveError(error));
+			}
+		} finally {
+			setBusyAction(null);
+		}
+	};
+
+	const requestDismiss = () => {
+		if (busy) return;
+		if (hasTypedWords) {
+			setConfirmDismiss(true);
+			return;
+		}
+		void performDismiss();
+	};
+
+	const handleForget = () => {
+		clearDraft();
+		setLocalLostItem(null);
+		setSubmittedOwnAnswers(null);
+		setActionError(null);
+		onForget?.(item.itemId);
+	};
+
+	const handleKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
+		if (busy || !canSubmit || event.defaultPrevented) return;
+		if (event.key !== "Enter" || !(event.metaKey || event.ctrlKey) || event.altKey || event.shiftKey) return;
+		if (event.nativeEvent.isComposing || event.keyCode === 229) return;
+		event.preventDefault();
+		void submitAnswer();
+	};
+
+	const copyOwnWords = async (text: string) => {
+		if (!text) return;
+		try {
+			await navigator.clipboard?.writeText(text);
+			setCopied(true);
+			clearTimeout(copiedTimerRef.current);
+			copiedTimerRef.current = setTimeout(() => setCopied(false), COPIED_RESET_MS);
+		} catch {
+			// Clipboard unavailable in this context; the text stays selectable in the card.
+		}
+	};
+
+	// Lost 409 state: show winner + place + own unsent words with Copy, and Dismiss (forgets locally).
+	// Static lost snapshots never refresh delivery, so omit transient "Sending" (`pending`).
+	if (isLost) {
+		const ownList = currentAnswers.some((a) => a.length > 0) ? currentAnswers : (submittedOwnAnswers ?? []);
+		const ownCopyText = formatOwnAnswersForCopy(questions, ownList);
+		const delivery = shownItem.delivery === "pending" ? null : deliveryMeta(shownItem.delivery);
+		const resolved = shownItem.state === "resolved";
+		const winnerHasAnswers = Boolean(shownItem.answers && shownItem.answers.length > 0);
+		const place = winnerHasAnswers ? answeredFromLabel(shownItem.answeredFrom) : answeredFromLabel(shownItem.answeredFrom ?? "chat");
+
+		return (
+			<div
+				ref={cardRef}
+				className={cn(compact ? "space-y-2" : "space-y-2.5", className)}
+				data-attention-question={shownItem.itemId}
+				data-question-state="lost"
+			>
+				<div role="status" aria-live="polite" className="flex flex-wrap items-center gap-2">
+					{resolved ? (
+						<StatusLabel tone="yellow" data-question-lost-status="already_answered">
+							Already answered
+						</StatusLabel>
+					) : (
+						<StatusLabel tone="neutral" data-question-lost-status={shownItem.state}>
+							{shownItem.state === "cancelled" ? "Cancelled" : "Dismissed"}
+						</StatusLabel>
+					)}
+				</div>
+
+				<QuestionAnswersList
+					questions={questions}
+					answers={winnerHasAnswers ? shownItem.answers : undefined}
+					compact={compact}
+					hideFirstPrompt={hideFirstPrompt}
+				/>
+
+				{resolved && (
+					<div className="flex flex-wrap items-center gap-2 text-meta text-muted" data-question-meta="">
+						<span data-question-place="">{place}</span>
+						{delivery && (
+							<StatusLabel tone={delivery.tone} data-question-delivery={shownItem.delivery}>
+								{delivery.text}
+							</StatusLabel>
+						)}
+					</div>
+				)}
+
+				{ownCopyText && (
+					<div className="space-y-1 border-t border-line pt-2" data-question-own-unsent="">
+						<div className="flex items-center justify-between gap-2">
+							<span className="text-meta font-medium text-muted">Your answer was not sent</span>
+							<Button type="button" variant="secondary" size="xs" onClick={() => void copyOwnWords(ownCopyText)} data-question-copy="">
+								{copied ? "Copied" : "Copy"}
+							</Button>
+						</div>
+						<p className="whitespace-pre-wrap text-ui text-ink [overflow-wrap:anywhere]" data-question-own-words="">
+							{ownCopyText}
+						</p>
+					</div>
+				)}
+
+				<div>
+					<Button type="button" variant="ghost" size={btnSize} onClick={handleForget} data-attention-action="dismiss">
+						Dismiss
+					</Button>
+				</div>
+			</div>
+		);
+	}
+
+	// Closed state: each question with its answer, where it was given, and delivery if not `delivered`.
+	if (shownItem.state !== "open") {
+		const delivery = deliveryMeta(shownItem.delivery);
+		const resolved = shownItem.state === "resolved";
+		const hasAnswers = Boolean(shownItem.answers && shownItem.answers.length > 0);
+		const place = hasAnswers ? answeredFromLabel(shownItem.answeredFrom) : answeredFromLabel(shownItem.answeredFrom ?? "chat");
+
+		return (
+			<div
+				className={cn(compact ? "space-y-1.5" : "space-y-2", className)}
+				data-attention-question={shownItem.itemId}
+				data-question-state={shownItem.state}
+			>
+				<QuestionAnswersList
+					questions={questions}
+					answers={hasAnswers ? shownItem.answers : undefined}
+					compact={compact}
+					hideFirstPrompt={hideFirstPrompt}
+				/>
+				<div className="flex flex-wrap items-center gap-2 text-meta text-muted" data-question-meta="">
+					{resolved ? (
+						<span data-question-place="">{place}</span>
+					) : (
+						<span data-question-closed-label="">{shownItem.state === "cancelled" ? "Cancelled" : "Dismissed"}</span>
+					)}
+					{resolved && delivery && (
+						<StatusLabel tone={delivery.tone} data-question-delivery={shownItem.delivery}>
+							{delivery.text}
+						</StatusLabel>
+					)}
+				</div>
+			</div>
+		);
+	}
+
+	// Open state: stacked QuestionCards + Send answer & Dismiss.
+	return (
+		<div
+			ref={cardRef}
+			className={cn(compact ? "space-y-2" : "space-y-3", className)}
+			onKeyDown={handleKeyDown}
+			onCompositionStart={() => {
+				composingRef.current = true;
+			}}
+			onCompositionEnd={() => {
+				composingRef.current = false;
+				writeDraft();
+			}}
+			data-attention-question={shownItem.itemId}
+			data-question-state="open"
+		>
+			<div className={cn(compact ? "space-y-2.5" : "space-y-3")}>
+				{askQuestions.map((question, idx) => (
+					<QuestionCard
+						key={question.id}
+						question={question}
+						draft={typed.answers[question.id] ?? EMPTY_QUESTION_DRAFT}
+						onDraftChange={(next) => {
+							changeDraft({ ...typedRef.current, answers: { ...typedRef.current.answers, [question.id]: next } });
+						}}
+						disabled={busy}
+						hidePrompt={idx === 0 && hideFirstPrompt}
+						className="bg-transparent px-0 py-0"
+					/>
+				))}
+			</div>
+
+			{onResolve && (
+				<div className="flex flex-wrap items-center gap-1.5">
+					<Button
+						type="button"
+						variant="default"
+						size={btnSize}
+						className={compact ? "max-sm:h-11 max-sm:px-3" : undefined}
+						disabled={!canSubmit}
+						aria-busy={busyAction === "answer"}
+						onClick={() => void submitAnswer()}
+						data-attention-action="answer"
+					>
+						Send answer
+					</Button>
+					<Button
+						type="button"
+						variant="ghost"
+						size={btnSize}
+						className={compact ? "max-sm:h-11 max-sm:px-3" : undefined}
+						disabled={busy}
+						aria-busy={busyAction === "dismiss"}
+						onClick={requestDismiss}
+						data-attention-action="dismiss"
+					>
+						Dismiss
+					</Button>
+				</div>
+			)}
+
+			{actionError && (
+				<div
+					role="alert"
+					className="flex flex-wrap items-center justify-between gap-2 text-meta text-red"
+					data-attention-error={shownItem.itemId}
+				>
+					<span className="min-w-0 [overflow-wrap:anywhere]">{actionError}</span>
+					{onResolve && (
+						<Button
+							type="button"
+							variant="ghost"
+							size="xs"
+							disabled={busy}
+							onClick={() => void (lastAction === "dismiss" ? performDismiss() : submitAnswer())}
+							data-question-retry=""
+						>
+							Retry
+						</Button>
+					)}
+				</div>
+			)}
+
+			{confirmDismiss && (
+				<ConfirmDialog
+					title="Discard your answer?"
+					confirmLabel="Dismiss"
+					label="confirm-dismiss-question"
+					onCancel={() => setConfirmDismiss(false)}
+					onConfirm={() => void performDismiss()}
+				/>
+			)}
+		</div>
+	);
+}

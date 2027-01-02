@@ -1,10 +1,12 @@
 // @vitest-environment jsdom
+import { createMemoryDevice, Outbox } from "@pika/outbox";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { type ComponentProps, useState } from "react";
 import { MemoryRouter } from "react-router";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { CloudBotAutomation, CloudBotRecord, CloudBotWebhook } from "../src/lib/api";
 import type { BotRunRecord } from "../src/nodes/contract";
+import { MessageDrafts, MessageDraftsContext } from "../src/nodes/message-drafts";
 import type { BotAutomationsTabProps } from "../src/nodes/workspace/bots/BotAutomationsTab";
 import { BotHomePane } from "../src/nodes/workspace/bots/BotHomePane";
 import type { BotIdentityTabProps } from "../src/nodes/workspace/bots/BotIdentityTab";
@@ -111,7 +113,6 @@ const row = (item: BotNeedItem) => document.querySelector<HTMLElement>(`[data-bo
 const toggle = (item: BotNeedItem) => document.querySelector<HTMLElement>(`[data-bot-need-toggle="${item.itemId}"]`)!;
 const body = (item: BotNeedItem) => within(document.querySelector<HTMLElement>(`[data-bot-need-body="${item.itemId}"]`)!);
 const quick = (item: BotNeedItem) => document.querySelector<HTMLElement>(`[data-bot-need-quick="${item.itemId}"]`);
-const draft = (item: BotNeedItem) => document.querySelector<HTMLTextAreaElement>(`[data-bot-need-draft="${item.itemId}"]`)!;
 const labels = (item: BotNeedItem) =>
 	body(item)
 		.getAllByRole("button")
@@ -185,26 +186,43 @@ describe("Needs you", () => {
 	});
 
 	it("keeps the answer when sending fails, also when the row moves and the pane is mounted again", async () => {
+		const drafts = new MessageDrafts(new Outbox(createMemoryDevice()));
+		const stopDrafts = drafts.connect();
+		await drafts.ready();
 		const first = need("bot_need", { title: "First" });
 		const question = need("bot_question", { title: "Which branch?" });
 		const onResolveNeed = vi.fn(async () => {
 			throw new Error("Conversation is released");
 		});
-		const { rerender } = pane({ needs: ready([first, question]), onResolveNeed });
+		const props = paneProps({ needs: ready([first, question]), onResolveNeed });
+		const renderWithDrafts = (next: Partial<PaneProps> = {}) => (
+			<MemoryRouter>
+				<MessageDraftsContext.Provider value={drafts}>
+					<BotHomePane {...props} {...next} />
+				</MessageDraftsContext.Provider>
+			</MemoryRouter>
+		);
+		const view = render(renderWithDrafts());
+		const questionDraft = () =>
+			document.querySelector<HTMLTextAreaElement>(`[data-bot-need-body="${question.itemId}"] [data-ask-user-text-input="0"]`)!;
+
 		await press(toggle(question));
 		expect((body(question).getByRole("button", { name: "Send answer" }) as HTMLButtonElement).disabled).toBe(true);
-		fireEvent.change(draft(question), { target: { value: "main, please" } });
+		fireEvent.change(questionDraft(), { target: { value: "main, please" } });
 		await press(body(question).getByRole("button", { name: "Send answer" }));
-		expect(onResolveNeed).toHaveBeenCalledWith(question.itemId, "answer", "main, please");
-		expect(row(question).querySelector("[role=alert]")?.textContent).toBe("Conversation is released");
-		expect(draft(question).value).toBe("main, please");
+		expect(onResolveNeed).toHaveBeenCalledWith(question.itemId, "answer", { answers: ["main, please"], from: "bot_home" });
+		expect(row(question).querySelector("[role=alert]")?.textContent).toContain("Conversation is released");
+		expect(questionDraft().value).toBe("main, please");
 
-		rerender({ needs: ready([question]) });
-		expect(draft(question).value).toBe("main, please");
-		cleanup();
-		pane({ needs: ready([question]) });
+		view.rerender(renderWithDrafts({ needs: ready([question]) }));
+		expect(questionDraft().value).toBe("main, please");
+		view.unmount();
+
+		render(renderWithDrafts({ needs: ready([question]) }));
 		await press(toggle(question));
-		expect(draft(question).value).toBe("main, please");
+		expect(questionDraft().value).toBe("main, please");
+		stopDrafts();
+		drafts.dispose();
 	});
 
 	it("runs a failed schedule again and then resolves the row", async () => {

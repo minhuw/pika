@@ -1,42 +1,22 @@
-import {
-	AlertTriangle,
-	Bot,
-	Brain,
-	Check,
-	ChevronRight,
-	FileText,
-	Gauge,
-	HelpCircle,
-	MessageSquare,
-	PauseCircle,
-	ShieldAlert,
-	WifiOff,
-	X,
-} from "lucide-react";
-import { type FormEvent, useLayoutEffect, useRef, useState } from "react";
+import { Bot, Check, ChevronRight, FileText, MessageSquare, X } from "lucide-react";
+import { useLayoutEffect, useRef, useState } from "react";
 import { uiIcon } from "../../components/icons";
 import { cn, Pressable } from "../../components/ui";
 import { Button } from "../../components/ui/button";
-import { Input } from "../../components/ui/input";
+import { StatusLabel } from "../../components/ui/status";
 import { tip } from "../chrome/Tooltips";
 import { type AttentionItem, type AttentionItemKind, type AttentionResolveRequest, sanitize } from "../contract";
-import { isOpenAttentionItem, sortAttentionItems } from "../useAttention";
+import { isLostApprovalState, type LostAttentionItem, lostApprovalStateLabel } from "../useAttention";
+import { AttentionQuestion } from "./AttentionQuestion";
 import { shortAgo } from "./inbox";
 
 export interface AttentionActionCallbacks {
 	onResolve?: (itemId: string, req: AttentionResolveRequest) => unknown;
+	onForget?: (itemId: string) => void;
 	onAck?: (attentionSeq: number) => unknown;
 	onOpenDocument?: (docId: string) => void;
 	onOpenBot?: (botId: string) => void;
 	onOpenConversation?: (convId: string) => void;
-}
-
-export interface AttentionFeedProps extends AttentionActionCallbacks {
-	items: readonly AttentionItem[];
-	mode?: "cards" | "sidebar";
-	now?: number;
-	emptyText?: string;
-	className?: string;
 }
 
 const KIND_LABELS: Record<AttentionItemKind, string> = {
@@ -145,38 +125,21 @@ export function attentionMatchesFilter(item: AttentionItem, query: string): bool
 	return fields.some((field) => field.toLowerCase().includes(needle));
 }
 
-function AttentionKindGlyph({ kind, className }: { kind: AttentionItemKind; className?: string }) {
-	const iconProps = { ...uiIcon(14), className: cn("shrink-0", className) };
-	switch (kind) {
-		case "host_approval":
-			return <ShieldAlert {...iconProps} />;
-		case "bot_question":
-			return <HelpCircle {...iconProps} />;
-		case "bot_memory_proposal":
-			return <Brain {...iconProps} />;
-		case "doc_proposal":
-		case "doc_mention":
-			return <FileText {...iconProps} />;
-		case "bot_paused":
-			return <PauseCircle {...iconProps} />;
-		case "bot_failure":
-			return <AlertTriangle {...iconProps} />;
-		case "node_offline":
-			return <WifiOff {...iconProps} />;
-		case "isolated_quota_full":
-			return <Gauge {...iconProps} />;
-		case "bot_need":
-			return <Bot {...iconProps} />;
-	}
-}
-
-function AttentionDot({ kind, metadata }: { kind: AttentionItemKind; metadata?: Record<string, unknown> | null }) {
-	const tone = FAILURE_KINDS.has(kind) ? "bg-red-glyph" : "bg-yellow-glyph";
+function AttentionDot({
+	kind,
+	metadata,
+	lostApprovalLabel,
+}: {
+	kind: AttentionItemKind;
+	metadata?: Record<string, unknown> | null;
+	lostApprovalLabel?: string | undefined;
+}) {
+	const tone = lostApprovalLabel || FAILURE_KINDS.has(kind) ? "bg-red-glyph" : "bg-yellow-glyph";
 	return (
 		<span
 			className="inline-flex size-3 shrink-0 items-center justify-center"
 			role="img"
-			aria-label={attentionKindLabel(kind, metadata)}
+			aria-label={lostApprovalLabel ?? attentionKindLabel(kind, metadata)}
 			data-attention-dot={kind}
 		>
 			<span className={cn("block size-[6px] rounded-full", tone)} />
@@ -186,19 +149,21 @@ function AttentionDot({ kind, metadata }: { kind: AttentionItemKind; metadata?: 
 
 interface AttentionItemBodyProps extends AttentionActionCallbacks {
 	item: AttentionItem;
+	lost?: LostAttentionItem | undefined;
 	compact?: boolean;
 }
 
 function AttentionItemBody({
 	item,
+	lost,
 	compact = false,
 	onResolve,
+	onForget,
 	onAck,
 	onOpenDocument,
 	onOpenBot,
 	onOpenConversation,
 }: AttentionItemBodyProps) {
-	const [answer, setAnswer] = useState("");
 	const [busyAction, setBusyAction] = useState<string | null>(null);
 	const [actionError, setActionError] = useState<string | null>(null);
 	const [acked, setAcked] = useState(false);
@@ -210,6 +175,7 @@ function AttentionItemBody({
 	const targetSummary = sanitize(item.targetSummary).trim() || undefined;
 	const bodyText = sanitize(item.body).trim() || undefined;
 	const reasonText = metaString(item.metadata, "reason");
+	const convId = item.convId || (item.kind === "bot_failure" ? metaString(item.metadata, "conversationId") : undefined);
 
 	const runAction = async (actionKey: string, fn: () => unknown) => {
 		if (busy) return;
@@ -279,6 +245,30 @@ function AttentionItemBody({
 
 	const renderControls = () => {
 		if (item.kind === "host_approval") {
+			if (lost) {
+				return (
+					<div className="w-full space-y-1.5" data-attention-lost-approval={item.itemId}>
+						<StatusLabel tone="red">{lostApprovalStateLabel(item.state)}</StatusLabel>
+						{lost.message && (
+							<p role="alert" className="text-meta text-red [overflow-wrap:anywhere]" data-attention-lost-message={item.itemId}>
+								{lost.message}
+							</p>
+						)}
+						<div>
+							<Button
+								type="button"
+								variant="ghost"
+								size="sm"
+								className={btnClass}
+								data-attention-action="dismiss"
+								onClick={() => onForget?.(item.itemId)}
+							>
+								Dismiss
+							</Button>
+						</div>
+					</div>
+				);
+			}
 			return (
 				<div className="flex flex-wrap items-center gap-1.5">
 					{onResolve && (
@@ -316,57 +306,16 @@ function AttentionItemBody({
 		}
 
 		if (item.kind === "bot_question") {
-			const handleSubmit = (event: FormEvent) => {
-				event.preventDefault();
-				const trimmed = answer.trim();
-				if (!trimmed || !onResolve) return;
-				void runAction("answer", async () => {
-					await onResolve(item.itemId, { action: "answer", answers: [trimmed], from: "needs_you" });
-					setAnswer("");
-				});
-			};
 			return (
-				<form onSubmit={handleSubmit} className="space-y-1.5" data-attention-question-form={item.itemId}>
-					<Input
-						type="text"
-						value={answer}
-						onChange={(event) => setAnswer(event.target.value)}
-						placeholder="Type your answer…"
-						aria-label={`Answer ${title}`}
-						disabled={busy}
-						className={cn("font-sans", compact && "h-6 px-2 text-meta")}
-						data-attention-answer-input={item.itemId}
-					/>
-					<div className="flex flex-wrap items-center gap-1.5">
-						{onResolve && (
-							<>
-								<Button
-									type="submit"
-									variant="default"
-									size="sm"
-									className={btnClass}
-									disabled={busy || answer.trim().length === 0}
-									aria-busy={busyAction === "answer"}
-									data-attention-action="answer"
-								>
-									Submit answer
-								</Button>
-								<Button
-									type="button"
-									variant="ghost"
-									size="sm"
-									className={btnClass}
-									disabled={busy}
-									aria-busy={busyAction === "dismiss"}
-									data-attention-action="dismiss"
-									onClick={() => void runAction("dismiss", () => onResolve(item.itemId, { action: "dismiss" }))}
-								>
-									Dismiss
-								</Button>
-							</>
-						)}
-					</div>
-				</form>
+				<AttentionQuestion
+					item={item}
+					from="needs_you"
+					lost={Boolean(lost)}
+					onResolve={onResolve}
+					onForget={onForget}
+					compact={compact}
+					className="w-full"
+				/>
 			);
 		}
 
@@ -497,12 +446,12 @@ function AttentionItemBody({
 	};
 
 	const hasBotJump = Boolean(item.botId && onOpenBot);
-	const hasConvJump = Boolean(item.convId && onOpenConversation);
+	const hasConvJump = Boolean(convId && onOpenConversation);
 	const hasDocJump = Boolean(item.docId && onOpenDocument && item.kind !== "doc_proposal" && item.kind !== "doc_mention");
 
 	return (
 		<div className="space-y-2" data-attention-body={item.itemId}>
-			{renderDetail()}
+			{item.kind !== "bot_question" && renderDetail()}
 			<div className="flex flex-wrap items-center justify-between gap-2">
 				{renderControls()}
 				{(hasBotJump || hasConvJump || hasDocJump) && (
@@ -523,7 +472,7 @@ function AttentionItemBody({
 						{hasConvJump && (
 							<Button
 								type="button"
-								onClick={() => onOpenConversation!(item.convId!)}
+								onClick={() => onOpenConversation!(convId!)}
 								className="inline-flex h-6 items-center gap-1 rounded-xs px-1 text-meta font-medium text-blue hover:underline"
 								data-attention-jump="conversation"
 								variant="ghost"
@@ -549,7 +498,7 @@ function AttentionItemBody({
 					</div>
 				)}
 			</div>
-			{actionError && (
+			{actionError && !lost && (
 				<p role="alert" className="text-meta text-red" data-attention-error={item.itemId}>
 					{actionError}
 				</p>
@@ -560,6 +509,7 @@ function AttentionItemBody({
 
 export interface AttentionSidebarRowProps extends AttentionActionCallbacks {
 	item: AttentionItem;
+	lost?: LostAttentionItem | undefined;
 	now: number;
 	expanded: boolean;
 	onToggle: () => void;
@@ -573,19 +523,23 @@ export interface AttentionSidebarRowProps extends AttentionActionCallbacks {
  */
 export function AttentionSidebarRow({
 	item,
+	lost,
 	now,
 	expanded,
 	onToggle,
 	onReveal,
 	parent,
 	onResolve,
+	onForget,
 	onAck,
 	onOpenDocument,
 	onOpenBot,
 	onOpenConversation,
 }: AttentionSidebarRowProps) {
 	const title = attentionItemLabel(item);
-	const kindLabel = attentionKindLabel(item.kind, item.metadata);
+	const lostApproval = Boolean(lost && item.kind === "host_approval" && isLostApprovalState(item.state));
+	const lostApprovalLabel = lostApproval ? lostApprovalStateLabel(item.state) : undefined;
+	const kindLabel = lostApprovalLabel ?? attentionKindLabel(item.kind, item.metadata);
 	const rowId = `needs:attention:${item.itemId}`;
 	const button = useRef<HTMLButtonElement>(null);
 	useLayoutEffect(() => {
@@ -609,7 +563,7 @@ export function AttentionSidebarRow({
 				data-pinned-attention-row={item.itemId}
 				variant="row"
 			>
-				<AttentionDot kind={item.kind} metadata={item.metadata} />
+				<AttentionDot kind={item.kind} metadata={item.metadata} lostApprovalLabel={lostApprovalLabel} />
 				<span className="min-w-0 flex-1 truncate text-ui font-medium text-ink">{title}</span>
 				<span className="hidden max-w-[76px] shrink-0 truncate rounded-xs bg-soft px-1.5 py-px text-meta text-subtle @min-[280px]/sidebar:inline-block">
 					{kindLabel}
@@ -626,11 +580,19 @@ export function AttentionSidebarRow({
 				/>
 			</Pressable>
 			{expanded && (
-				<div className="mt-1 mb-1 border-l-2 border-yellow-glyph pl-2.5 py-1 pr-1" data-attention-inline-panel={item.itemId}>
+				<div
+					className={cn(
+						"mt-1 mb-1 border-l-2 py-1 pr-1 pl-2.5",
+						lostApproval ? "border-red-glyph" : "border-yellow-glyph",
+					)}
+					data-attention-inline-panel={item.itemId}
+				>
 					<AttentionItemBody
 						item={item}
+						lost={lost}
 						compact
 						{...(onResolve ? { onResolve } : {})}
+						{...(onForget ? { onForget } : {})}
 						{...(onAck ? { onAck } : {})}
 						{...(onOpenDocument ? { onOpenDocument } : {})}
 						{...(onOpenBot ? { onOpenBot } : {})}
@@ -639,92 +601,5 @@ export function AttentionSidebarRow({
 				</div>
 			)}
 		</li>
-	);
-}
-
-/**
- * Unified `Needs you` feed rendering every `AttentionItem` kind in either full card-list mode (`mode="cards"`)
- * or compact expandable sidebar rows (`mode="sidebar"`).
- */
-export function AttentionFeed({
-	items,
-	mode = "cards",
-	now = Date.now(),
-	emptyText,
-	className,
-	onResolve,
-	onAck,
-	onOpenDocument,
-	onOpenBot,
-	onOpenConversation,
-}: AttentionFeedProps) {
-	const [expandedId, setExpandedId] = useState<string | null>(null);
-	const ordered = sortAttentionItems(items.filter(isOpenAttentionItem));
-
-	if (ordered.length === 0) {
-		if (!emptyText) return null;
-		return (
-			<p className={cn("text-talk text-subtle", className)} data-attention-empty="">
-				{emptyText}
-			</p>
-		);
-	}
-
-	if (mode === "sidebar") {
-		return (
-			<ul className={cn("space-y-0.5", className)} aria-label="Needs you items" data-attention-feed="sidebar">
-				{ordered.map((item) => (
-					<AttentionSidebarRow
-						key={item.itemId}
-						item={item}
-						now={now}
-						expanded={expandedId === item.itemId}
-						onToggle={() => setExpandedId((cur) => (cur === item.itemId ? null : item.itemId))}
-						{...(onResolve ? { onResolve } : {})}
-						{...(onAck ? { onAck } : {})}
-						{...(onOpenDocument ? { onOpenDocument } : {})}
-						{...(onOpenBot ? { onOpenBot } : {})}
-						{...(onOpenConversation ? { onOpenConversation } : {})}
-					/>
-				))}
-			</ul>
-		);
-	}
-
-	return (
-		<ul className={cn("divide-y divide-line", className)} aria-label="Needs you" data-attention-feed="cards">
-			{ordered.map((item) => {
-				const title = attentionItemLabel(item);
-				const kindLabel = attentionKindLabel(item.kind, item.metadata);
-				const isFailure = FAILURE_KINDS.has(item.kind);
-				return (
-					<li
-						key={item.itemId}
-						className="space-y-2 border-l-2 border-yellow-glyph px-3 py-2.5"
-						data-attention-card={item.itemId}
-						data-attention-kind={item.kind}
-					>
-						<div className="flex items-start justify-between gap-2">
-							<div className="flex min-w-0 items-center gap-2">
-								<AttentionKindGlyph kind={item.kind} className={isFailure ? "text-red" : "text-yellow"} />
-								<span className="min-w-0 truncate text-ui font-medium text-ink">{title}</span>
-							</div>
-							<div className="flex shrink-0 items-center gap-2 text-meta text-subtle tnum">
-								<span className={cn("font-medium", isFailure ? "text-red" : "text-yellow")}>{kindLabel}</span>
-								<span data-attention-age={item.itemId}>{shortAgo(item.createdAt, now)}</span>
-							</div>
-						</div>
-						<AttentionItemBody
-							item={item}
-							{...(onResolve ? { onResolve } : {})}
-							{...(onAck ? { onAck } : {})}
-							{...(onOpenDocument ? { onOpenDocument } : {})}
-							{...(onOpenBot ? { onOpenBot } : {})}
-							{...(onOpenConversation ? { onOpenConversation } : {})}
-						/>
-					</li>
-				);
-			})}
-		</ul>
 	);
 }

@@ -5,8 +5,17 @@
  */
 import type { BotConversationSummary, CloudBotAutomation, CloudBotRecord, CloudBotWebhook } from "../../../lib/api";
 import type { NodeView } from "../../client";
-import type { AgentInfo, AttentionItem, BotNeedRecord } from "../../contract";
-import { isOpenAttentionItem, sortAttentionItems } from "../../useAttention";
+import type {
+	AgentInfo,
+	AttentionItem,
+	BotNeedRecord,
+	Question,
+	QuestionAgent,
+	QuestionDelivery,
+	QuestionItem,
+	QuestionUnused,
+} from "../../contract";
+import { isOpenAttentionItem, type LostAttentionItem, sortAttentionItems } from "../../useAttention";
 import { deriveAgentActor } from "../cloudCollaboration";
 import { agentRawSection } from "../inbox";
 import { isBotPaused, needKindLabel } from "./types";
@@ -14,6 +23,9 @@ import { isBotPaused, needKindLabel } from "./types";
 // ---------------------------------------------------------------------------
 // What waits for the owner
 // ---------------------------------------------------------------------------
+
+/** Payload carried by `onResolveNeed`: `{ answers, from }` for `answer`, optional text otherwise. */
+export type NeedResolvePayload = string | { readonly answers: readonly string[]; readonly from: string };
 
 export interface BotNeedItem {
 	itemId: string;
@@ -29,16 +41,29 @@ export interface BotNeedItem {
 	docId?: string;
 	metadata: Record<string, unknown>;
 	resolution?: string;
+	questions?: readonly Question[];
+	answers?: readonly string[];
+	answeredFrom?: string;
+	delivery?: QuestionDelivery;
+	item?: QuestionItem;
+	agent?: QuestionAgent;
+	unused?: QuestionUnused;
+	/** Kept after a 409 conflict (lost answer or cancelled approval) until dismissed. */
+	lost?: boolean;
+	lostCode?: string;
+	lostMessage?: string;
 	createdAt: number;
 	resolvedAt?: number;
 }
 
 export interface BotAttentionFeed {
 	items: readonly AttentionItem[];
+	lost?: readonly LostAttentionItem[];
 	loading: boolean;
 	error: string | null;
 	unsupported: boolean;
 	refresh: () => unknown;
+	forget?: (itemId: string) => void;
 }
 
 export interface BotNeedsView {
@@ -59,6 +84,12 @@ type NeedRow = Partial<Omit<AttentionItem, "kind" | "status">> &
 export function normalizeNeed(raw: AttentionItem | BotNeedRecord): BotNeedItem {
 	const row: NeedRow = raw;
 	const state = row.state ?? row.status ?? "unknown";
+	const metadata = row.metadata ?? {};
+	const failureConvId =
+		row.kind === "bot_failure" && typeof metadata.conversationId === "string" && metadata.conversationId.trim()
+			? metadata.conversationId.trim()
+			: undefined;
+	const convId = row.convId || failureConvId;
 	return {
 		itemId: row.itemId ?? row.id,
 		botId: row.botId ?? null,
@@ -69,10 +100,17 @@ export function normalizeNeed(raw: AttentionItem | BotNeedRecord): BotNeedItem {
 		...(row.body ? { body: row.body } : {}),
 		...(row.targetSummary ? { targetSummary: row.targetSummary } : {}),
 		...(row.toolName ? { toolName: row.toolName } : {}),
-		...(row.convId ? { convId: row.convId } : {}),
+		...(convId ? { convId } : {}),
 		...(row.docId ? { docId: row.docId } : {}),
-		metadata: row.metadata ?? {},
+		metadata,
 		...(row.resolution ? { resolution: row.resolution } : {}),
+		...(row.questions ? { questions: row.questions } : {}),
+		...(row.answers ? { answers: row.answers } : {}),
+		...(row.answeredFrom ? { answeredFrom: row.answeredFrom } : {}),
+		...(row.delivery ? { delivery: row.delivery } : {}),
+		...(row.item ? { item: row.item } : {}),
+		...(row.agent ? { agent: row.agent } : {}),
+		...(row.unused ? { unused: row.unused } : {}),
 		createdAt: row.createdAt,
 		...(typeof row.resolvedAt === "number" ? { resolvedAt: row.resolvedAt } : {}),
 	};
@@ -83,9 +121,24 @@ const byLongestWait = (a: BotNeedItem, b: BotNeedItem): number =>
 
 const feedReady = (feed: BotAttentionFeed): boolean => !feed.loading && feed.error === null && !feed.unsupported;
 
+function lostNeedsOf(feed: BotAttentionFeed | undefined, botId: string, openIds: ReadonlySet<string>): BotNeedItem[] {
+	const out: BotNeedItem[] = [];
+	for (const entry of feed?.lost ?? []) {
+		if (entry.item.botId !== botId || openIds.has(entry.item.itemId)) continue;
+		out.push({
+			...normalizeNeed(entry.item),
+			lost: true,
+			...(entry.code ? { lostCode: entry.code } : {}),
+			...(entry.message ? { lostMessage: entry.message } : {}),
+		});
+	}
+	return out.sort(byLongestWait);
+}
+
 /**
  * The open items of one Bot, the longest wait first. Only a ready feed holds all of them. Before that the rows come from
  * the Bot's detail, which has at most 100 of any state, so the count stays the one of the server.
+ * Lost 409 rows are appended for display, never counted in `count`.
  */
 export function selectBotNeeds(
 	feed: BotAttentionFeed | undefined,
@@ -93,14 +146,19 @@ export function selectBotNeeds(
 	detailNeeds: readonly BotNeedRecord[] = [],
 ): BotNeedsView {
 	if (feed && feedReady(feed)) {
-		const items = sortAttentionItems(feed.items.filter((item) => item.botId === bot.id && isOpenAttentionItem(item))).map(normalizeNeed);
-		return { items, count: items.length, complete: true, loading: false, error: null };
+		const openItems = sortAttentionItems(feed.items.filter((item) => item.botId === bot.id && isOpenAttentionItem(item))).map(normalizeNeed);
+		const openIds = new Set(openItems.map((need) => need.itemId));
+		const lostItems = lostNeedsOf(feed, bot.id, openIds);
+		return { items: [...openItems, ...lostItems], count: openItems.length, complete: true, loading: false, error: null };
 	}
+	const openItems = detailNeeds
+		.map(normalizeNeed)
+		.filter((need) => need.open)
+		.sort(byLongestWait);
+	const openIds = new Set(openItems.map((need) => need.itemId));
+	const lostItems = lostNeedsOf(feed, bot.id, openIds);
 	return {
-		items: detailNeeds
-			.map(normalizeNeed)
-			.filter((need) => need.open)
-			.sort(byLongestWait),
+		items: [...openItems, ...lostItems],
 		count: bot.openNeedsCount ?? 0,
 		complete: false,
 		loading: feed?.loading ?? false,

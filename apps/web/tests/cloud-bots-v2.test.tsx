@@ -1029,14 +1029,19 @@ describe("Cloud Bot v2 — Bot Home & Live Cloud Bot Direct Chat on Conversation
 		fireEvent.click(approval.getByRole("button", { name: "Open run" }));
 		expect(onSelectConversation).toHaveBeenCalledWith(bot.id, "cc_appr_1");
 
-		// The answer on bot_question enables Send answer and passes the answer text
+		// The answer on bot_question enables Send answer and passes the answer payload
 		const question = await show("att_q_1");
 		const sendAnswer = question.getByRole<HTMLButtonElement>("button", { name: "Send answer" });
 		expect(sendAnswer.disabled).toBe(true);
-		fireEvent.change(q("[data-bot-need-draft='att_q_1']")!, { target: { value: "Yes, tag v0.11.0-rc1" } });
+		fireEvent.change(q("[data-bot-need-body='att_q_1'] [data-ask-user-text-input='0']")!, { target: { value: "Yes, tag v0.11.0-rc1" } });
 		expect(sendAnswer.disabled).toBe(false);
 		fireEvent.click(sendAnswer);
-		await waitFor(() => expect(onResolveNeed).toHaveBeenCalledWith(bot.id, "att_q_1", "answer", "Yes, tag v0.11.0-rc1"));
+		await waitFor(() =>
+			expect(onResolveNeed).toHaveBeenCalledWith(bot.id, "att_q_1", "answer", {
+				answers: ["Yes, tag v0.11.0-rc1"],
+				from: "bot_home",
+			}),
+		);
 
 		// Hook-level verification: useBotsWorkspace calls POST /api/v1/attention/:id/resolve (NEVER /bots/:id/needs/:id/resolve)
 		const resolvedCalls: Array<{ url: string; body: Record<string, unknown> }> = [];
@@ -1089,7 +1094,7 @@ describe("Cloud Bot v2 — Bot Home & Live Cloud Bot Direct Chat on Conversation
 
 		await act(async () => {
 			await result.current.handleResolveNeed(bot.id, "att_appr_1", "approve");
-			await result.current.handleResolveNeed(bot.id, "att_q_1", "answer", "Yes, tag v0.11.0-rc1");
+			await result.current.handleResolveNeed(bot.id, "att_q_1", "answer", { answers: ["Yes, tag v0.11.0-rc1"], from: "bot_home" });
 			await result.current.handleResolveNeed(bot.id, "att_mem_1", "approve");
 		});
 		expect(resolvedCalls).toEqual([
