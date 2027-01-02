@@ -9,6 +9,7 @@ import { Button } from "../../../components/ui/button";
 import { EmptyState } from "../../../components/ui/empty-state";
 import { Pressable } from "../../../components/ui/pressable";
 import { Skeleton } from "../../../components/ui/skeleton";
+import { StatusDot } from "../../../components/ui/status";
 import { cn } from "../../../components/ui/utils";
 import type { BotItemSummary } from "../../../lib/api";
 import { useNow } from "../../../lib/hooks";
@@ -28,11 +29,13 @@ export interface BotBoardProps {
 	botName: string;
 	items?: BotItemsFeed | undefined;
 	activity: BotActivity;
+	/** Item numbers that currently have an open question waiting for the owner. */
+	askingItemNos?: ReadonlySet<number> | undefined;
 	onOpenItem: (no: number) => void;
 	onNewItem: () => void;
 }
 
-export function BotBoard({ botId, botName, items, activity, onOpenItem, onNewItem }: BotBoardProps) {
+export function BotBoard({ botId, botName, items, activity, askingItemNos, onOpenItem, onNewItem }: BotBoardProps) {
 	const rootRef = useRef<HTMLDivElement>(null);
 	const now = useNow(true, CLOCK_MS);
 	const [allClosedOf, setAllClosedOf] = useState<string | null>(null);
@@ -153,6 +156,7 @@ export function BotBoard({ botId, botName, items, activity, onOpenItem, onNewIte
 												linkedAgents={linkedAgentsForItem(item, agentsByLink)}
 												now={now}
 												quiet={column.key === "closed"}
+												asks={column.key !== "closed" && Boolean(askingItemNos?.has(item.no))}
 												onOpen={() => onOpenItem(item.no)}
 											/>
 										</li>
@@ -187,12 +191,14 @@ function BotBoardCard({
 	linkedAgents,
 	now,
 	quiet,
+	asks = false,
 	onOpen,
 }: {
 	item: BotItemSummary;
 	linkedAgents: readonly ControlledAgent[];
 	now: number;
 	quiet: boolean;
+	asks?: boolean;
 	onOpen: () => void;
 }) {
 	const meta = BOT_ITEM_STATUS_META[item.status] ?? BOT_ITEM_STATUS_META.planned;
@@ -213,7 +219,10 @@ function BotBoardCard({
 				<StatusIcon {...uiIcon(14)} className={cn("shrink-0", meta.tone)} aria-hidden="true" />
 				<span className="sr-only">{meta.label}</span>
 				<span className="shrink-0 font-mono tnum">#{item.no}</span>
-				{age && <span className="ml-auto shrink-0 tnum">{age}</span>}
+				<span className="ml-auto flex shrink-0 items-center gap-1.5">
+					{asks && <StatusDot tone="yellow" size="sm" label="Needs your answer" data-bot-board-card-asks={String(item.no)} />}
+					{age && <span className="tnum">{age}</span>}
+				</span>
 			</div>
 			<p className={cn("mt-1 text-ui font-medium [overflow-wrap:anywhere]", quiet ? "text-muted" : "text-ink")} data-bot-board-card-title="">
 				{title}

@@ -564,6 +564,7 @@ function openAttention(now: number): AttentionItem[] {
 			botId: PIKA_DEV,
 			convId: HOME_CHAT,
 			title: "wrangler 4.61 导致异步测试时钟前进，先怎么处理？",
+			item: { no: 15, title: "发布说明补充已知问题并核对桌面端 QA 反馈与首屏性能回归记录" },
 			questions: [
 				{
 					question: "wrangler 4.61 导致异步测试时钟前进，先怎么处理？",
@@ -1257,6 +1258,7 @@ export function buildDesignBotsFixture(home: string, now = Date.now()): DesignBo
 				botId: PIKA_DEV,
 				convId: HOME_CHAT,
 				title: "Should we hold rc2 until desktop QA signs off?",
+				item: { no: 15, title: "发布说明补充已知问题并核对桌面端 QA 反馈与首屏性能回归记录" },
 				questions: [
 					{
 						question: "Should we hold rc2 until desktop QA signs off?",

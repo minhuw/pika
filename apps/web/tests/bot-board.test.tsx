@@ -589,7 +589,7 @@ describe("BotBoard", () => {
 			body: "Details for item 14",
 			notes: [],
 		};
-		const onLoadItem = vi.fn(async () => itemDetail);
+		const onLoadItem = vi.fn(async () => ({ item: itemDetail, questions: [] }));
 		renderCanvas(makeFeed({ items: [makeSummary(14, { title: "Fix replay window" })] }), { onLoadItem });
 
 		fireEvent.click(document.querySelector<HTMLElement>("[data-bot-home-open-board]")!);
@@ -619,5 +619,50 @@ describe("BotBoard", () => {
 		// A further Escape with no drawer open now leaves the Board.
 		fireEvent.keyDown(window, { key: "Escape" });
 		expect(document.querySelector("[data-bot-board='b1']")).toBeNull();
+	});
+
+	it("gets the Board asking item dot from the real attention feed and clears it when the question closes", () => {
+		const item15 = makeSummary(15, { title: "Release notes known issues", status: "in_progress" });
+		const item14 = makeSummary(14, { title: "Fix replay window", status: "in_progress" });
+		const openQuestion = {
+			id: "ask_board_feed",
+			itemId: "ask_board_feed",
+			kind: "bot_question" as const,
+			source: "conv" as const,
+			state: "open" as const,
+			priority: "high" as const,
+			attentionSeq: 7,
+			projRev: 1,
+			botId: "b1",
+			convId: "cc_1",
+			title: "Ship in rc2?",
+			item: { no: 15, title: item15.title },
+			questions: [{ question: "Ship in rc2?", options: [{ label: "Yes" }, { label: "No" }] }],
+			createdAt: 1_000,
+			updatedAt: 1_000,
+		};
+		const closedQuestion = {
+			...openQuestion,
+			state: "resolved" as const,
+			attentionSeq: 8,
+			answers: ["Yes"],
+			answeredFrom: "bot_home",
+			resolvedAt: 2_000,
+		};
+
+		const itemsFeed = makeFeed({ items: [item15, item14] });
+		const { rerenderCanvas } = renderCanvas(itemsFeed, {
+			attention: { items: [openQuestion], loading: false, error: null, unsupported: false, refresh: vi.fn() },
+		});
+
+		fireEvent.click(document.querySelector<HTMLElement>("[data-bot-home-open-board]")!);
+		expect(document.querySelector('[data-bot-board-card-asks="15"]')).not.toBeNull();
+		expect(document.querySelector('[data-bot-board-card-asks="14"]')).toBeNull();
+
+		rerenderCanvas({
+			items: itemsFeed,
+			attention: { items: [closedQuestion], loading: false, error: null, unsupported: false, refresh: vi.fn() },
+		});
+		expect(document.querySelector('[data-bot-board-card-asks="15"]')).toBeNull();
 	});
 });

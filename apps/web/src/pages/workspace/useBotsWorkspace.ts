@@ -4,6 +4,7 @@ import {
 	ApiError,
 	type BotConversationSummary,
 	type BotItemDetail,
+	type BotItemDetailResponse,
 	type BotPauseActionResult,
 	type BotPauseDrainStatus,
 	type BotResumeActionResult,
@@ -775,6 +776,7 @@ export function useBotsWorkspace({
 				...(item?.answers ? { answers: item.answers } : {}),
 				...(item?.answeredFrom ? { answeredFrom: item.answeredFrom } : {}),
 				...(item?.delivery ? { delivery: item.delivery } : {}),
+				...(item?.item ? { item: item.item } : {}),
 				resolvedAt: item?.resolvedAt ?? Date.now(),
 			};
 			patchDetail(botId, (prev) => {
@@ -898,9 +900,8 @@ export function useBotsWorkspace({
 		[handleRunAutomation],
 	);
 
-	const handleLoadBotItem = useCallback(async (botId: string, no: number): Promise<BotItemDetail> => {
-		const res = await api.botItem(botId, no);
-		return res.item;
+	const handleLoadBotItem = useCallback(async (botId: string, no: number): Promise<BotItemDetailResponse> => {
+		return api.botItem(botId, no);
 	}, [api]);
 
 	const handleCreateBotItem = useCallback(

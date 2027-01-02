@@ -166,6 +166,17 @@ export function selectBotNeeds(
 	};
 }
 
+/** Item numbers that currently have an open question waiting for the owner. */
+export function askingItemNosOf(needs: readonly BotNeedItem[]): ReadonlySet<number> {
+	const out = new Set<number>();
+	for (const need of needs) {
+		if (need.open && (need.kind === "bot_question" || need.kind === "agent_question") && need.item) {
+			out.add(need.item.no);
+		}
+	}
+	return out;
+}
+
 // ---------------------------------------------------------------------------
 // Agents that a Bot controls
 // ---------------------------------------------------------------------------
@@ -381,6 +392,10 @@ function isToolNameTitle(title: string, toolName: string | undefined): boolean {
 }
 
 export function needTitle(need: BotNeedItem, automations: readonly CloudBotAutomation[] = []): string {
+	if (need.item && (need.kind === "bot_question" || need.kind === "agent_question")) {
+		const itemTitle = oneLine(need.item.title);
+		return itemTitle ? `#${need.item.no} ${itemTitle}` : `Item #${need.item.no}`;
+	}
 	const title = oneLine(need.title);
 	const target = oneLine(need.targetSummary);
 	const automationId = scheduledFailureAutomationId(need);

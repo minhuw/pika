@@ -1141,6 +1141,8 @@ export function DesignPlayground() {
 		[botDetails],
 	);
 	const [botAttentionItems, setBotAttentionItems] = useState(initialBotsFixture.attention);
+	const botAttentionItemsRef = useRef(botAttentionItems);
+	botAttentionItemsRef.current = botAttentionItems;
 	const [botAttentionLost, setBotAttentionLost] = useState<readonly LostAttentionItem[]>([]);
 	const forgetDemoAttention = useCallback((itemId: string) => {
 		setBotAttentionLost((prev) => prev.filter((entry) => entry.item.itemId !== itemId));
@@ -1221,11 +1223,19 @@ export function DesignPlayground() {
 			refresh: asyncNoop,
 		};
 	}, [botItemsByBot, botItemsVersion, initialParams.itemsState, selectedBotId]);
-	const handleDemoLoadBotItem = useCallback(async (botId: string, no: number): Promise<BotItemDetail> => {
-		const found = (botItemsRef.current[botId] ?? []).find((item) => item.no === no);
-		if (!found) throw new Error("Item not found");
-		return found;
-	}, []);
+	const handleDemoLoadBotItem = useCallback(
+		async (botId: string, no: number) => {
+			const found = (botItemsRef.current[botId] ?? []).find((item) => item.no === no);
+			if (!found) throw new Error("Item not found");
+			const live = botAttentionItemsRef.current.filter((entry) => entry.botId === botId && entry.item?.no === no);
+			const liveIds = new Set(live.map((entry) => entry.itemId));
+			const closed = (initialBotsFixture.closedAttention ?? []).filter(
+				(entry) => entry.botId === botId && entry.item?.no === no && !liveIds.has(entry.itemId),
+			);
+			return { item: found, questions: [...live, ...closed] };
+		},
+		[initialBotsFixture.closedAttention],
+	);
 	const handleDemoCreateBotItem = useCallback(async (botId: string, input: CreateBotItemRequest): Promise<BotItemDetail> => {
 		const trimmedTitle = input.title.trim();
 		if (!trimmedTitle) throw new ApiError(400, "title is required", { error: "bad_request" });
@@ -1647,7 +1657,7 @@ export function DesignPlayground() {
 				existing?.kind === "bot_question" && action === "answer"
 					? initialParams.questionState === "sending"
 						? ("pending" as const)
-						: targetBot?.paused
+						: initialParams.questionState === "paused" || targetBot?.paused
 							? ("held" as const)
 							: ("delivered" as const)
 					: undefined;

@@ -14,6 +14,7 @@ import {
 	type AttentionItemDetailResponse,
 	type BotConversationSummary,
 	type BotItemDetail,
+	type BotItemDetailResponse,
 	type BotPauseActionResult,
 	type BotPauseDrainStatus,
 	type BotResumeActionResult,
@@ -66,6 +67,7 @@ import { BotSettingsDrawer } from "./bots/BotSettingsDrawer";
 import { BotSidebarTree } from "./bots/BotSidebarTree";
 import {
 	agentsOfConversation,
+	askingItemNosOf,
 	type BotAttentionFeed,
 	type BotNeedItem,
 	type BotSettingsTarget,
@@ -299,7 +301,7 @@ export interface BotsCanvasProps {
 	onGetAttention?: (itemId: string) => Promise<AttentionItemDetailResponse>;
 	/** The live list of this Bot's items. */
 	items?: BotItemsFeed;
-	onLoadItem?: (botId: string, no: number) => Promise<BotItemDetail>;
+	onLoadItem?: (botId: string, no: number) => Promise<BotItemDetailResponse>;
 	onCreateItem?: (botId: string, input: CreateBotItemRequest) => Promise<BotItemDetail>;
 	onUpdateItem?: (botId: string, no: number, input: UpdateBotItemRequest) => Promise<BotItemDetail>;
 	onDeleteItem?: (botId: string, no: number) => Promise<void>;
@@ -658,10 +660,10 @@ export function BotsCanvas({
 	);
 
 	const handleLoadItem = useCallback(
-		async (targetBotId: string, no: number): Promise<BotItemDetail> => {
+		async (targetBotId: string, no: number): Promise<BotItemDetailResponse> => {
 			if (onLoadItem) return onLoadItem(targetBotId, no);
 			if (!api) throw new Error("Items API is unavailable.");
-			return (await api.botItem(targetBotId, no)).item;
+			return api.botItem(targetBotId, no);
 		},
 		[api, onLoadItem],
 	);
@@ -879,6 +881,8 @@ export function BotsCanvas({
 		setOpenItemFor({ botId: bot.id, mode: "create", key: createKeyRef.current });
 	};
 
+	const askingItemNos = askingItemNosOf(needs.items);
+
 	const home = (
 		<BotHomePane
 			key={bot.id}
@@ -889,6 +893,7 @@ export function BotsCanvas({
 			resolvedNeeds={resolvedNeeds}
 			{...(attention ? { onRetryNeeds: () => void attention.refresh() } : {})}
 			{...(items ? { items } : {})}
+			askingItemNos={askingItemNos}
 			onOpenItem={openItem}
 			onNewItem={openNewItem}
 			{...(canOpenBoard ? { onOpenBoard: openBoard } : {})}
@@ -1054,7 +1059,15 @@ export function BotsCanvas({
 					/>
 				</div>
 				{boardOpen && (
-					<BotBoard botId={bot.id} botName={bot.name} items={items} activity={activity} onOpenItem={openItem} onNewItem={openNewItem} />
+					<BotBoard
+						botId={bot.id}
+						botName={bot.name}
+						items={items}
+						activity={activity}
+						askingItemNos={askingItemNos}
+						onOpenItem={openItem}
+						onNewItem={openNewItem}
+					/>
 				)}
 				{!boardOpen && docked && homeOpen && (
 					<aside className="flex min-h-0 w-[312px] shrink-0 flex-col border-l border-line" aria-label="Bot Home" data-bot-home-dock="">
@@ -1083,6 +1096,9 @@ export function BotsCanvas({
 				createItem={handleCreateItem}
 				updateItem={handleUpdateItem}
 				deleteItem={handleDeleteItem}
+				{...(attention ? { attention } : {})}
+				{...(onAttentionUpdated ? { onAttentionUpdated } : {})}
+				{...(onResolveAttention ? { onResolveAttention } : {})}
 				nodes={nodes}
 				conversations={conversations}
 				{...(openAgent ? { onOpenAgent: openAgent } : {})}

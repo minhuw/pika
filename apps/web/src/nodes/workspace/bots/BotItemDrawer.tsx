@@ -34,6 +34,7 @@ import {
 	apiErrorCode,
 	type BotConversationSummary,
 	type BotItemDetail,
+	type BotItemDetailResponse,
 	type BotItemStatus,
 	type BotItemSummary,
 	type CreateBotItemRequest,
@@ -44,8 +45,9 @@ import { useNow } from "../../../lib/hooks";
 import { guardLeaving } from "../../../lib/leaveGuard";
 import { usePhoneViewport } from "../../../lib/phone";
 import { agentLabel, type NodeView } from "../../client";
-import { sanitize } from "../../contract";
-import { conversationTitle } from "./botActivity";
+import { type AttentionItem, type AttentionResolveRequest, type AttentionUpdated, sanitize } from "../../contract";
+import { AttentionQuestion } from "../AttentionQuestion";
+import { type BotAttentionFeed, conversationTitle } from "./botActivity";
 import { BotItemForm, type BotItemFormGuard } from "./BotItemForm";
 import {
 	BOT_ITEM_STATUS_LABELS,
@@ -74,11 +76,14 @@ export interface BotItemDrawerProps {
 	createKey?: number;
 	summary?: BotItemSummary | undefined;
 	itemsVersion?: number | undefined;
-	loadItem: (botId: string, no: number) => Promise<BotItemDetail>;
+	loadItem: (botId: string, no: number) => Promise<BotItemDetailResponse>;
 	createItem?: (botId: string, input: CreateBotItemRequest) => Promise<BotItemDetail>;
 	updateItem: (botId: string, no: number, input: UpdateBotItemRequest) => Promise<BotItemDetail>;
 	deleteItem?: (botId: string, no: number) => Promise<void>;
 	onDeleted?: (no: number) => void;
+	attention?: BotAttentionFeed | undefined;
+	onAttentionUpdated?: ((listener: (event: AttentionUpdated) => void) => () => void) | undefined;
+	onResolveAttention?: ((itemId: string, req: AttentionResolveRequest) => Promise<unknown>) | undefined;
 	nodes?: readonly NodeView[];
 	conversations?: readonly BotConversationSummary[];
 	onOpenAgent?: (nodeId: string, agentId: string) => void;
@@ -104,6 +109,9 @@ export function BotItemDrawer({
 	updateItem,
 	deleteItem,
 	onDeleted,
+	attention,
+	onAttentionUpdated,
+	onResolveAttention,
 	nodes = [],
 	conversations = [],
 	onOpenAgent,
@@ -125,6 +133,7 @@ export function BotItemDrawer({
 	if (itemNo !== null && itemNo !== shownNo) setShownNo(itemNo);
 
 	const [detail, setDetail] = useState<BotItemDetail | null>(null);
+	const [detailQuestions, setDetailQuestions] = useState<readonly AttentionItem[]>([]);
 	const [loading, setLoading] = useState(false);
 	const [loadError, setLoadError] = useState<string | null>(null);
 	const [reloadError, setReloadError] = useState<string | null>(null);
@@ -224,6 +233,7 @@ export function BotItemDrawer({
 
 		if (switching) {
 			setDetail(null);
+			setDetailQuestions([]);
 			setLoadError(null);
 			setReloadError(null);
 			setItemDeleted(false);
@@ -248,7 +258,8 @@ export function BotItemDrawer({
 			.current(botId, itemNo)
 			.then((loaded) => {
 				if (loadSeqRef.current !== seq) return;
-				setDetail(loaded);
+				setDetail(loaded.item);
+				setDetailQuestions(Array.isArray(loaded.questions) ? loaded.questions : []);
 				setLoading(false);
 				setLoadError(null);
 				setReloadError(null);
@@ -299,6 +310,86 @@ export function BotItemDrawer({
 	}, [apiInContext, onOpenDocument, outerPlaces, queryClientInContext]);
 
 	const activeDetail = !creating && itemNo !== null && detail?.no === itemNo ? detail : null;
+	const activeQuestions = !creating && itemNo !== null && detail?.no === itemNo ? detailQuestions : [];
+	const liveFeedReady = Boolean(attention && !attention.loading && attention.error === null && !attention.unsupported);
+	const liveOpenQuestion = activeDetail
+		? attention?.items.find((q) => q.botId === botId && q.state === "open" && q.item?.no === activeDetail.no)
+		: undefined;
+	const lostQuestionEntry = activeDetail
+		? attention?.lost?.find((entry) => entry.item.botId === botId && entry.item.item?.no === activeDetail.no)
+		: undefined;
+	const detailOpenQuestion = activeDetail && !liveFeedReady ? activeQuestions.find((q) => q.state === "open") : undefined;
+	const openQuestion = liveOpenQuestion ?? lostQuestionEntry?.item ?? detailOpenQuestion;
+	const openQuestionLost = Boolean(!liveOpenQuestion && lostQuestionEntry);
+	const earlierQuestions = useMemo(() => {
+		const byId = new Map<string, AttentionItem>();
+		for (const q of activeQuestions) {
+			if (q.state === "open") continue;
+			byId.set(q.itemId, q);
+		}
+		if (activeDetail && attention) {
+			for (const q of attention.items) {
+				if (q.botId !== botId || q.item?.no !== activeDetail.no || q.state === "open") continue;
+				byId.set(q.itemId, q);
+			}
+		}
+		if (openQuestionLost && openQuestion) {
+			byId.delete(openQuestion.itemId);
+		}
+		return [...byId.values()].sort((a, b) => (b.resolvedAt ?? b.createdAt) - (a.resolvedAt ?? a.createdAt));
+	}, [activeDetail, activeQuestions, attention, botId, openQuestion, openQuestionLost]);
+
+	const watchedQuestionIdsRef = useRef<ReadonlySet<string>>(new Set());
+	watchedQuestionIdsRef.current = new Set([
+		...(openQuestion ? [openQuestion.itemId] : []),
+		...activeQuestions.map((q) => q.itemId),
+	]);
+
+	// Refresh item questions when any question of this item changes (including delivery settle without a higher attentionSeq).
+	useEffect(() => {
+		if (!onAttentionUpdated || creating || itemNo === null) return;
+		return onAttentionUpdated((event) => {
+			if (event.kind !== "bot_question" && event.kind !== "agent_question") return;
+			if (watchedQuestionIdsRef.current.has(event.itemId) || event.state === "open") {
+				setRetryTick((n) => n + 1);
+			}
+		});
+	}, [creating, itemNo, onAttentionUpdated]);
+
+	const resolveQuestion = onResolveAttention
+		? onResolveAttention
+		: apiInContext
+			? (id: string, req: AttentionResolveRequest) => apiInContext.resolveAttention(id, req)
+			: undefined;
+
+	const handleResolveQuestion = resolveQuestion
+		? async (questionId: string, req: AttentionResolveRequest) => {
+				const startedKey = `${botId}:${itemNo}`;
+				try {
+					const res = await resolveQuestion(questionId, req);
+					if (
+						mountedRef.current &&
+						openKeyRef.current === startedKey &&
+						res &&
+						typeof res === "object" &&
+						"item" in res &&
+						res.item
+					) {
+						const updated = res.item as AttentionItem;
+						setDetailQuestions((prev) => [updated, ...prev.filter((q) => q.itemId !== updated.itemId)]);
+					}
+					return res;
+				} catch (failure) {
+					if (!mountedRef.current || openKeyRef.current !== startedKey) {
+						if (!(failure instanceof ApiError && failure.status === 409)) {
+							toastRef.current.show(`Not sent: ${errorText(failure)}`);
+						}
+					}
+					throw failure;
+				}
+			}
+		: undefined;
+
 	const effectiveTitle = creating
 		? "New item"
 		: sanitize(activeDetail?.title ?? summary?.title ?? (shownNo !== null ? `Item ${shownNo}` : ""));
@@ -654,6 +745,22 @@ export function BotItemDrawer({
 								{saveError && <FormError data-bot-item-save-error="">{saveError}</FormError>}
 							</div>
 
+							{openQuestion && (
+								<div
+									className="rounded-sm border border-line bg-raised px-3.5 py-3 dark:border-line-strong dark:bg-float"
+									data-bot-item-question={openQuestion.itemId}
+								>
+									<AttentionQuestion
+										key={openQuestion.itemId}
+										item={openQuestion}
+										from="item"
+										lost={openQuestionLost}
+										onResolve={handleResolveQuestion}
+										onForget={attention?.forget}
+									/>
+								</div>
+							)}
+
 							{activeDetail.body.trim().length > 0 && (
 								<Section density="compact" title="Details" data-bot-item-body="">
 									<p className="whitespace-pre-wrap break-words text-ui text-ink">{sanitize(activeDetail.body)}</p>
@@ -692,6 +799,18 @@ export function BotItemDrawer({
 											))}
 										</div>
 									</DocumentPlacesContext.Provider>
+								</Section>
+							)}
+
+							{earlierQuestions.length > 0 && (
+								<Section density="compact" title="Questions" count={earlierQuestions.length} data-bot-item-questions="">
+									<ul className="divide-y divide-line">
+										{earlierQuestions.map((q) => (
+											<li key={q.itemId} className="py-2.5 first:pt-1 last:pb-0" data-bot-item-earlier-question={q.itemId}>
+												<AttentionQuestion item={q} from="item" compact onForget={attention?.forget} />
+											</li>
+										))}
+									</ul>
 								</Section>
 							)}
 

@@ -39,7 +39,7 @@ import {
 import { Pressable } from "../../../components/ui/pressable";
 import { Disclosure, Row, Section } from "../../../components/ui/section";
 import { Skeleton } from "../../../components/ui/skeleton";
-import { AttentionCount, StatusLabel } from "../../../components/ui/status";
+import { AttentionCount, StatusDot, StatusLabel } from "../../../components/ui/status";
 import { useToast } from "../../../components/ui/toast";
 import { cn } from "../../../components/ui/utils";
 import type {
@@ -61,6 +61,7 @@ import { answeredFromLabel, deliveryMeta } from "../AttentionQuestion";
 import { BotFace } from "./BotFace";
 import { BotNeedList } from "./BotNeedRow";
 import {
+	askingItemNosOf,
 	automationTimeLabel,
 	type BotActivity,
 	type BotNeedItem,
@@ -92,6 +93,7 @@ export interface BotHomePaneProps {
 	resolvedNeeds: readonly BotNeedItem[];
 	onRetryNeeds?: () => unknown;
 	items?: BotItemsFeed;
+	askingItemNos?: ReadonlySet<number>;
 	onOpenItem?: (no: number) => void;
 	onNewItem?: () => void;
 	onOpenBoard?: () => void;
@@ -145,11 +147,13 @@ function ItemRow({
 	item,
 	now,
 	quiet = false,
+	asks = false,
 	onOpen,
 }: {
 	item: BotItemSummary;
 	now: number;
 	quiet?: boolean;
+	asks?: boolean;
 	onOpen?: ((no: number) => void) | undefined;
 }) {
 	const meta = BOT_ITEM_STATUS_META[item.status] ?? BOT_ITEM_STATUS_META.planned;
@@ -174,9 +178,10 @@ function ItemRow({
 					<span className="sr-only">{meta.label}</span>
 				</span>
 				<span className="min-w-0 flex-1">
-					<span className="flex min-w-0 items-baseline gap-2">
+					<span className="flex min-w-0 items-center gap-2">
 						<span className="shrink-0 font-mono text-meta text-subtle tnum">#{item.no}</span>
 						<span className="min-w-0 flex-1 truncate">{title}</span>
+						{asks && <StatusDot tone="yellow" size="sm" label="Needs your answer" data-bot-home-item-asks={String(item.no)} />}
 						{age && <span className="shrink-0 text-meta text-subtle tnum">{age}</span>}
 					</span>
 					<span className="mt-0.5 line-clamp-2 text-meta text-muted" data-bot-home-item-note="">
@@ -203,6 +208,7 @@ function ItemRow({
 			</span>
 			<span className="shrink-0 font-mono text-meta text-subtle tnum">#{item.no}</span>
 			<span className={cn("min-w-0 flex-1 truncate", quiet && "text-muted")}>{title}</span>
+			{asks && <StatusDot tone="yellow" size="sm" label="Needs your answer" data-bot-home-item-asks={String(item.no)} />}
 			{age && (
 				<span className="shrink-0 text-meta text-subtle tnum" data-bot-home-item-end="">
 					{age}
@@ -304,6 +310,7 @@ export function BotHomePane({
 	resolvedNeeds,
 	onRetryNeeds,
 	items,
+	askingItemNos: askingItemNosProp,
 	onOpenItem,
 	onNewItem,
 	onOpenBoard,
@@ -341,6 +348,7 @@ export function BotHomePane({
 	const inProgressItems = openItems.filter((item) => item.status === "in_progress");
 	const waitingItems = openItems.filter((item) => item.status === "waiting");
 	const plannedItems = openItems.filter((item) => item.status === "planned");
+	const askingItemNos = askingItemNosProp ?? askingItemNosOf(needs.items);
 
 	const agentsByLink = indexAgentsByLink(activity.agents);
 	const claimedAgentKeys = new Set<string>();
@@ -447,7 +455,7 @@ export function BotHomePane({
 							const linked = linkedByItemNo.get(item.no);
 							return (
 								<div key={item.no} data-bot-home-item-group={String(item.no)}>
-									<ItemRow item={item} now={now} onOpen={onOpenItem} />
+									<ItemRow item={item} now={now} asks={askingItemNos.has(item.no)} onOpen={onOpenItem} />
 									{linked?.map((entry) => (
 										<HomeRow
 											key={entry.key}
@@ -501,7 +509,7 @@ export function BotHomePane({
 				<Section density="compact" title="Waiting" count={waitingItems.length} data-bot-home-waiting="">
 					<div className="-mx-2">
 						{waitingItems.map((item) => (
-							<ItemRow key={item.no} item={item} now={now} onOpen={onOpenItem} />
+							<ItemRow key={item.no} item={item} now={now} asks={askingItemNos.has(item.no)} onOpen={onOpenItem} />
 						))}
 					</div>
 				</Section>
@@ -523,7 +531,7 @@ export function BotHomePane({
 					>
 						<div className="-mx-2">
 							{plannedItems.map((item) => (
-								<ItemRow key={item.no} item={item} now={now} onOpen={onOpenItem} />
+								<ItemRow key={item.no} item={item} now={now} asks={askingItemNos.has(item.no)} onOpen={onOpenItem} />
 							))}
 						</div>
 					</Disclosure>
@@ -917,8 +925,9 @@ function NeedsGroup({
 				<Disclosure label="View resolved" labelClassName="h-7 text-meta text-subtle max-sm:h-11" panelClassName="pl-0">
 					<ul data-bot-needs-resolved="">
 						{resolvedNeeds.map((need) => {
-							const isAnsweredQuestion =
-								(need.kind === "bot_question" || need.kind === "agent_question") && need.state === "resolved";
+							const rowTitle = sanitize(needTitle(need, automations));
+							const isQuestionNeed = need.kind === "bot_question" || need.kind === "agent_question";
+							const isAnsweredQuestion = isQuestionNeed && need.state === "resolved";
 							const place = isAnsweredQuestion
 								? need.answers && need.answers.length > 0
 									? answeredFromLabel(need.answeredFrom)
@@ -931,11 +940,29 @@ function NeedsGroup({
 									: need.resolution
 										? sanitize(need.resolution)
 										: "";
+							const rawQuestions = isQuestionNeed
+								? need.questions && need.questions.length > 0
+									? need.questions.map((q) => sanitize(q.question).trim()).filter(Boolean)
+									: [sanitize(need.body).trim() || sanitize(need.title).trim()].filter(Boolean)
+								: [];
+							const normalizeLine = (s: string) => s.replace(/\s+/g, " ").trim();
+							const showQuestionPairs =
+								isQuestionNeed &&
+								rawQuestions.length > 0 &&
+								(Boolean(need.item) ||
+									rawQuestions.length > 1 ||
+									normalizeLine(rawQuestions[0] ?? "") !== normalizeLine(rowTitle));
+							const questionPairs = showQuestionPairs
+								? rawQuestions.map((prompt, idx) => ({
+										prompt: idx === 0 && normalizeLine(prompt) === normalizeLine(rowTitle) ? "" : prompt,
+										answer: need.answers?.[idx] ? sanitize(need.answers[idx]).trim() : "",
+									}))
+								: [];
 							return (
 								<li key={need.itemId}>
 									<Row
 										density="compact"
-										title={<span className="text-muted">{sanitize(needTitle(need, automations))}</span>}
+										title={<span className="text-muted">{rowTitle}</span>}
 										description={
 											place ? (
 												<span className="inline-flex flex-wrap items-center gap-1.5">
@@ -952,9 +979,22 @@ function NeedsGroup({
 										}
 										right={formatTimeAgo(need.resolvedAt ?? need.createdAt, now)}
 									/>
-									{resolvedSummary && (
+									{questionPairs.length > 0 ? (
+										<div className="space-y-1 pb-1.5" data-bot-need-resolved-qa={need.itemId}>
+											{questionPairs.map((pair, idx) => (
+												<div key={idx} className="space-y-0.5">
+													{pair.prompt && (
+														<p className="whitespace-pre-wrap text-meta text-muted [overflow-wrap:anywhere]">{pair.prompt}</p>
+													)}
+													{pair.answer && (
+														<p className="whitespace-pre-wrap text-meta text-subtle [overflow-wrap:anywhere]">{pair.answer}</p>
+													)}
+												</div>
+											))}
+										</div>
+									) : resolvedSummary ? (
 										<p className="pb-1 text-meta text-subtle [overflow-wrap:anywhere]">{resolvedSummary}</p>
-									)}
+									) : null}
 								</li>
 							);
 						})}

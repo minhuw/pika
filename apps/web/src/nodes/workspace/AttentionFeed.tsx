@@ -79,6 +79,10 @@ export function attentionKindLabel(kind: AttentionItemKind, metadata?: Record<st
 
 /** Concise 1-line title for an `AttentionItem`. */
 export function attentionItemLabel(item: AttentionItem): string {
+	if (item.item && (item.kind === "bot_question" || item.kind === "agent_question")) {
+		const itemTitle = sanitize(item.item.title).replace(/\s+/g, " ").trim();
+		return itemTitle ? `#${item.item.no} ${itemTitle}` : `Item #${item.item.no}`;
+	}
 	if (item.kind === "bot_memory_proposal") {
 		const metaTitle = metaString(item.metadata, "title");
 		if (metaTitle) return metaTitle;
