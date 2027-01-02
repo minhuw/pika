@@ -90,7 +90,8 @@ async function runBotScript() {
 			continue;
 		}
 		const trigger = readFileSync(triggerPath, "utf8");
-		if (trigger === lastTrigger) {
+		// The test rewrites the file: between truncate and write it is empty, which is no trigger.
+		if (trigger === "" || trigger === lastTrigger) {
 			await new Promise((resolve) => setTimeout(resolve, 25));
 			continue;
 		}
